@@ -248,6 +248,11 @@ fn create_child(
     // SAFETY: Reparenting our newly created popup window into `parent`.
     unsafe {
         let _ = SetParent(h, Some(parent));
+        if GetAncestor(h, GA_PARENT) != parent {
+            // Explorer has just ended. Shown now, this window would lie on top of everything.
+            let _ = DestroyWindow(h);
+            return Err(ERROR_INVALID_WINDOW_HANDLE.into());
+        }
         SetWindowLongW(h, GWL_STYLE, style.0 as i32);
         let _ = SetWindowPos(
             h,
@@ -517,6 +522,19 @@ mod tests {
         assert_eq!(cover_crop((0, 0), (1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
     }
 
+    #[test]
+    fn no_window_is_left_when_the_desktop_layer_is_gone() {
+        let gone = HWND(std::ptr::dangling_mut()); // like the layer of an Explorer that has just ended
+        let bounds = [-32000, -32000, 10, 10];
+        // SAFETY: Asking for the handle of this test program.
+        let hi = unsafe { GetModuleHandleW(None) }.unwrap().into();
+        register_classes(hi).unwrap();
+        let class = w!("NaptopWallpaper");
+        assert!(create_child(gone, class, WS_EX_NOACTIVATE, true, bounds, hi).is_err());
+        // SAFETY: Looking for a window of ours outside the desktop layer.
+        assert!(unsafe { FindWindowW(class, None) }.is_err());
+    }
+
     fn pump(p: &mut Option<Player>) -> Option<Signal> {
         let (mut msg, mut got) = (MSG::default(), None);
         // SAFETY: Draining pending Win32 messages on the test thread.
@@ -591,7 +609,10 @@ mod tests {
         const PICTURE: [u8; 3] = [20, 60, 120]; // B, G, R
         let sample =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/Cảnh biển #1 100%.mp4");
-        let rect = Rect::new(40, 40, 360, 240);
+        // On the last display, which is seldom the one a person is using.
+        let display = crate::desktop::monitors().pop().unwrap();
+        let (x, y) = (display.rect.left + 40, display.rect.top + 40);
+        let rect = Rect::new(x, y, x + 320, y + 200);
         // SAFETY: Making a small window that stays on top for the length of this test.
         let layer = unsafe {
             let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
@@ -608,7 +629,7 @@ mod tests {
                     WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                     w!("NaptopTestLayer"),
                     WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                    [40, 40, 320, 200],
+                    [x, y, 320, 200],
                     None,
                     hi,
                 )
@@ -620,7 +641,7 @@ mod tests {
             rect,
             work: rect,
             primary: true,
-            handle: crate::desktop::monitors()[0].handle,
+            handle: display.handle,
         };
         let picture_share = |px: &[[u8; 4]]| {
             let hits = px

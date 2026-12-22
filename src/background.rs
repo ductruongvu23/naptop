@@ -33,8 +33,6 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HRESULT, PCSTR, PCWSTR, Result, w};
 
-#[allow(dead_code)] // Used by ui in Task 8.
-pub const WINDOW_CLASS: &str = "NaptopBackground";
 const SETTINGS_CLASS: PCWSTR = w!("NaptopSettings");
 
 const WM_RELOAD: u32 = WM_APP + 2;
