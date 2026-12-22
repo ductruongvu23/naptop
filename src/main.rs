@@ -5,6 +5,7 @@ mod background;
 mod coverage;
 mod desktop;
 mod player;
+mod probe;
 mod settings;
 mod state;
 mod text;

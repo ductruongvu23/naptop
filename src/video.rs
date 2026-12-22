@@ -328,7 +328,7 @@ impl VideoFormat {
     }
 }
 
-struct Frame {
+pub(crate) struct Frame {
     _sample: Option<IMFSample>,
     tex: ID3D11Texture2D,
     sub: u32,
@@ -649,7 +649,7 @@ impl Processor {
     }
 }
 
-struct Decoder {
+pub(crate) struct Decoder {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     _mgr: IMFDXGIDeviceManager,
@@ -661,7 +661,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn open(monitor: HMONITOR, path: &str) -> Result<Self> {
+    pub(crate) fn open(monitor: HMONITOR, path: &str) -> Result<Self> {
         let (dev, ctx) = create_d3d11(monitor)?;
         let (mut tok, mut mgr, mut attrs) = (0u32, None, None);
         let wide = HSTRING::from(path);
@@ -732,7 +732,7 @@ impl Decoder {
         unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &pos) }
     }
 
-    fn read_frame(&mut self, allow_loop: bool) -> Result<Option<Frame>> {
+    pub(crate) fn read_frame(&mut self, allow_loop: bool) -> Result<Option<Frame>> {
         let mut eofs = 0u32;
         loop {
             let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
