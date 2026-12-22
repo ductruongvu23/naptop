@@ -1,0 +1,54 @@
+# A tag such as v0.1.0 builds the installer and puts it in a draft release.
+# Nothing is public until someone looks at the draft and publishes it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: windows-2025
+    permissions:
+      contents: write # the draft release
+      id-token: write # these three are for the proof of where the installer was built
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the version in Cargo.toml
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "The tag is $env:GITHUB_REF_NAME, Cargo.toml says $version" }
+
+      # Windows Server comes without it, and Naptop needs it.
+      - name: Add Media Foundation
+        run: Install-WindowsFeature Server-Media-Foundation
+
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      - name: Check that naptop.exe loads no foreign DLL
+        shell: powershell
+        run: .\tools\dll-check.ps1
+
+      - name: Collect the licences
+        shell: powershell
+        run: .\tools\licenses.ps1
+
+      - name: Build the installer
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\naptop.iss'
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/installer/*.exe
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME --draft --verify-tag --generate-notes (Get-Item target\installer\*.exe).FullName
