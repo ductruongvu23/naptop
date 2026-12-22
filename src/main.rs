@@ -3,7 +3,9 @@
 mod coverage;
 mod desktop;
 mod player;
+mod settings;
 mod state;
+mod text;
 mod video;
 
 use std::io::{self, Write};

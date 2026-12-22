@@ -150,6 +150,24 @@ pub fn icon_layer() -> Option<HWND> {
     found
 }
 
+#[allow(dead_code)] // Used by background and ui in Tasks 6 and 8.
+pub fn locale() -> (String, u16) {
+    use windows::Win32::Globalization::{GetUserDefaultGeoName, GetUserDefaultUILanguage};
+
+    let mut buf = [0u16; 16];
+    // SAFETY: `buf` is a writable UTF-16 buffer passed to `GetUserDefaultGeoName`.
+    let len = unsafe { GetUserDefaultGeoName(&mut buf) };
+    let region = if len > 0 {
+        let count = (len as usize).min(buf.len());
+        utf16_z(&buf[..count])
+    } else {
+        String::new()
+    };
+    // SAFETY: `GetUserDefaultUILanguage` takes no pointers and reads the current user's UI LANGID.
+    let ui_language = unsafe { GetUserDefaultUILanguage() };
+    (region, ui_language)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +192,12 @@ mod tests {
         order(&mut list);
         let lefts: Vec<i32> = list.iter().map(|m| m.rect.left).collect();
         assert_eq!(lefts, [0, -1920, 1920]);
+    }
+
+    #[test]
+    fn locale_returns_windows_ui_language_and_region() {
+        let (region, ui_language) = locale();
+        assert!(ui_language != 0);
+        assert!(region.len() <= 3);
     }
 }
