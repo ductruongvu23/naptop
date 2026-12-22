@@ -164,7 +164,7 @@ Mã màn hình là đường dẫn thiết bị mà Windows cấp, nên rút ra 
 - Không có code kết nối mạng, không thu thập dữ liệu.
 - Chạy với quyền người dùng thường, không bao giờ xin quyền admin.
 - Chỉ nạp DLL theo tên từ thư mục hệ thống của Windows, nên DLL lạ nằm cạnh `naptop.exe` không được nạp.
-- Code `unsafe` chỉ nằm ở các khối gọi thẳng Windows: `desktop`, `player`, `probe`, `background` và phần khởi động trong `main`.
+- Code `unsafe` chỉ nằm ở các khối gọi thẳng Windows: `desktop`, `player`, `video`, `probe`, `background` và phần khởi động trong `main`.
 - Bật cảnh báo lỗ hổng thư viện (Dependabot) của GitHub cho kho mã nguồn.
 
 ## 8. Phát hành
@@ -181,13 +181,13 @@ Mã màn hình là đường dẫn thiết bị mà Windows cấp, nên rút ra 
 
 Đo trên máy của bạn (Core i7-13620H, RTX 5050 Laptop, màn hình 1920×1080 và 1920×1200, Windows 11 24H2), video H.264 1080p 30 hình/giây.
 
-| Điều cần đạt | Mức |
-|---|---|
-| Đang phát | CPU dưới 2%, RAM dưới 150 MB mỗi video |
-| Cả hai màn hình nghỉ hẳn | CPU 0%, GPU 0%, RAM dưới 50 MB, bộ nhớ card đồ họa dưới 100 MB |
-| Dừng sau khi bị che, chạy lại sau khi lộ ra | Trong 1 giây, không chớp về hình nền tĩnh |
-| Đóng cửa sổ cài đặt | Chỉ còn một tiến trình `naptop.exe` |
-| Kết nối mạng | Không có kết nối nào trong suốt lúc chạy |
+| Điều cần đạt | Mức | Đo được ngày 2026-12-22 |
+|---|---|---|
+| Đang phát | CPU dưới 2%, RAM dưới 150 MB mỗi video | Hai video cùng phát: CPU 1,12%, RAM 68 MB |
+| Cả hai màn hình nghỉ hẳn | CPU 0%, GPU 0%, RAM dưới 50 MB, bộ nhớ card đồ họa dưới 100 MB | CPU 0%, GPU 0%, RAM 23 MB, bộ nhớ card đồ họa 0 MB |
+| Dừng sau khi bị che, chạy lại sau khi lộ ra | Trong 1 giây, không chớp về hình nền tĩnh | Dừng sau 0,25 giây, hình chạy lại sau 0,3 đến 0,5 giây |
+| Đóng cửa sổ cài đặt | Chỉ còn một tiến trình `naptop.exe` | Đạt |
+| Kết nối mạng | Không có kết nối nào trong suốt lúc chạy | 0 kết nối ở mỗi lần đo |
 
 RAM là cột Memory trong Task Manager. Để so sánh: Wallpaper Engine trên máy này giữ 867 MB bộ nhớ card đồ họa khi không dùng CPU (đo một lần, ngày 2026-12-22).
 
