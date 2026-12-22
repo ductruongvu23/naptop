@@ -1,12 +1,12 @@
-# Phông: app hình nền video cho Windows
+# Naptop: app hình nền video cho Windows
 
-Bản đặc tả, ngày 2026-12-22. Trạng thái: chờ duyệt.
+Bản đặc tả, ngày 2026-12-22. Trạng thái: đã duyệt.
 
-"Phông" (lấy từ "phông nền") là tên tạm.
+Tên Naptop ghép "nap" (chợp mắt) với "desktop": hình nền biết ngủ khi không ai nhìn.
 
 ## 1. Mục tiêu
 
-Phông biến một video trong máy thành hình nền động của Windows. App dành cho bạn và cho những người tải về từ GitHub.
+Naptop biến một video trong máy thành hình nền động của Windows. App dành cho bạn và cho những người tải về từ GitHub.
 
 App đạt yêu cầu khi:
 
@@ -61,11 +61,11 @@ App dừng hoặc chạy lại trong vòng 1 giây kể từ lúc tình huống 
 - Mở app thì hiện cửa sổ cài đặt. Mở lần nữa thì cửa sổ đang có được đưa lên trước.
 - Đóng cửa sổ cài đặt thì hình nền vẫn chạy.
 - Khi khởi động cùng Windows, app chỉ chạy phần nền, không hiện cửa sổ.
-- Biểu tượng ở khay hệ thống có ba mục: mở Phông, tạm dừng hoặc chạy tiếp, thoát. Thoát là tắt hẳn và về lại hình nền Windows.
+- Biểu tượng ở khay hệ thống có ba mục: mở Naptop, tạm dừng hoặc chạy tiếp, thoát. Thoát là tắt hẳn và về lại hình nền Windows.
 
 ## 4. Giao diện
 
-![Bốn tình huống của giao diện](2026-12-22-phong-ui.png)
+![Bốn tình huống của giao diện](2026-12-22-naptop-ui.png)
 
 - Cửa sổ mở ở cỡ 900×600, nhỏ nhất 640×480. Lưới video tự xếp lại theo bề rộng.
 - Kiểu Fluent của Slint, thanh tiêu đề của Windows. Sáng, tối và màu nhấn theo Windows. Chỉ video có màu rực.
@@ -83,8 +83,8 @@ App dừng hoặc chạy lại trong vòng 1 giây kể từ lúc tình huống 
 
 | Tiến trình | Lệnh | Việc |
 |---|---|---|
-| Phần nền | `phong.exe --background` | Phát video, theo dõi cửa sổ, biểu tượng khay |
-| Cửa sổ cài đặt | `phong.exe` | Giao diện Slint, đóng là thoát hẳn |
+| Phần nền | `naptop.exe --background` | Phát video, theo dõi cửa sổ, biểu tượng khay |
+| Cửa sổ cài đặt | `naptop.exe` | Giao diện Slint, đóng là thoát hẳn |
 
 Mỗi loại chỉ chạy một bản. Cửa sổ cài đặt mở lên mà chưa thấy phần nền thì tự khởi động phần nền.
 
@@ -136,13 +136,13 @@ Thư viện ngoài chỉ gồm `windows`, `windows-registry` và `slint`, cộng
 ### 5.7 Nơi lưu
 
 ```text
-HKCU\Software\Phong
+HKCU\Software\Naptop
     Library     REG_MULTI_SZ   đường dẫn các video, theo thứ tự thêm vào
     Language    REG_SZ         vi hoặc en, chỉ có khi người dùng đã bấm đổi
-HKCU\Software\Phong\Monitors
+HKCU\Software\Naptop\Monitors
     <mã màn hình của Windows>   REG_SZ   đường dẫn video
 HKCU\Software\Microsoft\Windows\CurrentVersion\Run
-    Phong       REG_SZ         "<đường dẫn>\phong.exe" --background
+    Naptop      REG_SZ         "<đường dẫn>\naptop.exe" --background
 ```
 
 Mã màn hình là đường dẫn thiết bị mà Windows cấp, nên rút ra cắm lại vẫn nhận đúng. App không lưu gì ở nơi khác.
@@ -163,14 +163,14 @@ Mã màn hình là đường dẫn thiết bị mà Windows cấp, nên rút ra 
 
 - Không có code kết nối mạng, không thu thập dữ liệu.
 - Chạy với quyền người dùng thường, không bao giờ xin quyền admin.
-- Chỉ nạp DLL theo tên từ thư mục hệ thống của Windows, nên DLL lạ nằm cạnh `phong.exe` không được nạp.
+- Chỉ nạp DLL theo tên từ thư mục hệ thống của Windows, nên DLL lạ nằm cạnh `naptop.exe` không được nạp.
 - Code `unsafe` chỉ nằm ở các khối gọi thẳng Windows: `desktop`, `player`, `probe`, `background` và phần khởi động trong `main`.
 - Bật cảnh báo lỗ hổng thư viện (Dependabot) của GitHub cho kho mã nguồn.
 
 ## 8. Phát hành
 
-- **File cài đặt:** làm bằng Inno Setup, cài cho riêng người dùng vào `%LOCALAPPDATA%\Programs\Phong`. Lần cài đầu có ô chọn "Khởi động cùng Windows", đánh dấu sẵn. Nâng cấp thì giữ nguyên lựa chọn đang có.
-- **Gỡ cài đặt:** xóa app, mục khởi động cùng Windows và `HKCU\Software\Phong`. File video còn nguyên.
+- **File cài đặt:** làm bằng Inno Setup, cài cho riêng người dùng vào `%LOCALAPPDATA%\Programs\Naptop`. Lần cài đầu có ô chọn "Khởi động cùng Windows", đánh dấu sẵn. Nâng cấp thì giữ nguyên lựa chọn đang có.
+- **Gỡ cài đặt:** xóa app, mục khởi động cùng Windows và `HKCU\Software\Naptop`. File video còn nguyên.
 - **Build:** đẩy tag `v*` lên thì GitHub Actions chạy test, build, đóng gói, tạo chứng nhận nguồn gốc và soạn sẵn bản phát hành ở dạng nháp. Chủ kho tự bấm công bố.
 - **README** tiếng Việt và tiếng Anh, gồm: cách cài khi Windows cảnh báo app chưa ký số, cách kiểm tra chứng nhận nguồn gốc, nhắc tắt Wallpaper Engine hoặc Lively trước khi dùng, nhắc bản Windows N cần Media Feature Pack, và huy hiệu Slint mà giấy phép của Slint yêu cầu.
 - **Giấy phép:** MIT.
@@ -186,7 +186,7 @@ Mã màn hình là đường dẫn thiết bị mà Windows cấp, nên rút ra 
 | Đang phát | CPU dưới 2%, RAM dưới 150 MB mỗi video |
 | Cả hai màn hình nghỉ hẳn | CPU 0%, GPU 0%, RAM dưới 50 MB, bộ nhớ card đồ họa dưới 100 MB |
 | Dừng sau khi bị che, chạy lại sau khi lộ ra | Trong 1 giây, không chớp về hình nền tĩnh |
-| Đóng cửa sổ cài đặt | Chỉ còn một tiến trình `phong.exe` |
+| Đóng cửa sổ cài đặt | Chỉ còn một tiến trình `naptop.exe` |
 | Kết nối mạng | Không có kết nối nào trong suốt lúc chạy |
 
 RAM là cột Memory trong Task Manager. Để so sánh: Wallpaper Engine trên máy này giữ 867 MB bộ nhớ card đồ họa khi không dùng CPU (đo một lần, ngày 2026-12-22).
