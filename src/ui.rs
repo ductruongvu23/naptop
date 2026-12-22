@@ -1262,19 +1262,39 @@ mod tests {
         std::fs::write(path, out).expect("write bmp");
     }
 
-    /// A made-up sky: four colours from top to bottom, a little tilted.
-    fn gradient_still(stops: [u32; 4]) -> Image {
-        let (w, h) = (320u32, 180u32);
+    /// A made-up view: a sky of four colours, a sun or moon, and two rows of hills. With a `height`
+    /// of 0 the hills are the sea.
+    fn view(sky: [u32; 4], hills: [u32; 2], sun: [f32; 2], height: f32) -> Image {
+        type Rgb = [f32; 3];
+        let (w, h) = (270u32, 152u32);
+        let rgb = |c: u32| -> Rgb { [16, 8, 0].map(|shift| (c >> shift & 0xff) as f32) };
+        let mix = |a: Rgb, b: Rgb, t: f32| -> Rgb {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
+        };
+        let (light, scale) = (rgb(0xfff4dc), h as f32);
         let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
         for (i, px) in buf.make_mut_slice().iter_mut().enumerate() {
-            let (x, y) = (i as u32 % w, i as u32 / w);
-            let at = (y as f32 + x as f32 * 0.2) / (h as f32 + w as f32 * 0.2) * 3.0;
-            let k = (at as usize).min(2);
-            let mix = |shift: u32| {
-                let part = |c: u32| (c >> shift & 0xff) as f32;
-                (part(stops[k]) + (part(stops[k + 1]) - part(stops[k])) * (at - k as f32)) as u8
-            };
-            *px = Rgb8Pixel::new(mix(16), mix(8), mix(0));
+            let (x, y) = ((i as u32 % w) as f32 / scale, (i as u32 / w) as f32 / scale);
+            let at = (y / 0.7 * 3.0).min(2.999);
+            let k = at as usize;
+            let mut c = mix(rgb(sky[k]), rgb(sky[k + 1]), at.fract());
+            let d = (x - sun[0]).hypot(y - sun[1]);
+            c = mix(c, light, 0.5 * (-d * d * 25.0).exp());
+            c = mix(c, light, (0.08 - d) * scale);
+            let z = x + (sky[0] & 0xff) as f32; // other hills in each view
+            let far = 0.68 - height * (0.10 * (z * 4.0).sin() + 0.05 * (z * 9.0).sin());
+            let near = 0.86 - height * (0.07 * (z * 3.0).sin() + 0.03 * (z * 11.0).sin());
+            c = mix(c, rgb(hills[0]), (y - far) * scale);
+            c = mix(
+                c,
+                rgb(hills[1]),
+                (y - near) * if height == 0.0 { 3.0 } else { scale },
+            );
+            if height == 0.0 && y > far {
+                let glitter = 1.0 - (x - sun[0]).abs() / (0.05 + (y - far) * 0.4);
+                c = mix(c, light, glitter * (0.4 + 0.4 * (y * 150.0).sin()));
+            }
+            *px = Rgb8Pixel::new(c[0] as u8, c[1] as u8, c[2] as u8);
         }
         Image::from_rgb8(buf)
     }
@@ -1296,17 +1316,45 @@ mod tests {
         .expect("set headless platform");
 
         let win = SettingsWindow::new().expect("create SettingsWindow");
-        let pics: Vec<Image> = [
-            [0x1b2a49, 0x8e3b60, 0xf2784b, 0xffd08a],
-            [0x23364a, 0x5f7f92, 0xa9c0c9, 0xe6ecec],
-            [0x0b1026, 0x27315f, 0x6a4fa3, 0xe0679b],
-            [0x0d1f17, 0x1f4a2e, 0x6d8f3a, 0xf3e07a],
-            [0x06121f, 0x0f5f5a, 0x46c98b, 0x9b6bd6],
-            [0x0a3d62, 0x1f8fb3, 0x7fd8d4, 0xf6e7c1],
-        ]
-        .into_iter()
-        .map(gradient_still)
-        .collect();
+        let gone = [9.0, 9.0]; // no sun
+        let pics = [
+            view(
+                [0x1b2a49, 0x8e3b60, 0xf2784b, 0xffd08a],
+                [0x6b3a5e, 0x33244f],
+                [0.9, 0.6],
+                0.0,
+            ),
+            view(
+                [0x5f7f92, 0x8fabb8, 0xc3d3d8, 0xeef2f0],
+                [0x8fa6ae, 0x4f6973],
+                [1.3, 0.2],
+                1.6,
+            ),
+            view(
+                [0x0b1026, 0x1b2350, 0x4a3f86, 0x9a6fae],
+                [0x2a2a5c, 0x12142e],
+                [0.45, 0.25],
+                0.8,
+            ),
+            view(
+                [0x7fb7c9, 0xb5d8c6, 0xe6ecb4, 0xf7efc0],
+                [0x4f8a5b, 0x1f4a2e],
+                [1.35, 0.4],
+                1.0,
+            ),
+            view(
+                [0x06121f, 0x0f5f5a, 0x46c98b, 0x9b6bd6],
+                [0x123043, 0x07131d],
+                gone,
+                1.2,
+            ),
+            view(
+                [0x0a3d62, 0x1f8fb3, 0x7fd8d4, 0xf6e7c1],
+                [0x1f8fb3, 0x0a3d62],
+                [1.3, 0.3],
+                0.0,
+            ),
+        ];
 
         let render = |name: &str, width: u32, height: u32| {
             sw_window.set_size(slint::PhysicalSize::new(width, height));
@@ -1386,8 +1434,8 @@ mod tests {
                         problem: SharedString::default(),
                     });
                     for (name, pic) in [
-                        ("mua-dem-thanh-pho", &pics[2]),
-                        ("dom-dom-trong-rung", &pics[3]),
+                        ("trang-tren-doi", &pics[2]),
+                        ("rung-xanh", &pics[3]),
                         ("cuc-quang", &pics[4]),
                         ("Cảnh biển #1 100%", &pics[5]),
                     ] {
@@ -1451,7 +1499,7 @@ mod tests {
         }
         .format(&text::strings(Lang::Vi));
         let en_err = Banner::Import {
-            first_file: "canh-bien.mkv".into(),
+            first_file: "sea.mkv".into(),
             more: 2,
             reason: ImportFail::NeedsCodec("HEVC".into()),
         }
@@ -1542,7 +1590,7 @@ mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, true),
-            vi_err,
+            vi_err.clone(),
             false,
             false,
         );
@@ -1555,7 +1603,7 @@ mod tests {
             2,
             0,
             make_tiles(Lang::En, Some(0), true, true),
-            en_err,
+            en_err.clone(),
             true,
             false,
         );
@@ -1587,22 +1635,40 @@ mod tests {
         );
         render("dark-900x600-en", 900, 600);
 
-        // 11. and 12. The pictures in the READMEs (docs/): two full rows, with a picture in each tile.
-        for (lang, name) in [(Lang::Vi, "readme-vi"), (Lang::En, "readme-en")] {
-            let shown = make_tiles(lang, Some(0), false, false);
-            let mut tiles: Vec<Tile> = shown.iter().take(6).collect();
-            tiles[0].picture = gradient_still([0x0a1f4d, 0x2a5bd7, 0x8fb8ff, 0xdfeaff]);
-            setup(
-                ColorScheme::Dark,
-                lang,
-                2,
-                0,
-                ModelRc::new(VecModel::from(tiles)),
-                (String::new(), String::new()),
-                false,
-                false,
-            );
-            render(name, 900, 600);
+        // 11. to 16. The pictures in the READMEs (docs/): the window, the first start, an error.
+        let windows = view(
+            [0x0a1f4d, 0x1c46b0, 0x4f8bf0, 0xbcd6ff],
+            [0x2a5bd7, 0x0f2f86],
+            gone,
+            1.0,
+        );
+        let en_names = [
+            "sunset-over-the-sea",
+            "mist-on-the-mountains",
+            "moon-over-the-hills",
+            "green-forest",
+            "northern-lights",
+        ];
+        for (lang, code, error) in [(Lang::Vi, "vi", vi_err), (Lang::En, "en", en_err)] {
+            let named = |missing: bool| -> ModelRc<Tile> {
+                let shown = make_tiles(lang, Some(0), false, missing);
+                let mut tiles: Vec<Tile> = shown.iter().take(6).collect();
+                tiles[0].picture = windows.clone();
+                if lang == Lang::En {
+                    for (tile, name) in tiles[1..].iter_mut().zip(en_names) {
+                        tile.name = name.into();
+                    }
+                }
+                ModelRc::new(VecModel::from(tiles))
+            };
+            for (name, height, tiles, error) in [
+                ("window", 600, named(false), Default::default()),
+                ("first", 600, make_empty(lang), Default::default()),
+                ("error", 440, named(true), error),
+            ] {
+                setup(ColorScheme::Dark, lang, 2, 0, tiles, error, false, false);
+                render(&format!("readme-{name}-{code}"), 900, height);
+            }
         }
 
         // Verify keyboard navigation: Tab reaches tiles, Right/Left/Down/Up arrows move between tiles,

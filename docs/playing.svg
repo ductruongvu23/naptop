@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 330" width="250" height="165">
+  <style>
+    .a { animation: drift 5s linear infinite }
+    .b { animation: drift 8s linear infinite reverse }
+    .c { animation: shine 2.5s ease-in-out infinite alternate }
+    @keyframes drift { to { transform: translateX(80px) } }
+    @keyframes shine { to { opacity: .35 } }
+    @media (prefers-reduced-motion: reduce) { .a, .b, .c { animation: none } }
+  </style>
+  <defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#1b2a49"/><stop offset=".4" stop-color="#8e3b60"/><stop offset=".78" stop-color="#f2784b"/><stop offset="1" stop-color="#ffd08a"/></linearGradient></defs>
+  <path d="M215 292h70l8 24h-86z" fill="#5c5c66"/><rect x="170" y="313" width="160" height="10" rx="5" fill="#73737e"/>
+  <rect x="10" y="14" width="480" height="284" rx="14" fill="#2b2b31"/>
+  <svg x="22" y="26" width="456" height="258" viewBox="0 0 456 258">
+    <rect width="456" height="152" fill="url(#sky)"/>
+    <circle cx="270" cy="132" r="62" fill="#fff4dc" opacity=".2"/>
+    <circle cx="270" cy="132" r="30" fill="#fff4dc"/>
+    <rect y="150" width="456" height="108" fill="#7a3f68"/>
+    <g class="c" fill="#ffe2b0"><rect x="236" y="156" width="68" height="4" rx="2"/><rect x="248" y="165" width="44" height="4" rx="2"/></g>
+    <path class="a" d="M-80 176q20-9 40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0V400H-80z" fill="#59305f"/>
+    <path class="b" d="M-80 200q20-9 40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0V400H-80z" fill="#3d2552"/><g transform="translate(20 18)"><path d="M0 5a4 4 0 0 1 4-4h10l5 5h15a4 4 0 0 1 4 4v17a4 4 0 0 1-4 4H4a4 4 0 0 1-4-4z" fill="#ffca5f"/><path d="M0 13h38v14a4 4 0 0 1-4 4H4a4 4 0 0 1-4-4z" fill="#f0a93b"/></g><g transform="translate(21 66)"><path d="M5 9h26l-3 23a4 4 0 0 1-4 3H12a4 4 0 0 1-4-3z" fill="#e6ebf0"/><path d="M3 4h30v5H3zM13 0h10v4H13z" fill="#aeb8c2"/></g><rect y="234" width="456" height="24" fill="#202026"/><rect x="188" y="240" width="12" height="12" rx="3" fill="#6cb8ff"/><rect x="205" y="240" width="12" height="12" rx="3" fill="#ffca5f"/><rect x="222" y="240" width="12" height="12" rx="3" fill="#7fd89b"/><rect x="239" y="240" width="12" height="12" rx="3" fill="#ff8f8f"/><rect x="256" y="240" width="12" height="12" rx="3" fill="#c8a6ff"/><svg x="424" y="238" width="16" height="16" viewBox="0 0 256 256"><rect x="8" y="24" width="240" height="208" rx="44" fill="#5551A3"/><path d="M96 72v112l88-56z" fill="#fff"/></svg>
+  </svg>
+  <circle cx="462" cy="36" r="28" fill="#23874b" stroke="#fff" stroke-width="5"/><path d="M454 23v26l21-13z" fill="#fff"/>
+</svg>

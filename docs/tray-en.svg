@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 300" width="560" height="262">
+  <style>
+    .a { animation: drift 5s linear infinite }
+    .b { animation: drift 8s linear infinite reverse }
+    .c { animation: shine 2.5s ease-in-out infinite alternate }
+    @keyframes drift { to { transform: translateX(80px) } }
+    @keyframes shine { to { opacity: .35 } }
+    @media (prefers-reduced-motion: reduce) { .a, .b, .c { animation: none } }
+  </style>
+  <defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#1b2a49"/><stop offset=".4" stop-color="#8e3b60"/><stop offset=".78" stop-color="#f2784b"/><stop offset="1" stop-color="#ffd08a"/></linearGradient><clipPath id="round"><rect width="640" height="300" rx="12"/></clipPath></defs>
+  <g clip-path="url(#round)">
+    <rect width="640" height="132" fill="url(#sky)"/>
+    <circle cx="200" cy="112" r="62" fill="#fff4dc" opacity=".2"/>
+    <circle cx="200" cy="112" r="30" fill="#fff4dc"/>
+    <rect y="130" width="640" height="170" fill="#7a3f68"/>
+    <g class="c" fill="#ffe2b0"><rect x="166" y="136" width="68" height="4" rx="2"/><rect x="178" y="145" width="44" height="4" rx="2"/></g>
+    <path class="a" d="M-80 156q20-9 40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0V400H-80z" fill="#59305f"/>
+    <path class="b" d="M-80 180q20-9 40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0t40 0V400H-80z" fill="#3d2552"/>
+    <rect y="248" width="640" height="52" fill="#202026"/>
+    <g fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M364 278l8-8 8 8"/>
+      <path d="M476 269a17 17 0 0 1 24 0M481 275a10 10 0 0 1 14 0"/><path d="M516 270v8h5l7 6v-20l-7 6zM534 268a8 8 0 0 1 0 12"/>
+    </g>
+    <circle cx="488" cy="281" r="2.4" fill="#fff"/>
+    <text x="616" y="280" text-anchor="end" font-family="Segoe UI, system-ui, sans-serif" font-size="19" fill="#fff">9:41</text>
+    <rect x="406" y="253" width="42" height="42" rx="8" fill="#fff" opacity=".16"/><svg x="412" y="259" width="30" height="30" viewBox="0 0 256 256"><rect x="8" y="24" width="240" height="208" rx="44" fill="#5551A3"/><path d="M96 72v112l88-56z" fill="#fff"/></svg>
+  </g>
+  <g transform="translate(424 96)" font-family="Segoe UI, system-ui, sans-serif" font-size="19" fill="#fff">
+    <rect width="196" height="142" rx="9" fill="#2b2b31" stroke="#4d4d57"/>
+    <text x="24" y="33">Open Naptop</text><text x="24" y="71">Pause</text><text x="24" y="120">Exit</text><path d="M12 88h172" stroke="#4d4d57" stroke-width="1.5"/>
+  </g>
+  <path d="M434 276v22l5-5 4 9 5-2-4-9h7z" fill="#fff" stroke="#17171a" stroke-width="1.6" stroke-linejoin="round" transform="translate(9 3)"/>
+</svg>
