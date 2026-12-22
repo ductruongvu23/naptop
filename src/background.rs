@@ -65,10 +65,8 @@ const ICON_RESOURCE_ID: usize = 1;
 static BG_HWND: AtomicUsize = AtomicUsize::new(0);
 static EVAL_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
-#[allow(dead_code)] // Used by ui in Task 8.
 pub struct Remote(HWND);
 
-#[allow(dead_code)] // Used by ui in Task 8.
 impl Remote {
     pub fn find() -> Option<Remote> {
         // SAFETY: Looking up our own background window by its static class name.

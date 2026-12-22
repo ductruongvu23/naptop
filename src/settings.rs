@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Used by background and ui in Tasks 6 and 8.
-
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows_core::Error;
 use windows_registry::{Key, LOCAL_MACHINE, Result};

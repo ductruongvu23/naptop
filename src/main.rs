@@ -9,6 +9,7 @@ mod probe;
 mod settings;
 mod state;
 mod text;
+mod ui;
 mod video;
 
 #[allow(unsafe_code)]
@@ -93,7 +94,7 @@ fn main() {
                 startup::bring_settings_to_front();
                 return;
             };
-            // Settings window is added in Task 8.
+            let _ = ui::run();
         }
         Some(_) => {}
     }

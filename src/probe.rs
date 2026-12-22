@@ -1,5 +1,4 @@
 #![allow(unsafe_code)]
-#![allow(dead_code)] // Used by ui in Task 8.
 
 use crate::video;
 use std::mem::size_of;
