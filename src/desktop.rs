@@ -14,8 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
     GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LWA_ALPHA, MONITORINFOF_PRIMARY, SMTO_NORMAL, SendMessageTimeoutW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    LWA_ALPHA, MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -128,17 +128,20 @@ pub fn icon_layer() -> Option<HWND> {
     // Undocumented message that asks Progman to spawn/prepare the wallpaper WorkerW layer.
     let mut ignored = 0usize;
     // SAFETY: `progman` is a valid HWND and `ignored` is a valid stack slot for the result.
-    let _ = unsafe {
+    let sent = unsafe {
         SendMessageTimeoutW(
             progman,
             0x052C,
             WPARAM(0xD),
             LPARAM(1),
-            SMTO_NORMAL,
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
             1000,
             Some(&mut ignored),
         )
     };
+    if sent.0 == 0 {
+        return None;
+    }
 
     // Windows 11 24H2+: WorkerW is a child of Progman behind SHELLDLL_DefView.
     // SAFETY: `progman` is a valid HWND.
@@ -156,7 +159,6 @@ pub fn icon_layer() -> Option<HWND> {
     found
 }
 
-#[allow(dead_code)] // Used by background and ui in Tasks 6 and 8.
 pub fn locale() -> (String, u16) {
     use windows::Win32::Globalization::{GetUserDefaultGeoName, GetUserDefaultUILanguage};
 
@@ -182,7 +184,6 @@ pub enum Opacity {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Fields read by background loop in Task 6.
 pub struct TopWindow {
     pub class: String,
     pub rect: Rect,
@@ -212,7 +213,6 @@ fn is_shell_surface(class: &str) -> bool {
     class.starts_with("XamlExplorerHostIslandWindow") || SHELL_CLASSES.contains(&class)
 }
 
-#[allow(dead_code)] // Used by background loop in Task 6.
 pub fn hides_wallpaper(w: &TopWindow) -> bool {
     if w.minimized || w.cloaked || w.click_through || w.ours {
         return false;
@@ -226,7 +226,6 @@ pub fn hides_wallpaper(w: &TopWindow) -> bool {
     !is_shell_surface(&w.class)
 }
 
-#[allow(dead_code)] // Used by background loop in Task 6.
 pub fn is_fullscreen(w: &TopWindow, monitor: Rect) -> bool {
     if monitor.right <= monitor.left || monitor.bottom <= monitor.top {
         return false;
@@ -348,12 +347,10 @@ fn visible_top_windows() -> Vec<(HWND, TopWindow)> {
     state.out
 }
 
-#[allow(dead_code)] // Used by background loop in Task 6.
 pub fn top_windows() -> Vec<TopWindow> {
     visible_top_windows().into_iter().map(|(_, w)| w).collect()
 }
 
-#[allow(dead_code)] // Used by background loop in Task 6.
 pub fn foreground() -> Option<TopWindow> {
     // SAFETY: `GetForegroundWindow` takes no pointers and returns the active top-level HWND or null.
     let hwnd = unsafe { GetForegroundWindow() };

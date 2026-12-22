@@ -113,7 +113,6 @@ function Get-Role {
     $wmi = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
     $cmd = if ($wmi) { [string]$wmi.CommandLine } else { '' }
     if ($cmd -match '--background') { return 'background' }
-    if ($cmd -match '--try') { return 'try' }
     return 'settings'
 }
 

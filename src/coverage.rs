@@ -32,7 +32,6 @@ fn area_u64(r: Rect) -> u64 {
     (w as u64) * (h as u64)
 }
 
-#[allow(dead_code)] // Used by background loop in Task 6.
 pub fn visible_fraction(area: Rect, covers: &[Rect]) -> f64 {
     let total = area_u64(area);
     if total == 0 {
@@ -87,7 +86,6 @@ pub fn visible_fraction(area: Rect, covers: &[Rect]) -> f64 {
     remaining as f64 / total as f64
 }
 
-#[allow(dead_code)] // Used by background loop in Task 6.
 pub fn is_covered(work_area: Rect, covers: &[Rect]) -> bool {
     visible_fraction(work_area, covers) < 0.01
 }

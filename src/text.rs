@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Used by background and ui in Tasks 6 and 8.
-
 const LANG_VIETNAMESE: u16 = 0x2A;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

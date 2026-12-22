@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Used by background loop in Task 6.
-
 use std::time::{Duration, Instant};
 
 pub const REST_AFTER: Duration = Duration::from_secs(10);

@@ -40,13 +40,6 @@ const MAX_SEEK_FORWARD: Duration = Duration::from_millis(400);
 pub(crate) static LIVE_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Stats {
-    pub shown: u64,
-    pub skipped: u64,
-    pub max_gap_ms: f64,
-}
-
 // SAFETY: DXGI swap chains are free-threaded COM objects safe to hand to DirectComposition.
 struct SendUnknown(IUnknown);
 unsafe impl Send for SendUnknown {}
@@ -85,9 +78,6 @@ struct Shared {
     cmd: AtomicU8,
     wake: OwnedHandle,
     pos_bits: AtomicU64,
-    shown: AtomicU64,
-    skipped: AtomicU64,
-    max_gap_us: AtomicU64,
     handoff: Mutex<(Option<SendUnknown>, Option<SendBitmap>)>,
 }
 
@@ -118,9 +108,6 @@ impl Worker {
             cmd: AtomicU8::new(if paused { CMD_PAUSE } else { CMD_PLAY }),
             wake,
             pos_bits: AtomicU64::new(start_at.to_bits()),
-            shown: AtomicU64::new(0),
-            skipped: AtomicU64::new(0),
-            max_gap_us: AtomicU64::new(0),
             handoff: Mutex::new((None, None)),
         });
         let (ws, notify_raw, monitor_raw) =
@@ -161,13 +148,6 @@ impl Worker {
 
     pub(crate) fn position(&self) -> f64 {
         f64::from_bits(self.shared.pos_bits.load(Ordering::Relaxed))
-    }
-    pub(crate) fn stats(&self) -> Stats {
-        Stats {
-            shown: self.shared.shown.load(Ordering::Relaxed),
-            skipped: self.shared.skipped.load(Ordering::Relaxed),
-            max_gap_ms: self.shared.max_gap_us.load(Ordering::Relaxed) as f64 / 1000.0,
-        }
     }
     pub(crate) fn take_swapchain(&self) -> Option<IUnknown> {
         self.shared.handoff.lock().ok()?.0.take().map(|s| s.0)
@@ -1032,9 +1012,7 @@ fn run_session(
         (first.file_hns as f64 / 10_000_000.0).to_bits(),
         Ordering::Relaxed,
     );
-    sh.shown.fetch_add(1, Ordering::Relaxed);
-    let (mut origin, mut base, mut last_present, mut last_shown) =
-        (Instant::now(), first.timeline_hns, Instant::now(), first);
+    let (mut origin, mut base, mut last_shown) = (Instant::now(), first.timeline_hns, first);
     let mut queue = VecDeque::with_capacity(QUEUE_DEPTH);
     while queue.len() < QUEUE_DEPTH && sh.cmd() < CMD_CLOSE {
         let Some(f) = dec.read_frame(true)? else {
@@ -1061,7 +1039,6 @@ fn run_session(
                 if let Some(n) = queue.front() {
                     origin = Instant::now();
                     base = n.timeline_hns;
-                    last_present = origin;
                 }
                 continue;
             }
@@ -1080,7 +1057,6 @@ fn run_session(
         }
         while queue.len() > 1 && Instant::now() >= due_of(&queue[1], origin, base) {
             let _ = queue.pop_front();
-            sh.skipped.fetch_add(1, Ordering::Relaxed);
             if let Some(f) = dec.read_frame(true)? {
                 queue.push_back(f);
             }
@@ -1109,17 +1085,10 @@ fn run_session(
         proc.blt(&frame, &out_view)?;
         // SAFETY: Presenting to the composition swap chain; DWM composes tear-free on VSync.
         unsafe { sc.Present(0, DXGI_PRESENT(0)).ok()? };
-        let now = Instant::now();
-        sh.max_gap_us.fetch_max(
-            now.duration_since(last_present).as_micros() as u64,
-            Ordering::Relaxed,
-        );
-        last_present = now;
         sh.pos_bits.store(
             (frame.file_hns as f64 / 10_000_000.0).to_bits(),
             Ordering::Relaxed,
         );
-        sh.shown.fetch_add(1, Ordering::Relaxed);
         last_shown = frame;
         while queue.len() < QUEUE_DEPTH && sh.cmd() < CMD_CLOSE {
             let Some(f) = dec.read_frame(true)? else {

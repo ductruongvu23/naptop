@@ -2,7 +2,7 @@
 
 use crate::desktop::Monitor;
 use crate::video::{
-    CMD_CLOSE, CMD_PAUSE, CMD_PLAY, CMD_STOP, EV_CLOSED, EV_FAILED, EV_SHOWN, Stats, Worker,
+    CMD_CLOSE, CMD_PAUSE, CMD_PLAY, CMD_STOP, EV_CLOSED, EV_FAILED, EV_SHOWN, Worker,
 };
 use std::ffi::c_void;
 use std::sync::Once;
@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{IUnknown, PCWSTR, Result, w};
 
 pub const WM_PLAYER: u32 = WM_APP + 1;
+pub(crate) const WM_WALLPAPER_DESTROYED: u32 = WM_APP + 5;
 
 // Unique across all Player instances so a shared notify HWND can fan out WM_PLAYER safely.
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
@@ -61,7 +62,6 @@ pub struct Player {
     closing: Vec<Worker>,
     paused: bool,
     last_position: f64,
-    last_stats: Stats,
 }
 
 impl Drop for Player {
@@ -74,10 +74,16 @@ impl Drop for Player {
         }
         self.current_surface = None;
         self.clear_backdrop();
-        // SAFETY: Destroying the wallpaper and backdrop windows owned by this Player.
+        // SAFETY: Clearing GWLP_USERDATA marks this destroy as intentional so WM_NCDESTROY does not trigger reattach.
+        // Explorer may have already destroyed these child windows when restarting; IsWindow guards both calls.
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
-            let _ = DestroyWindow(self.backdrop);
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            if IsWindow(Some(self.backdrop)).as_bool() {
+                let _ = DestroyWindow(self.backdrop);
+            }
         }
     }
 }
@@ -88,6 +94,21 @@ unsafe extern "system" fn wallpaper_wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        // SAFETY: Reading and clearing the notify HWND stored in GWLP_USERDATA; non-zero means Windows destroyed this window externally.
+        unsafe {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if raw != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_WALLPAPER_DESTROYED,
+                    WPARAM(hwnd.0 as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
     // SAFETY: Forwarding all messages to the default window procedure.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -291,6 +312,10 @@ fn create_windows(layer: HWND, mon: &Monitor) -> Result<(HWND, HWND, HWND)> {
 impl Player {
     pub fn new(layer: HWND, monitor: &Monitor, notify: HWND) -> Result<Player> {
         let (hwnd, backdrop, backdrop_after) = create_windows(layer, monitor)?;
+        // SAFETY: Recording notify HWND on our wallpaper window so external destruction posts WM_WALLPAPER_DESTROYED.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, notify.0 as isize);
+        }
         // SAFETY: Device-independent DirectComposition device outlives closed workers during rest.
         let (dcomp, _target, root): (IDCompositionDesktopDevice, _, _) = unsafe {
             let d: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
@@ -317,8 +342,15 @@ impl Player {
             closing: Vec::new(),
             paused: false,
             last_position: 0.0,
-            last_stats: Stats::default(),
         })
+    }
+
+    pub(crate) fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.active.is_none() && self.closing.is_empty()
     }
 
     fn set_backdrop(&mut self, bmp: HBITMAP) {
@@ -338,10 +370,12 @@ impl Player {
 
     fn clear_backdrop(&mut self) {
         if let Some(old) = self.backdrop_bmp.take() {
-            // SAFETY: Hiding the backdrop and clearing GWLP_USERDATA before deleting the bitmap.
+            // SAFETY: Hiding the backdrop if still alive and clearing GWLP_USERDATA before deleting the bitmap.
             unsafe {
-                let _ = ShowWindow(self.backdrop, SW_HIDE);
-                SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, 0);
+                if IsWindow(Some(self.backdrop)).as_bool() {
+                    let _ = ShowWindow(self.backdrop, SW_HIDE);
+                    SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, 0);
+                }
                 let _ = DeleteObject(HGDIOBJ(old.0));
             }
         }
@@ -353,7 +387,6 @@ impl Player {
         }
         self.paused = false;
         self.last_position = at.max(0.0);
-        self.last_stats = Stats::default();
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         self.active = Some(Worker::spawn(
             token,
@@ -367,7 +400,6 @@ impl Player {
         Ok(())
     }
 
-    #[allow(dead_code)] // Used by background loop in Task 6.
     pub fn play(&mut self) {
         self.paused = false;
         if let Some(w) = &self.active {
@@ -375,7 +407,6 @@ impl Player {
         }
     }
 
-    #[allow(dead_code)] // Used by background loop in Task 6.
     pub fn pause(&mut self) {
         self.paused = true;
         self.last_position = self.position();
@@ -386,7 +417,6 @@ impl Player {
 
     pub fn close(&mut self) {
         self.last_position = self.position();
-        self.last_stats = self.stats();
         if let Some(w) = self.active.take() {
             w.send(CMD_CLOSE);
             self.closing.push(w);
@@ -399,10 +429,6 @@ impl Player {
             .map(Worker::position)
             .filter(|p| p.is_finite() && *p >= 0.0)
             .unwrap_or(self.last_position)
-    }
-
-    pub(crate) fn stats(&self) -> Stats {
-        self.active.as_ref().map_or(self.last_stats, Worker::stats)
     }
 
     pub fn on_message(&mut self, token: usize, lparam: isize) -> Option<Signal> {
