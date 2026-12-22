@@ -109,10 +109,10 @@ Thư viện ngoài chỉ gồm `windows`, `windows-registry` và `slint`, cộng
 
 ### 5.3 Phát video
 
-- Dùng `IMFMediaEngineEx` của Windows ở chế độ windowless swap chain, gắn vào một visual của DirectComposition. Windows giải mã, co giãn và hiện hình, app không xử lý từng khung.
+- Đọc video bằng `IMFSourceReader`, mỗi màn hình một luồng riêng và chỉ mở phần hình, nên không đụng tới âm thanh. Card đồ họa giải mã, cắt và co giãn từng khung vào swap chain của app, gắn vào một visual của DirectComposition. Cách đầu tiên là `IMFMediaEngineEx`, nhưng đo thật thì nó khựng 0,3–0,4 giây mỗi lần lặp, giữ kênh âm thanh mở và mất 1,4 giây để chạy lại.
 - Mỗi màn hình có bộ phát riêng, chạy trên card đồ họa đang nối với màn hình đó để không phải chép hình giữa hai card.
 - **Nghỉ hẳn:** nhớ vị trí đang phát, đóng bộ phát và thiết bị Direct3D, giữ lại khung hình cuối.
-- **Chạy lại:** dựng bộ phát mới, tua tới vị trí đã nhớ, và chỉ thay khung hình cũ khi khung mới đã sẵn sàng, để không chớp về hình nền tĩnh.
+- **Chạy lại:** dựng bộ phát mới, tua tới gần vị trí đã nhớ (tua nhiều nhất 0,4 giây), và chỉ thay khung hình cũ khi khung mới đã sẵn sàng, để không chớp về hình nền tĩnh.
 
 ### 5.4 Đặt cửa sổ sau icon
 
