@@ -80,6 +80,7 @@ pub struct Strings {
     pub not_saved: &'static str,
     pub unsupported: &'static str,
     pub report: &'static str,
+    pub no_media: &'static str,
     pub close: &'static str,
     pub videos: &'static str,
 }
@@ -118,6 +119,7 @@ pub fn strings(lang: Lang) -> Strings {
             not_saved: "Không lưu được thay đổi ({code}).",
             unsupported: "Naptop chưa hỗ trợ bản Windows này.",
             report: "Hãy báo lỗi trên GitHub, ghi kèm số bản dựng {build}.",
+            no_media: "Windows trên máy này thiếu Media Feature Pack nên chưa phát được video.\n\nHãy cài nó trong Settings, mục Optional features, rồi mở lại Naptop.",
             close: "Đóng",
             videos: "Video",
         },
@@ -153,6 +155,7 @@ pub fn strings(lang: Lang) -> Strings {
             not_saved: "Couldn't save the change ({code}).",
             unsupported: "Naptop doesn't support this version of Windows yet.",
             report: "Please report it on GitHub and include build {build}.",
+            no_media: "Windows on this PC can't play videos yet, because the Media Feature Pack is missing.\n\nInstall it in Settings under Optional features, then open Naptop again.",
             close: "Close",
             videos: "Videos",
         },

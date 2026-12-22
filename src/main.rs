@@ -16,17 +16,29 @@ mod video;
 mod startup {
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
     use windows::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        FindWindowW, IsIconic, MB_ICONERROR, MessageBoxW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        ShowWindow,
     };
-    use windows_core::{PCWSTR, w};
+    use windows_core::{HSTRING, PCWSTR, w};
 
     pub fn harden_dll_search() {
         // SAFETY: Process-wide DLL search hardening before any delayed DLL loads.
         let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
+
+    /// Windows N comes without it. It loads at its first use, which would end the app without a word.
+    pub fn has_media_foundation() -> bool {
+        // SAFETY: Loading a system DLL by name; it stays loaded.
+        unsafe { LoadLibraryExW(w!("mfreadwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok()
+    }
+
+    pub fn show_error(text: &str) {
+        // SAFETY: A message box without an owner; both strings outlive the call.
+        unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Naptop"), MB_ICONERROR) };
     }
 
     pub struct SingleInstance(HANDLE);
@@ -87,13 +99,19 @@ fn main() {
             let Some(_guard) = startup::background_mutex() else {
                 return;
             };
-            let _ = background::run();
+            if startup::has_media_foundation() {
+                let _ = background::run();
+            }
         }
         None => {
             let Some(_guard) = startup::settings_mutex() else {
                 startup::bring_settings_to_front();
                 return;
             };
+            if !startup::has_media_foundation() {
+                startup::show_error(text::strings(background::read_language()).no_media);
+                return;
+            }
             let _ = ui::run();
         }
         Some(_) => {}
