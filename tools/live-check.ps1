@@ -30,10 +30,12 @@ if (-not (Test-Path -LiteralPath $Video)) {
 }
 
 if (-not ('NaptopLiveHelper' -as [type])) {
-    Add-Type -Language CSharp -TypeDefinition @"
+    Add-Type -Language CSharp -ReferencedAssemblies System.Drawing -TypeDefinition @"
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -58,6 +60,10 @@ public static class NaptopLiveHelper {
     private const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
     private const uint SWP_SHOWWINDOW = 0x0040;
     private const int SW_SHOW = 5;
+    private const int SW_MAXIMIZE = 3;
+    private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
+    public const uint WM_DISPLAYCHANGE = 0x007E;
+    public const ushort VK_D = 0x44;
 
     private const uint INPUT_KEYBOARD = 1;
     private const uint KEYEVENTF_KEYUP = 0x0002;
@@ -246,6 +252,68 @@ public static class NaptopLiveHelper {
     private static extern IntPtr GetModuleHandle(string lpModuleName);
     [DllImport("gdi32.dll")]
     private static extern IntPtr CreateSolidBrush(uint crColor);
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WINDOWPLACEMENT {
+        public int length, flags, showCmd;
+        public int minX, minY, maxX, maxY;
+        public RECT normal;
+    }
+
+    // Win+D makes Windows forget which windows MinimizeAll put away, so they are remembered here.
+    private static readonly List<KeyValuePair<IntPtr, WINDOWPLACEMENT>> _open = new List<KeyValuePair<IntPtr, WINDOWPLACEMENT>>();
+
+    public static void RememberOpenWindows() {
+        _open.Clear();
+        EnumWindows((IntPtr h, IntPtr lp) => {
+            if (IsWindowVisible(h) && !IsIconic(h)) {
+                var wp = new WINDOWPLACEMENT();
+                wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                if (GetWindowPlacement(h, ref wp)) _open.Add(new KeyValuePair<IntPtr, WINDOWPLACEMENT>(h, wp));
+            }
+            return true;
+        }, IntPtr.Zero);
+        _open.Reverse(); // the lowest window first, so the order stays the same
+    }
+
+    public static int ReopenWindows() {
+        int count = 0;
+        foreach (var entry in _open) {
+            if (!IsIconic(entry.Key)) continue;
+            var wp = entry.Value;
+            SetWindowPlacement(entry.Key, ref wp);
+            count++;
+        }
+        return count;
+    }
+
+    // What the screen shows, as B, G, R, unused.
+    public static byte[] Screenshot(int left, int top, int width, int height) {
+        using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppRgb)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.CopyFromScreen(left, top, 0, 0, bmp.Size);
+            }
+            var data = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, bmp.PixelFormat);
+            var px = new byte[data.Stride * height];
+            Marshal.Copy(data.Scan0, px, 0, px.Length);
+            bmp.UnlockBits(data);
+            return px;
+        }
+    }
+
+    public static double MeanDifference(byte[] a, byte[] b) {
+        long sum = 0;
+        for (int i = 0; i < a.Length; i++) {
+            if (i % 4 != 3) sum += Math.Abs(a[i] - b[i]);
+        }
+        return sum / (a.Length * 0.75);
+    }
 
     public static void EnablePerMonitorV2Dpi() {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
@@ -522,6 +590,16 @@ public static class NaptopLiveHelper {
         return created;
     }
 
+    public static void ShowMaximizedWindow(int left, int top) {
+        RunOnHost(() => {
+            IntPtr h = CreateWindowEx(0, "NaptopLiveCheckCover", "NaptopLiveCheck", WS_OVERLAPPEDWINDOW,
+                left + 100, top + 100, 800, 600, IntPtr.Zero, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+            if (h == IntPtr.Zero) return;
+            _coverWindows.Add(h);
+            ShowWindow(h, SW_MAXIMIZE);
+        });
+    }
+
     public static void CloseAllCoverWindows() {
         if (_ctrlHwnd == IntPtr.Zero) return;
         RunOnHost(() => {
@@ -602,6 +680,36 @@ function Wait-Statuses {
         }
         Start-Sleep -Milliseconds 50
     }
+}
+
+# A band below the middle of monitor 1, where every frame of the sample differs from the one before.
+# (Other parts of it stand still for more than a second.)
+function Get-WallpaperPiece {
+    param($Rect)
+    $w = $Rect.Right - $Rect.Left
+    $h = $Rect.Bottom - $Rect.Top
+    return ,([NaptopLiveHelper]::Screenshot($Rect.Left + [int]($w / 4), $Rect.Top + [int]($h * 0.6), [int]($w / 2), [int]($h * 0.14)))
+}
+
+# Average difference per colour channel between two pictures 400 ms apart.
+function Get-Movement {
+    param($Rect)
+    $a = Get-WallpaperPiece $Rect
+    Start-Sleep -Milliseconds 400
+    $b = Get-WallpaperPiece $Rect
+    return [NaptopLiveHelper]::MeanDifference($a, $b)
+}
+
+# Waits until the picture changes. 'Playing' is reported before the first new frame is there.
+function Wait-Movement {
+    param($Rect, [int]$TimeoutMs)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $first = Get-WallpaperPiece $Rect
+    do {
+        Start-Sleep -Milliseconds 30
+        $difference = [NaptopLiveHelper]::MeanDifference($first, (Get-WallpaperPiece $Rect))
+    } while ($difference -le 0.2 -and $sw.ElapsedMilliseconds -lt $TimeoutMs)
+    return @{ Moved = $difference -gt 0.2; ElapsedMs = [int]$sw.ElapsedMilliseconds }
 }
 
 $script:Failures = 0
@@ -711,6 +819,7 @@ try {
         }
     } finally { $mk.Dispose() }
 
+    [NaptopLiveHelper]::RememberOpenWindows()
     $shell.MinimizeAll()
     $minimized = $true
     Start-Sleep -Milliseconds 600
@@ -743,7 +852,9 @@ try {
     Report-Check -Name '1.uncovered' -Ok $r.Matched -Expected ($bothPlaying -join ', ') -Actual ($r.Actual -join ', ') -Extra "$($r.ElapsedMs)ms"
 
     # Let frames settle so GPU memory baseline is steady before bounds and rest tests.
-    Start-Sleep -Milliseconds 800
+    Start-Sleep -Milliseconds 400
+    $moves = Get-Movement $mon1.Rect
+    Report-Check -Name '14.picture_moves' -Ok ($moves -gt 0.2) -Expected 'difference > 0.2' -Actual ('{0:F2}' -f $moves)
 
     # 12 (checked while all monitors are actively playing): NaptopWallpaper bounds match monitors
     $wpWins = @([NaptopLiveHelper]::FindNaptopWindows() | Where-Object { $_.ClassName -eq 'NaptopWallpaper' })
@@ -847,14 +958,59 @@ try {
         -Actual ("$($r.Actual -join ', '), $($wpAfter.Count) NaptopWallpaper windows") `
         -Extra $reapplyNote
 
-    # 10. set_paused(1) then set_paused(0)
+    # 10. set_paused(1), the picture stands still and stays, then set_paused(0)
     [void][NaptopLiveHelper]::PostMessage($bgHwnd, [NaptopLiveHelper]::WM_SET_PAUSED, [IntPtr]1, [IntPtr]::Zero)
     $rPause = Wait-Statuses -BgHwnd $bgHwnd -Expected $bothPaused -TimeoutMs 1500
+    Start-Sleep -Milliseconds 300
+    $frozen = Get-WallpaperPiece $mon1.Rect
+    $movesPaused = Get-Movement $mon1.Rect
+    $sinceP = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 500
+        $gpuPaused = Get-GpuDedicatedMb -ProcessId $proc.Id
+    } while ($gpuPaused -ne 0.0 -and $sinceP.ElapsedMilliseconds -lt 14000)
+    $afterRest = [NaptopLiveHelper]::MeanDifference($frozen, (Get-WallpaperPiece $mon1.Rect))
+    Report-Check -Name '15.paused_picture_stays' -Ok ($movesPaused -eq 0.0 -and $gpuPaused -eq 0.0 -and $afterRest -lt 4.0) `
+        -Expected 'no movement, GPU_MB 0, same picture (< 4)' `
+        -Actual ('movement={0:F2} GPU_MB={1:F1} difference={2:F2}' -f $movesPaused, $gpuPaused, $afterRest)
     [void][NaptopLiveHelper]::PostMessage($bgHwnd, [NaptopLiveHelper]::WM_SET_PAUSED, [IntPtr]0, [IntPtr]::Zero)
-    $rResume = Wait-Statuses -BgHwnd $bgHwnd -Expected $bothPlaying -TimeoutMs 1500
+    $moving = Wait-Movement $mon1.Rect -TimeoutMs 1000
+    $rResume = Wait-Statuses -BgHwnd $bgHwnd -Expected $bothPlaying -TimeoutMs 1000
+    Report-Check -Name '16.picture_moves_after_resume' -Ok $moving.Moved -Expected 'moving <= 1000ms' -Actual "moving=$($moving.Moved) after $($moving.ElapsedMs)ms"
     Report-Check -Name '10.set_paused_and_resume' -Ok ($rPause.Matched -and $rResume.Matched) `
         -Expected ("pause=[$($bothPaused -join ', ')] resume=[$($bothPlaying -join ', ')]") `
         -Actual ("pause=[$($rPause.Actual -join ', ')] resume=[$($rResume.Actual -join ', ')]")
+
+    # 17. Win+D over a maximised window shows the wallpaper, a second Win+D hides it again
+    [NaptopLiveHelper]::ShowMaximizedWindow($mon1.Work.Left, $mon1.Work.Top)
+    $rMax = Wait-Statuses -BgHwnd $bgHwnd -Expected $m1RestM2Play -TimeoutMs 1500
+    [NaptopLiveHelper]::SendKeyChord([uint16[]]@([NaptopLiveHelper]::VK_LWIN, [NaptopLiveHelper]::VK_D))
+    $rShown = Wait-Statuses -BgHwnd $bgHwnd -Expected $bothPlaying -TimeoutMs 1000
+    Start-Sleep -Milliseconds 500
+    [NaptopLiveHelper]::SendKeyChord([uint16[]]@([NaptopLiveHelper]::VK_LWIN, [NaptopLiveHelper]::VK_D))
+    $rHidden = Wait-Statuses -BgHwnd $bgHwnd -Expected $m1RestM2Play -TimeoutMs 1500
+    [NaptopLiveHelper]::CloseAllCoverWindows()
+    $null = Wait-Statuses -BgHwnd $bgHwnd -Expected $bothPlaying -TimeoutMs 1500
+    Report-Check -Name '17.show_desktop' -Ok ($rMax.Matched -and $rShown.Matched -and $rHidden.Matched) `
+        -Expected ("max=[$($m1RestM2Play -join ', ')] Win+D=[$($bothPlaying -join ', ')] again=[$($m1RestM2Play -join ', ')]") `
+        -Actual ("max=[$($rMax.Actual -join ', ')] Win+D=[$($rShown.Actual -join ', ')] in $($rShown.ElapsedMs)ms again=[$($rHidden.Actual -join ', ')]")
+
+    # 18. A game that changes the resolution: nothing is opened behind it, and the video is back soon after
+    [void][NaptopLiveHelper]::ShowCoverWindow($mon1.Rect.Left, $mon1.Rect.Top, $mon1.Rect.Right, $mon1.Rect.Bottom, 255, $true)
+    $null = Wait-Statuses -BgHwnd $bgHwnd -Expected $bothResting -TimeoutMs 1500
+    $size = (($mon1.Rect.Bottom - $mon1.Rect.Top) -shl 16) -bor ($mon1.Rect.Right - $mon1.Rect.Left)
+    [void][NaptopLiveHelper]::PostMessage($bgHwnd, [NaptopLiveHelper]::WM_DISPLAYCHANGE, [IntPtr]32, [IntPtr]$size)
+    Start-Sleep -Milliseconds 1500
+    $gpuBehind = Get-GpuDedicatedMb -ProcessId $proc.Id
+    $behind = Get-Statuses -BgHwnd $bgHwnd -Count $checkCount
+    [NaptopLiveHelper]::CloseAllCoverWindows()
+    Start-Sleep -Milliseconds 100 # until the cover is off the screen too
+    $moving = Wait-Movement $mon1.Rect -TimeoutMs 1400
+    $r = Wait-Statuses -BgHwnd $bgHwnd -Expected $bothPlaying -TimeoutMs 1000
+    Report-Check -Name '18.display_change_behind_fullscreen' `
+        -Ok (($behind -join ',') -eq ($bothResting -join ',') -and $gpuBehind -eq 0.0 -and $r.Matched -and $moving.Moved) `
+        -Expected ("$($bothResting -join ', ') GPU_MB=0, then $($bothPlaying -join ', ') and moving <= 1500ms") `
+        -Actual ("$($behind -join ', ') GPU_MB={0:F1}, then $($r.Actual -join ', ') moving=$($moving.Moved) after $($moving.ElapsedMs + 100)ms" -f $gpuBehind)
 
     # 11. Non-existent video path on monitor 1 + reload -> m1 Missing, m2 Playing
     $mk2 = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Naptop\Monitors')
@@ -885,6 +1041,8 @@ try {
     try { Restore-NaptopRegistry -Backup $regBackup } catch {}
     if ($minimized) {
         try { $shell.UndoMinimizeALL() } catch {}
+        Start-Sleep -Milliseconds 400
+        try { [void][NaptopLiveHelper]::ReopenWindows() } catch {}
     }
 }
 

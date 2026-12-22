@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -25,10 +25,10 @@ use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HRESULT, PCSTR, PCWSTR, Result, w};
@@ -41,18 +41,23 @@ const WM_RELOAD: u32 = WM_APP + 2;
 const WM_SET_PAUSED: u32 = WM_APP + 3;
 const WM_STATUS: u32 = WM_APP + 4;
 const WM_TRAY: u32 = WM_APP + 6;
+const WM_DISPLAY_OFF: u32 = WM_APP + 7;
+const WM_SESSION: u32 = WM_APP + 8;
+const WM_SHELL_RESTARTED: u32 = WM_APP + 9;
 
 const TIMER_EVAL: usize = 1;
 const TIMER_NEXT_CHECK: usize = 2;
 const TIMER_REATTACH: usize = 3;
 const TIMER_DISPLAY: usize = 4;
 const TIMER_WALLPAPER_CHECK: usize = 5;
+const TIMER_TRAY: usize = 6;
 
 const EVAL_DEBOUNCE_MS: u32 = 250;
 const REATTACH_INTERVAL_MS: u32 = 500;
 const REATTACH_MAX_ATTEMPTS: u32 = 20;
 const DISPLAY_SETTLE_MS: u32 = 1000;
 const WALLPAPER_CHECK_MS: u32 = 250;
+const TRAY_RETRY_MS: u32 = 2000;
 
 const TRAY_UID: u32 = 1;
 const IDM_OPEN: usize = 1;
@@ -64,6 +69,8 @@ const ICON_RESOURCE_ID: usize = 1;
 // Shared with out-of-context WinEvent callback, which receives no user-data pointer.
 static BG_HWND: AtomicUsize = AtomicUsize::new(0);
 static EVAL_SCHEDULED: AtomicBool = AtomicBool::new(false);
+// Registered message Explorer sends when its taskbar is new. Read before App is borrowed.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub struct Remote(HWND);
 
@@ -298,7 +305,6 @@ struct App {
     tray_icon: HICON,
     owns_tray_icon: bool,
     tray_added: bool,
-    taskbar_created: u32,
     current_pid: u32,
     lang: Lang,
     layer: Option<HWND>,
@@ -314,15 +320,12 @@ struct App {
     unsupported: bool,
     reattach_pending: bool,
     reattach_attempts: u32,
-    trimmed_while_resting: bool,
     exiting: bool,
 }
 
 impl App {
     fn new(hwnd: HWND, hinstance: HINSTANCE) -> Self {
         let (tray_icon, owns_tray_icon) = load_tray_icon(hinstance);
-        // SAFETY: Registering the standard Explorer restart broadcast message.
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let lang = read_language();
         // SAFETY: Registering session lock/disconnect notifications for this session.
         let wts_registered =
@@ -333,7 +336,6 @@ impl App {
             tray_icon,
             owns_tray_icon,
             tray_added: false,
-            taskbar_created,
             current_pid: std::process::id(),
             lang,
             layer: None,
@@ -349,7 +351,6 @@ impl App {
             unsupported: false,
             reattach_pending: false,
             reattach_attempts: 0,
-            trimmed_while_resting: false,
             exiting: false,
         }
     }
@@ -377,9 +378,16 @@ impl App {
 
     fn add_tray_icon(&mut self) {
         let nid = self.tray_nid();
-        // SAFETY: Adding our tray icon to the taskbar notification area.
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
-            self.tray_added = true;
+        // SAFETY: Adding our tray icon, or refreshing it when the taskbar still has it. The shell is
+        // often too busy for this at logon, so try again until it works.
+        unsafe {
+            self.tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+                || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+            if self.tray_added {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TRAY);
+            } else {
+                SetTimer(Some(self.hwnd), TIMER_TRAY, TRAY_RETRY_MS, None);
+            }
         }
     }
 
@@ -448,7 +456,6 @@ impl App {
             let mons = desktop::monitors();
             let settings = Settings::open(windows_registry::CURRENT_USER).ok();
             let saved = std::mem::take(&mut self.pending_positions);
-            let now = Instant::now();
 
             self.slots.clear();
             for m in mons {
@@ -457,19 +464,18 @@ impl App {
                     .iter()
                     .find(|(id, _)| id == &m.id)
                     .map_or(0.0, |(_, p)| *p);
+                let machine = if video.is_some() {
+                    Machine::waiting()
+                } else {
+                    Machine::new()
+                };
                 self.slots.push(Slot {
                     monitor: m,
                     video,
-                    machine: Machine::new(),
+                    machine,
                     player: None,
                     saved_pos,
                 });
-            }
-            for idx in 0..self.slots.len() {
-                if self.slots[idx].video.is_some() {
-                    let action = self.slots[idx].machine.set_video(true);
-                    self.apply_action(idx, action, now);
-                }
             }
             self.eval();
             return;
@@ -502,7 +508,6 @@ impl App {
         match action {
             Action::Nothing => {}
             Action::Open => {
-                self.trimmed_while_resting = false;
                 let Some(layer) = self.layer else { return };
                 let Some(path) = self.slots[idx].video.clone() else {
                     return;
@@ -533,7 +538,6 @@ impl App {
                 }
             }
             Action::Play => {
-                self.trimmed_while_resting = false;
                 if let Some(player) = self.slots[idx].player.as_mut() {
                     player.play();
                 }
@@ -551,12 +555,8 @@ impl App {
                     slot.saved_pos = player.position();
                     player.close();
                 }
-                self.maybe_trim_memory();
             }
-            Action::Drop => {
-                self.slots[idx].player = None;
-                self.maybe_trim_memory();
-            }
+            Action::Drop => self.slots[idx].player = None,
         }
     }
 
@@ -583,6 +583,10 @@ impl App {
         let now = Instant::now();
         let locked = self.session_locked || self.session_disconnected;
         for idx in 0..self.slots.len() {
+            // The taskbar can move, hide or change its size without a display change.
+            if let Some(work) = desktop::work_area(self.slots[idx].monitor.handle) {
+                self.slots[idx].monitor.work = work;
+            }
             let covered = coverage::is_covered(self.slots[idx].monitor.work, &covers);
             let reasons = Reasons {
                 covered,
@@ -591,11 +595,15 @@ impl App {
                 display_off: self.display_off,
                 user_paused: self.user_paused,
             };
-            let action = self.slots[idx].machine.update(reasons, now);
-            self.apply_action(idx, action, now);
+            // Opening while paused by the person is followed by the pause right away.
+            loop {
+                match self.slots[idx].machine.update(reasons, now) {
+                    Action::Nothing => break,
+                    action => self.apply_action(idx, action, now),
+                }
+            }
         }
         self.schedule_next_check(now);
-        self.maybe_trim_memory();
     }
 
     fn schedule_next_check(&self, now: Instant) {
@@ -620,28 +628,6 @@ impl App {
         }
     }
 
-    fn maybe_trim_memory(&mut self) {
-        if self.trimmed_while_resting || self.slots.is_empty() {
-            return;
-        }
-        let any_resting = self.slots.iter().any(|s| {
-            matches!(
-                s.machine.status(self.user_paused),
-                Status::Resting | Status::UserPaused
-            )
-        });
-        let all_closed = self
-            .slots
-            .iter()
-            .all(|s| s.player.as_ref().is_none_or(Player::is_closed));
-        if any_resting && all_closed {
-            self.trimmed_while_resting = true;
-            // SAFETY: Asking Windows to trim the working set once all decoders are closed.
-            let _ =
-                unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
-        }
-    }
-
     fn reload(&mut self) {
         let Ok(settings) = Settings::open(windows_registry::CURRENT_USER) else {
             return;
@@ -649,17 +635,22 @@ impl App {
         let (region, ui_lang) = desktop::locale();
         self.lang = text::detect(settings.language().as_deref(), &region, ui_lang);
 
-        if self.unsupported || self.reattach_pending {
+        if self.unsupported {
+            self.start_reattach(true);
+        }
+        if self.reattach_pending {
             return;
         }
         let now = Instant::now();
         for idx in 0..self.slots.len() {
             let desired = settings.video(&self.slots[idx].monitor.id);
             let changed = desired != self.slots[idx].video;
-            let retry_missing = !changed
-                && desired.is_some()
-                && matches!(self.slots[idx].machine.status(false), Status::Missing);
-            if changed || retry_missing {
+            let retry = desired.is_some()
+                && matches!(
+                    self.slots[idx].machine.status(false),
+                    Status::Missing | Status::Failed(_)
+                );
+            if changed || retry {
                 self.slots[idx].video = desired;
                 self.slots[idx].saved_pos = 0.0;
                 let present = self.slots[idx].video.is_some();
@@ -726,7 +717,6 @@ impl App {
                 break;
             }
         }
-        self.maybe_trim_memory();
     }
 
     fn on_wallpaper_destroyed(&mut self, destroyed_raw: usize) {
@@ -772,28 +762,10 @@ impl App {
         }
     }
 
-    fn on_power_setting(&mut self, lparam: LPARAM) {
-        if lparam.0 == 0 {
-            return;
-        }
-        // SAFETY: On PBT_POWERSETTINGCHANGE, Windows passes a valid POWERBROADCAST_SETTING pointer.
-        let (guid, value) = unsafe {
-            let s = &*(lparam.0 as *const POWERBROADCAST_SETTING);
-            let val = if s.DataLength >= size_of::<u32>() as u32 {
-                Some(std::ptr::read_unaligned(s.Data.as_ptr().cast::<u32>()))
-            } else {
-                None
-            };
-            (s.PowerSetting, val)
-        };
-        if guid == GUID_SESSION_DISPLAY_STATUS
-            && let Some(state) = value
-        {
-            let off = state == 0;
-            if self.display_off != off {
-                self.display_off = off;
-                self.eval();
-            }
+    fn set_display_off(&mut self, off: bool) {
+        if self.display_off != off {
+            self.display_off = off;
+            self.eval();
         }
     }
 
@@ -809,6 +781,7 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), TIMER_REATTACH);
             let _ = KillTimer(Some(self.hwnd), TIMER_DISPLAY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WALLPAPER_CHECK);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRAY);
         }
         self.slots.clear();
         self.remove_tray_icon();
@@ -843,7 +816,7 @@ impl Drop for App {
     }
 }
 
-fn read_language() -> Lang {
+pub fn read_language() -> Lang {
     let saved = Settings::open(windows_registry::CURRENT_USER)
         .ok()
         .and_then(|s| s.language());
@@ -919,7 +892,57 @@ fn show_tray_menu(hwnd: HWND, lang: Lang, user_paused: bool) -> usize {
     }
 }
 
+/// Whether a power message says that this session's display is off. None for any other message.
+fn display_off_from(wp: WPARAM, lp: LPARAM) -> Option<bool> {
+    if wp.0 as u32 != PBT_POWERSETTINGCHANGE || lp.0 == 0 {
+        return None;
+    }
+    // SAFETY: On PBT_POWERSETTINGCHANGE, Windows passes a valid POWERBROADCAST_SETTING pointer.
+    unsafe {
+        let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
+        (s.PowerSetting == GUID_SESSION_DISPLAY_STATUS && s.DataLength >= size_of::<u32>() as u32)
+            .then(|| std::ptr::read_unaligned(s.Data.as_ptr().cast::<u32>()) == 0)
+    }
+}
+
+/// Windows sends these messages, so they also arrive in the middle of our own calls that wait for
+/// Explorer, while App is borrowed. Losing one could freeze the wallpaper for good, so they only
+/// set a timer or are posted to come back when App is free.
+fn take_sent_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let post = |msg, value| {
+        // SAFETY: Posting a plain number to our own window.
+        let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(value), LPARAM(0)) };
+    };
+    let timer = |id, ms| {
+        // SAFETY: (Re)starting a one-shot timer on our own window.
+        unsafe { SetTimer(Some(hwnd), id, ms, None) };
+    };
+    match msg {
+        WM_POWERBROADCAST => {
+            if let Some(off) = display_off_from(wp, lp) {
+                post(WM_DISPLAY_OFF, usize::from(off));
+            }
+            return Some(LRESULT(1));
+        }
+        WM_WTSSESSION_CHANGE => post(WM_SESSION, wp.0),
+        // Rapid display changes end up in one.
+        WM_DISPLAYCHANGE => timer(TIMER_DISPLAY, DISPLAY_SETTLE_MS),
+        WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 => {
+            timer(TIMER_WALLPAPER_CHECK, WALLPAPER_CHECK_MS);
+        }
+        WM_SETTINGCHANGE => {}
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            post(WM_SHELL_RESTARTED, 0);
+        }
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(answer) = take_sent_message(hwnd, msg, wp, lp) {
+        return answer;
+    }
     // SAFETY: Reading the pointer to the RefCell<App> owned by `run()` while the window lives.
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
     if raw == 0 {
@@ -974,13 +997,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     };
 
-    if app.taskbar_created != 0 && msg == app.taskbar_created {
-        app.add_tray_icon();
-        app.start_reattach(true);
-        return LRESULT(0);
-    }
-
     match msg {
+        WM_SHELL_RESTARTED => {
+            app.add_tray_icon();
+            app.start_reattach(true);
+            LRESULT(0)
+        }
+        WM_DISPLAY_OFF => {
+            app.set_display_off(wp.0 != 0);
+            LRESULT(0)
+        }
+        WM_SESSION => {
+            app.on_wts_session(wp.0 as u32);
+            LRESULT(0)
+        }
         WM_PLAYER => {
             app.on_player_message(wp.0, lp.0);
             LRESULT(0)
@@ -1014,6 +1044,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 TIMER_REATTACH => {
                     app.try_reattach();
                 }
+                TIMER_TRAY => app.add_tray_icon(),
                 TIMER_DISPLAY => {
                     // SAFETY: Stopping display-change settle timer before reattaching monitors.
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_DISPLAY) };
@@ -1025,30 +1056,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     app.verify_icon_layer();
                 }
                 _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_WTSSESSION_CHANGE => {
-            app.on_wts_session(wp.0 as u32);
-            LRESULT(0)
-        }
-        WM_POWERBROADCAST => {
-            if wp.0 as u32 == PBT_POWERSETTINGCHANGE {
-                app.on_power_setting(lp);
-            }
-            LRESULT(1)
-        }
-        WM_DISPLAYCHANGE => {
-            // SAFETY: Resetting the 1-second settle timer so rapid display changes coalesce.
-            let _ = unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, DISPLAY_SETTLE_MS, None) };
-            LRESULT(0)
-        }
-        WM_SETTINGCHANGE => {
-            if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 {
-                // SAFETY: Checking icon_layer asynchronously after Explorer finishes updating wallpaper.
-                let _ = unsafe {
-                    SetTimer(Some(hwnd), TIMER_WALLPAPER_CHECK, WALLPAPER_CHECK_MS, None)
-                };
             }
             LRESULT(0)
         }
@@ -1089,6 +1096,10 @@ pub fn run() -> Result<()> {
     let _com = ComGuard;
 
     enable_dark_menus();
+
+    // SAFETY: Registering the message Explorer sends when it has a new taskbar.
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
 
     // SAFETY: Retrieving module handle and registering our hidden top-level background window class.
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();

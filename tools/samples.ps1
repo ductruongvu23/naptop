@@ -11,6 +11,7 @@ $portraitName = "d$([char]0x1ECD)c.mp4"
 $rotatedName = 'xoay.mp4'
 $mpeg4Name = 'mpeg4.mp4'
 $fps60Name = '60.mp4'
+$stillName = 'still.mp4'
 $hevcName = 'hevc.mp4'
 $audioOnlyName = "ch$([char]0x1EC9) c$([char]0x00F3) ti$([char]0x1EBF)ng.mp4"
 $corruptName = "h$([char]0x1ECF)ng.mp4"
@@ -20,6 +21,7 @@ $portraitPath = Join-Path $outDir $portraitName
 $rotatedPath = Join-Path $outDir $rotatedName
 $mpeg4Path = Join-Path $outDir $mpeg4Name
 $fps60Path = Join-Path $outDir $fps60Name
+$stillPath = Join-Path $outDir $stillName
 $hevcPath = Join-Path $outDir $hevcName
 $audioOnlyPath = Join-Path $outDir $audioOnlyName
 $corruptPath = Join-Path $outDir $corruptName
@@ -74,6 +76,11 @@ Invoke-Ffmpeg (@(
     '-c:a', 'aac', '-movflags', '+faststart',
     $fps60Path
 ))
+
+Invoke-Ffmpeg (@(
+    '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=30',
+    '-frames:v', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p'
+) + $hdColor + @($stillPath))
 
 Invoke-Ffmpeg @(
     '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=30:duration=3',

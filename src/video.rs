@@ -649,6 +649,22 @@ impl Processor {
     }
 }
 
+/// Bytes a frame in system memory takes up, or None when pitch and size cannot belong together.
+fn frame_bytes(format: DXGI_FORMAT, (w, h): (u32, u32), pitch: i32) -> Option<usize> {
+    let row = match format {
+        DXGI_FORMAT_P010 | DXGI_FORMAT_YUY2 => w.checked_mul(2)?,
+        _ => w,
+    };
+    let rows = match format {
+        DXGI_FORMAT_YUY2 => h,
+        _ => h.checked_add(h.div_ceil(2))?, // the chroma rows follow the luma rows
+    };
+    let pitch = u32::try_from(pitch).ok().filter(|&p| p >= row)?;
+    (pitch as usize)
+        .checked_mul(rows.checked_sub(1)? as usize)?
+        .checked_add(row as usize)
+}
+
 pub(crate) struct Decoder {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -787,32 +803,43 @@ impl Decoder {
                     let mut t = None;
                     self.dev.CreateTexture2D(&desc, None, Some(&mut t))?;
                     let t = t.ok_or_else(windows_core::Error::from_thread)?;
+                    // The size comes from the file's header, the memory from the decoder. A broken
+                    // file can make them disagree, and Direct3D would read past the end.
+                    let upload = |p: *const u8, pitch: i32, len: usize| -> Result<()> {
+                        let need = frame_bytes(self.fmt.dxgi, (w, h), pitch);
+                        if p.is_null() || need.is_none_or(|n| n > len) {
+                            return Err(MF_E_BUFFERTOOSMALL.into());
+                        }
+                        self.ctx
+                            .UpdateSubresource(&t, 0, None, p.cast(), pitch as u32, 0);
+                        Ok(())
+                    };
                     let cbuf = sample.ConvertToContiguousBuffer()?;
-                    if let Ok(b2d) = cbuf.cast::<IMF2DBuffer>() {
+                    if let Ok(b2d) = cbuf.cast::<IMF2DBuffer2>() {
                         let (mut p, mut pitch) = (null_mut(), 0i32);
-                        b2d.Lock2D(&mut p, &mut pitch)?;
-                        if pitch > 0 && !p.is_null() {
-                            self.ctx
-                                .UpdateSubresource(&t, 0, None, p.cast(), pitch as u32, 0);
-                        }
+                        let (mut start, mut len) = (null_mut(), 0u32);
+                        b2d.Lock2DSize(
+                            MF2DBuffer_LockFlags_Read,
+                            &mut p,
+                            &mut pitch,
+                            &mut start,
+                            &mut len,
+                        )?;
+                        let before = (p as usize).saturating_sub(start as usize);
+                        let done = upload(p, pitch, (len as usize).saturating_sub(before));
                         let _ = b2d.Unlock2D();
+                        done?;
                     } else {
-                        let mut p = null_mut();
-                        let fb = if matches!(self.fmt.dxgi, DXGI_FORMAT_P010 | DXGI_FORMAT_YUY2) {
-                            w * 2
-                        } else {
-                            w
+                        let (mut p, mut len) = (null_mut(), 0u32);
+                        let tight = match self.fmt.dxgi {
+                            DXGI_FORMAT_P010 | DXGI_FORMAT_YUY2 => w.saturating_mul(2),
+                            _ => w,
                         };
-                        let pitch = self
-                            .fmt
-                            .default_stride
-                            .filter(|&s| s > 0)
-                            .map_or(fb, |s| s as u32);
-                        cbuf.Lock(&mut p, None, None)?;
-                        if !p.is_null() {
-                            self.ctx.UpdateSubresource(&t, 0, None, p.cast(), pitch, 0);
-                        }
+                        let pitch = self.fmt.default_stride.filter(|&s| s > 0);
+                        cbuf.Lock(&mut p, None, Some(&mut len))?;
+                        let done = upload(p, pitch.unwrap_or(tight as i32), len as usize);
                         let _ = cbuf.Unlock();
+                        done?;
                     }
                     (dur, t, 0, None)
                 }
@@ -1021,6 +1048,11 @@ fn run_session(
         queue.push_back(f);
     }
 
+    // One frame only: the next one is the same again, so there is nothing to do but wait.
+    let still = queue
+        .front()
+        .is_some_and(|next| next.file_hns == last_shown.file_hns);
+
     loop {
         match sh.cmd() {
             CMD_STOP => return Ok(None),
@@ -1029,8 +1061,8 @@ fn run_session(
                     render_dib(&dec.dev, &dec.ctx, &mut proc, &last_shown, screen).ok(),
                 ));
             }
-            CMD_PAUSE => {
-                while sh.cmd() == CMD_PAUSE {
+            cmd if still || cmd == CMD_PAUSE => {
+                while sh.cmd() == cmd {
                     // SAFETY: Blocking on wake event uses 0% CPU while paused.
                     unsafe {
                         let _ = WaitForSingleObject(sh.wake.0, INFINITE);
@@ -1138,6 +1170,73 @@ mod tests {
             out.as_mut_ptr(),
         )?;
         Ok(out)
+    }
+
+    #[test]
+    fn frame_size_in_memory_counts_the_chroma_rows() {
+        let hd = (1920, 1080);
+        // 1080 luma and 540 chroma rows; the last one may end without padding.
+        assert_eq!(
+            frame_bytes(DXGI_FORMAT_NV12, hd, 2048),
+            Some(2048 * 1619 + 1920)
+        );
+        assert_eq!(
+            frame_bytes(DXGI_FORMAT_P010, hd, 3840),
+            Some(3840 * 1619 + 3840)
+        );
+        assert_eq!(
+            frame_bytes(DXGI_FORMAT_YUY2, hd, 3840),
+            Some(3840 * 1079 + 3840)
+        );
+        for pitch in [1919, 0, -2048] {
+            assert_eq!(frame_bytes(DXGI_FORMAT_NV12, hd, pitch), None);
+        }
+        assert_eq!(frame_bytes(DXGI_FORMAT_P010, hd, 1920), None);
+        assert_eq!(frame_bytes(DXGI_FORMAT_NV12, (0, 0), 16), None);
+        assert_eq!(
+            frame_bytes(DXGI_FORMAT_P010, (u32::MAX, u32::MAX), i32::MAX),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card and target/samples"]
+    fn a_single_frame_costs_nothing_and_stays() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/still.mp4");
+        let cpu = || {
+            let (mut a, mut b, mut kernel, mut user) = Default::default();
+            // SAFETY: Reading the CPU time of this process into four local values.
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user) }
+                .unwrap();
+            let hns = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            Duration::from_nanos((hns(kernel) + hns(user)) * 100)
+        };
+        let worker = Worker::spawn(
+            1,
+            HWND::default(),
+            HMONITOR::default(),
+            (640, 400),
+            path.to_str().unwrap().into(),
+            0.0,
+            false,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(1500));
+        assert!(worker.take_swapchain().is_some(), "nothing shown");
+        let before = cpu();
+        thread::sleep(Duration::from_secs(3));
+        let used = cpu() - before;
+        eprintln!("CPU time in 3 s: {used:?}");
+        // Seeking and decoding it again and again took 530 ms. The clock has steps of 16 ms, and
+        // drivers that earlier tests loaded into this process use a little as well.
+        assert!(used < Duration::from_millis(60), "{used:?}");
+
+        worker.send(CMD_CLOSE);
+        let end = Instant::now() + Duration::from_secs(2);
+        while worker.take_backdrop().is_none() {
+            assert!(Instant::now() < end, "no last frame handed over");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

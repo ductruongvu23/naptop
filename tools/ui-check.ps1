@@ -152,6 +152,29 @@ public static class NaptopUiHelper {
     public static IntPtr FindWindowByClass(string className) {
         return FindWindow(className, null);
     }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hWnd, uint relation);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, string text);
+    // Types into the "File name" box of the file dialog which this window opened, and presses its Open button.
+    public static bool AnswerFileDialog(IntPtr owner, string names) {
+        IntPtr dialog = IntPtr.Zero;
+        do {
+            dialog = FindWindowEx(IntPtr.Zero, dialog, "#32770", null);
+        } while (dialog != IntPtr.Zero && GetWindow(dialog, 4) != owner);
+        if (dialog == IntPtr.Zero) return false;
+        IntPtr list = FindWindowEx(GetDlgItem(dialog, 1148), IntPtr.Zero, "ComboBox", null);
+        IntPtr edit = list == IntPtr.Zero ? list : FindWindowEx(list, IntPtr.Zero, "Edit", null);
+        if (edit == IntPtr.Zero || !IsWindowVisible(edit)) return false;
+        SendMessage(edit, 0x000C, IntPtr.Zero, names);
+        return PostMessage(dialog, 0x0111, (IntPtr)1, GetDlgItem(dialog, 1));
+    }
     [DllImport("user32.dll")]
     public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
@@ -231,6 +254,9 @@ public static class NaptopUiHelper {
     }
 
     public static void SendKey(ushort vk) {
+        // Keys go to whatever is in front, and that must not be a game or a document of whoever uses this PC.
+        if (GetForegroundWindow() != FindWindow("NaptopSettings", null))
+            throw new InvalidOperationException("Another window is in front. Run this again when nobody uses the PC.");
         uint ext = (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_DELETE) ? KEYEVENTF_EXTENDEDKEY : 0;
         var inputs = new INPUT[] {
             new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwFlags = ext } } },
@@ -265,6 +291,12 @@ public static class NaptopUiHelper {
             default: return string.Format("Invalid(0x{0:X16})", bits);
         }
         return paused ? name + "+paused" : name;
+    }
+
+    public static Point GetWindowPosition(IntPtr hwnd) {
+        RECT r;
+        GetWindowRect(hwnd, out r);
+        return new Point(r.Left, r.Top);
     }
 
     public static bool CaptureWindowPng(IntPtr hwnd, string path) {
@@ -421,11 +453,9 @@ function Get-RegMonitorVideo {
 
 function Get-RegLibrary {
     $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Naptop')
-    if (-not $k) { return ,@() }
+    if (-not $k) { return @() }
     try {
-        $val = $k.GetValue('Library', $null)
-        if ($null -eq $val) { return ,@() }
-        return ,([string[]]@($val))
+        return @($k.GetValue('Library', @()))
     } finally { $k.Dispose() }
 }
 
@@ -544,6 +574,24 @@ try {
     $livePng = Join-Path $outDir 'live.png'
     $captured = [NaptopUiHelper]::CaptureWindowPng($settingsHwnd, $livePng) -and (Test-Path -LiteralPath $livePng)
     Report-Check -Name '2.screenshot_saved' -Ok $captured -Expected 'target/ui/live.png created' -Actual ("captured=$captured")
+
+    # 12. The main button has the accent colour chosen in Windows (its hue; Slint picks the brightness)
+    $palette = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent' -ErrorAction SilentlyContinue).AccentPalette
+    $addButton = Find-UiaByName -Root $root -Name $viAdd
+    if ($null -eq $palette -or $palette.Length -lt 16 -or $null -eq $addButton) {
+        Report-Check -Name '12.accent_color' -Ok ($null -ne $addButton) -Expected 'the button and AccentPalette' -Actual 'no accent colour set, skipped'
+    } else {
+        $accent = [System.Drawing.Color]::FromArgb($palette[12], $palette[13], $palette[14])
+        $windowAt = [NaptopUiHelper]::GetWindowPosition($settingsHwnd)
+        $box = $addButton.Current.BoundingRectangle
+        $shot = New-Object System.Drawing.Bitmap($livePng)
+        try { $shown = $shot.GetPixel([int]($box.Left + 6 - $windowAt.X), [int]($box.Top + $box.Height / 2 - $windowAt.Y)) } finally { $shot.Dispose() }
+        $apart = [Math]::Abs($accent.GetHue() - $shown.GetHue())
+        $apart = [Math]::Min($apart, 360 - $apart)
+        $grey = $accent.GetSaturation() -lt 0.1
+        Report-Check -Name '12.accent_color' -Ok ($grey -or $apart -le 20) -Expected ('hue of #{0:X6} within 20 degrees' -f ($accent.ToArgb() -band 0xFFFFFF)) `
+            -Actual ('#{0:X6}, {1:F0} degrees apart, accent is grey: {2}' -f ($shown.ToArgb() -band 0xFFFFFF), $apart, $grey)
+    }
 
     # 3. Every interactive / keyboard-focusable control has a non-empty Name
     $interactiveTypes = @(
@@ -693,6 +741,26 @@ try {
         ($null -ne (Find-UiaByName -Root $root -Name $viLangButton))
     })
     Report-Check -Name '9.language_switch' -Ok ($hasViBefore -and $langSwitched) -Expected "before=$viAdd after=[Add video, Start with Windows, $viLangButton]" -Actual "hasViBefore=$hasViBefore switched=$langSwitched"
+
+    # 13. Three files at once: the good ones join the library and one is shown at once, the broken one is named
+    $folder = Split-Path -Parent $Video1
+    $good = @((Join-Path $folder '60.mp4'), (Join-Path $folder 'still.mp4'))
+    $broken = "h$([char]0x1ECF)ng.mp4"
+    [void](Invoke-UiaElement -Element (Find-UiaByName -Root $root -Name 'Add video'))
+    $typed = (@($good + (Join-Path $folder $broken)) | ForEach-Object { "`"$_`"" }) -join ' '
+    $answered = Wait-Until -TimeoutMs 8000 -Cond { [NaptopUiHelper]::AnswerFileDialog($settingsHwnd, $typed) }
+    $banner = $null
+    if ($answered) {
+        $null = Wait-Until -TimeoutMs 8000 -Cond {
+            $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $script:banner = $all | ForEach-Object { $_.Current.Name } | Where-Object { $_ -like "*$broken*" } | Select-Object -First 1
+            $null -ne $script:banner
+        }
+    }
+    $libNow = @(Get-RegLibrary)
+    $monNow = Get-RegMonitorVideo -MonId $mon0.Id
+    $joined = @($good | Where-Object { $libNow -contains $_ }).Count -eq 2 -and @($libNow -like "*$broken").Count -eq 0
+    Report-Check -Name '13.add_three_files' -Ok ($joined -and ($good -contains $monNow) -and $null -ne $banner) -Expected "library has [$($good -join '; ')] and not $broken, shown=one of the new ones, message about $broken" -Actual "dialog=$answered library=[$($libNow -join '; ')] shown=$monNow message=$banner"
 
     # 10. Second start brings same window to front and leaves no extra process
     [void][NaptopUiHelper]::ShowWindow($settingsHwnd, [NaptopUiHelper]::SW_MINIMIZE)

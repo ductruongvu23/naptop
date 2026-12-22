@@ -1,12 +1,13 @@
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows_core::Error;
-use windows_registry::{Key, LOCAL_MACHINE, Result};
+use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Result};
 
 const SOFTWARE_KEY: &str = "Software";
 const APP_KEY: &str = "Naptop";
 const MONITORS_KEY: &str = "Monitors";
 const RUN_KEY: &str = r"Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_KEY: &str = r"Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const ACCENT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
 const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
 const VALUE_LIBRARY: &str = "Library";
@@ -171,6 +172,21 @@ impl Settings {
     }
 }
 
+/// The accent colour is the fourth of eight in this list, each stored as R, G, B and a spare byte.
+fn accent_from_palette(palette: &[u8]) -> Option<[u8; 3]> {
+    let [r, g, b, _] = *palette.as_chunks::<4>().0.get(3)?;
+    Some([r, g, b])
+}
+
+/// The accent colour chosen in Windows, as R, G, B.
+pub fn windows_accent() -> Option<[u8; 3]> {
+    let palette = CURRENT_USER
+        .open(ACCENT_KEY)
+        .and_then(|key| key.get_bytes("AccentPalette"))
+        .ok()?;
+    accent_from_palette(&palette)
+}
+
 pub fn windows_build() -> String {
     let Ok(key) = LOCAL_MACHINE.open(CURRENT_VERSION_KEY) else {
         return String::from("unknown");
@@ -219,6 +235,14 @@ mod tests {
             drop(self.key.take());
             let _ = CURRENT_USER.remove_tree(&self.path);
         }
+    }
+
+    #[test]
+    fn accent_is_the_fourth_colour() {
+        let palette: Vec<u8> = (0..32).collect();
+        assert_eq!(accent_from_palette(&palette), Some([12, 13, 14]));
+        assert_eq!(accent_from_palette(&palette[..15]), None);
+        assert_eq!(accent_from_palette(&[]), None);
     }
 
     #[test]

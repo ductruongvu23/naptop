@@ -18,8 +18,12 @@ pub struct Reasons {
 }
 
 impl Reasons {
+    fn unseen(self) -> bool {
+        self.covered || self.fullscreen || self.locked || self.display_off
+    }
+
     fn any(self) -> bool {
-        self.covered || self.fullscreen || self.locked || self.display_off || self.user_paused
+        self.unseen() || self.user_paused
     }
 }
 
@@ -90,9 +94,15 @@ impl Status {
 enum Phase {
     Off,
     Playing,
-    Paused { since: Instant },
+    Paused {
+        since: Instant,
+    },
     Resting,
-    Retrying { at: Instant },
+    Retrying {
+        at: Instant,
+    },
+    /// Nothing on screen yet: opens as soon as it can be seen, even paused, to have a picture.
+    Waiting,
     Missing,
     Failed(i32),
 }
@@ -113,6 +123,13 @@ impl Machine {
     pub fn new() -> Machine {
         Machine {
             phase: Phase::Off,
+            failures: Vec::new(),
+        }
+    }
+
+    pub fn waiting() -> Machine {
+        Machine {
+            phase: Phase::Waiting,
             failures: Vec::new(),
         }
     }
@@ -167,8 +184,16 @@ impl Machine {
             Phase::Retrying { at } => {
                 if now < at {
                     Action::Nothing
-                } else if hidden {
-                    self.phase = Phase::Resting;
+                } else if reasons.unseen() {
+                    self.phase = Phase::Waiting;
+                    Action::Drop
+                } else {
+                    self.phase = Phase::Playing;
+                    Action::Open
+                }
+            }
+            Phase::Waiting => {
+                if reasons.unseen() {
                     Action::Nothing
                 } else {
                     self.phase = Phase::Playing;
@@ -210,7 +235,7 @@ impl Machine {
         match self.phase {
             Phase::Off => Status::Off,
             Phase::Playing => Status::Playing,
-            Phase::Paused { .. } | Phase::Resting | Phase::Retrying { .. } => {
+            Phase::Paused { .. } | Phase::Resting | Phase::Retrying { .. } | Phase::Waiting => {
                 if user_paused {
                     Status::UserPaused
                 } else {
@@ -388,8 +413,44 @@ mod tests {
         };
         let mut m = playing();
         assert_eq!(m.failed(false, 7, t), Action::Close);
-        assert_eq!(m.update(covered, t + secs(1)), Action::Nothing);
-        assert_eq!(m.next_check(), None);
+        assert_eq!(m.update(covered, t + secs(1)), Action::Drop);
+        assert_eq!(m.update(covered, t + secs(2)), Action::Nothing);
+        assert_eq!((m.next_check(), m.status(false)), (None, Status::Resting));
         assert_eq!(m.update(Reasons::default(), t + secs(30)), Action::Open);
+    }
+
+    #[test]
+    fn nothing_is_opened_before_it_can_be_seen() {
+        let t = Instant::now();
+        let paused = Reasons {
+            user_paused: true,
+            ..Default::default()
+        };
+        let mut m = Machine::waiting();
+        for unseen in [
+            Reasons {
+                covered: true,
+                ..paused
+            },
+            Reasons {
+                fullscreen: true,
+                ..paused
+            },
+            Reasons {
+                locked: true,
+                ..paused
+            },
+            Reasons {
+                display_off: true,
+                ..paused
+            },
+        ] {
+            assert_eq!(m.update(unseen, t), Action::Nothing);
+        }
+        assert_eq!((m.next_check(), m.status(false)), (None, Status::Resting));
+        // Paused by the person, but visible: open it for its first picture, then pause at once.
+        assert_eq!(m.update(paused, t), Action::Open);
+        assert_eq!(m.update(paused, t), Action::Pause);
+        assert_eq!(m.update(paused, t), Action::Nothing);
     }
 }

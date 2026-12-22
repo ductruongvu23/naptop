@@ -92,6 +92,18 @@ unsafe extern "system" fn enum_monitor_proc(
     BOOL(1)
 }
 
+pub fn work_area(handle: HMONITOR) -> Option<Rect> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` has its size set; a handle that is no longer valid only makes the call fail.
+    let ok = unsafe { GetMonitorInfoW(handle, &mut info) };
+    let w = info.rcWork;
+    ok.as_bool()
+        .then(|| Rect::new(w.left, w.top, w.right, w.bottom))
+}
+
 pub fn monitors() -> Vec<Monitor> {
     let mut list = Vec::new();
     let ptr = (&mut list as *mut Vec<Monitor>) as isize;

@@ -4,12 +4,13 @@ use crate::probe::{self, Thumb, Verdict};
 use crate::settings::{self, Settings};
 use crate::state::Status;
 use crate::text::{self, Lang};
+use slint::private_unstable_api::re_exports::WindowInner;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString};
-use slint::{Timer, TimerMode, VecModel, Weak};
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer};
+use slint::{SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -294,6 +295,7 @@ struct Controller {
     tiles_model: Rc<VecModel<Tile>>,
     pending_drops: Vec<String>,
     drop_flush_queued: bool,
+    accent: Option<[u8; 3]>,
 }
 
 impl Controller {
@@ -326,6 +328,7 @@ impl Controller {
             tiles_model: Rc::new(VecModel::default()),
             pending_drops: Vec::new(),
             drop_flush_queued: false,
+            accent: settings::windows_accent(),
         }
     }
 
@@ -374,6 +377,15 @@ impl Controller {
         let (title, body) = self.banner.format(&t);
         win.set_error_title(title.into());
         win.set_error_text(body.into());
+    }
+
+    /// Slint takes the accent colour from DWM, which can still answer with an earlier one.
+    fn apply_accent(&self, window: &slint::Window) {
+        if let Some([r, g, b]) = self.accent {
+            WindowInner::from_pub(window)
+                .context()
+                .set_accent_color(Color::from_rgb_u8(r, g, b));
+        }
     }
 
     fn set_banner(&mut self, banner: Banner) {
@@ -543,6 +555,13 @@ impl Controller {
 
         if any_unsupported && !self.unsupported_dismissed {
             self.set_banner(Banner::Unsupported(settings::windows_build()));
+        } else if !any_unsupported && matches!(self.banner, Banner::Unsupported(_)) {
+            self.set_banner(Banner::None);
+        }
+
+        self.accent = settings::windows_accent();
+        if let Some(win) = self.weak.upgrade() {
+            self.apply_accent(win.window());
         }
 
         self.sync_tiles();
@@ -569,6 +588,8 @@ impl Controller {
                 }
             }
             remote.reload();
+        } else {
+            ensure_background_running(); // it reads the new choice when it starts
         }
         self.sync_tiles();
     }
@@ -892,8 +913,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     // Drag-and-drop from Explorer arrives via winit window events, one event per file.
     let drop_ctrl = ctrl.clone();
-    window.window().on_winit_window_event(move |_w, event| {
+    window.window().on_winit_window_event(move |w, event| {
         match event {
+            // Before every paint, because Slint puts its own colour back when the window appears
+            // and when the theme changes. Costs nothing while the colour stays the same.
+            WindowEvent::RedrawRequested => {
+                if let Ok(c) = drop_ctrl.try_borrow() {
+                    c.apply_accent(w);
+                }
+            }
             WindowEvent::HoveredFile(_) => {
                 let c = drop_ctrl.borrow();
                 if !c.busy
@@ -1234,34 +1262,20 @@ mod tests {
         std::fs::write(path, out).expect("write bmp");
     }
 
-    fn gradient_still(seed: u32) -> Image {
-        let w = 320u32;
-        let h = 180u32;
-        let src = format!("gradients=s={w}x{h}:seed={seed}:n=4");
-        let output = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                &src,
-                "-frames:v",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "pipe:1",
-            ])
-            .output()
-            .expect("ffmpeg gradients");
-        assert!(
-            output.status.success(),
-            "ffmpeg gradients failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let buf = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(&output.stdout, w, h);
+    /// A made-up sky: four colours from top to bottom, a little tilted.
+    fn gradient_still(stops: [u32; 4]) -> Image {
+        let (w, h) = (320u32, 180u32);
+        let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+        for (i, px) in buf.make_mut_slice().iter_mut().enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            let at = (y as f32 + x as f32 * 0.2) / (h as f32 + w as f32 * 0.2) * 3.0;
+            let k = (at as usize).min(2);
+            let mix = |shift: u32| {
+                let part = |c: u32| (c >> shift & 0xff) as f32;
+                (part(stops[k]) + (part(stops[k + 1]) - part(stops[k])) * (at - k as f32)) as u8
+            };
+            *px = Rgb8Pixel::new(mix(16), mix(8), mix(0));
+        }
         Image::from_rgb8(buf)
     }
 
@@ -1282,10 +1296,17 @@ mod tests {
         .expect("set headless platform");
 
         let win = SettingsWindow::new().expect("create SettingsWindow");
-        let pics: Vec<Image> = [11, 22, 33, 44, 55, 66]
-            .into_iter()
-            .map(gradient_still)
-            .collect();
+        let pics: Vec<Image> = [
+            [0x1b2a49, 0x8e3b60, 0xf2784b, 0xffd08a],
+            [0x23364a, 0x5f7f92, 0xa9c0c9, 0xe6ecec],
+            [0x0b1026, 0x27315f, 0x6a4fa3, 0xe0679b],
+            [0x0d1f17, 0x1f4a2e, 0x6d8f3a, 0xf3e07a],
+            [0x06121f, 0x0f5f5a, 0x46c98b, 0x9b6bd6],
+            [0x0a3d62, 0x1f8fb3, 0x7fd8d4, 0xf6e7c1],
+        ]
+        .into_iter()
+        .map(gradient_still)
+        .collect();
 
         let render = |name: &str, width: u32, height: u32| {
             sw_window.set_size(slint::PhysicalSize::new(width, height));
@@ -1565,6 +1586,24 @@ mod tests {
             false,
         );
         render("dark-900x600-en", 900, 600);
+
+        // 11. and 12. The pictures in the READMEs (docs/): two full rows, with a picture in each tile.
+        for (lang, name) in [(Lang::Vi, "readme-vi"), (Lang::En, "readme-en")] {
+            let shown = make_tiles(lang, Some(0), false, false);
+            let mut tiles: Vec<Tile> = shown.iter().take(6).collect();
+            tiles[0].picture = gradient_still([0x0a1f4d, 0x2a5bd7, 0x8fb8ff, 0xdfeaff]);
+            setup(
+                ColorScheme::Dark,
+                lang,
+                2,
+                0,
+                ModelRc::new(VecModel::from(tiles)),
+                (String::new(), String::new()),
+                false,
+                false,
+            );
+            render(name, 900, 600);
+        }
 
         // Verify keyboard navigation: Tab reaches tiles, Right/Left/Down/Up arrows move between tiles,
         // Return chooses the focused tile, Delete removes it.

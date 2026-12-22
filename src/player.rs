@@ -285,13 +285,14 @@ fn create_windows(layer: HWND, mon: &Monitor) -> Result<(HWND, HWND, HWND)> {
     )?;
     // On 24H2, Progman has WS_EX_NOREDIRECTIONBITMAP so GDI children under WorkerW do not composite;
     // a layered child under Progman below SHELLDLL_DefView stays behind icons while GPU memory is freed.
+    // Older Windows draws GDI children of WorkerW, but clips what lies below the video window.
     let (bp, after, bex) = match defview {
         Some((p, dv)) => (p, dv, WS_EX_LAYERED | WS_EX_NOACTIVATE),
-        None => (layer, video, WS_EX_NOACTIVATE),
+        None => (layer, HWND_TOP, WS_EX_NOACTIVATE),
     };
     let b = map_rect(bp, mon);
     let backdrop = create_child(bp, w!("NaptopBackdrop"), bex, false, b, hi)?;
-    // SAFETY: Setting opaque layered alpha (when layered) and initial Z-order below `after`.
+    // SAFETY: Setting opaque layered alpha (when layered) and the initial Z-order given by `after`.
     unsafe {
         if (bex.0 & WS_EX_LAYERED.0) != 0 {
             let _ = SetLayeredWindowAttributes(backdrop, COLORREF(0), 255, LWA_ALPHA);
@@ -349,13 +350,9 @@ impl Player {
         self.hwnd
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
-        self.active.is_none() && self.closing.is_empty()
-    }
-
     fn set_backdrop(&mut self, bmp: HBITMAP) {
         let old = self.backdrop_bmp.replace(bmp);
-        // SAFETY: Showing the backdrop DIB immediately below `backdrop_after`.
+        // SAFETY: Showing the backdrop DIB at the Z-order given by `backdrop_after`.
         unsafe {
             SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, bmp.0 as isize);
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -520,6 +517,175 @@ mod tests {
         assert_eq!(cover_crop((0, 0), (1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
     }
 
+    fn pump(p: &mut Option<Player>) -> Option<Signal> {
+        let (mut msg, mut got) = (MSG::default(), None);
+        // SAFETY: Draining pending Win32 messages on the test thread.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_PLAYER
+                && let Some(pl) = p.as_mut()
+            {
+                got = got.or_else(|| pl.on_message(msg.wParam.0, msg.lParam.0));
+            } else {
+                // SAFETY: Passing on a message taken from this thread's queue.
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+        got
+    }
+
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: Destroying a window made by this test, also when a check failed.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// The screen as it is composed right now, as rows of B, G, R, unused.
+    fn screenshot(r: Rect) -> Vec<[u8; 4]> {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut px = vec![[0u8; 4]; (w * h) as usize];
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: Copying from the screen into a bitmap, and from there into `px`, which has its size.
+        unsafe {
+            let screen = GetDC(None);
+            let (dc, bmp) = (
+                CreateCompatibleDC(Some(screen)),
+                CreateCompatibleBitmap(screen, w, h),
+            );
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            BitBlt(dc, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY).unwrap();
+            SelectObject(dc, old);
+            let rows = GetDIBits(
+                dc,
+                bmp,
+                0,
+                h as u32,
+                Some(px.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            assert_eq!(rows, h);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+        }
+        px
+    }
+
+    #[test]
+    #[ignore = "needs a desktop"]
+    fn last_frame_stays_on_older_windows() {
+        // Stands in for the WorkerW of Windows 10: a plain window with no SHELLDLL_DefView beside it.
+        // Its colour stands in for the picture Windows draws there.
+        const PICTURE: [u8; 3] = [20, 60, 120]; // B, G, R
+        let sample =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/Cảnh biển #1 100%.mp4");
+        let rect = Rect::new(40, 40, 360, 240);
+        // SAFETY: Making a small window that stays on top for the length of this test.
+        let layer = unsafe {
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let [b, g, r] = PICTURE.map(u32::from);
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(backdrop_test_layer_proc),
+                hInstance: hi,
+                lpszClassName: w!("NaptopTestLayer"),
+                hbrBackground: CreateSolidBrush(COLORREF(b << 16 | g << 8 | r)),
+                ..Default::default()
+            });
+            TestWindow(
+                make_win(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("NaptopTestLayer"),
+                    WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    [40, 40, 320, 200],
+                    None,
+                    hi,
+                )
+                .unwrap(),
+            )
+        };
+        let mon = Monitor {
+            id: "t".into(),
+            rect,
+            work: rect,
+            primary: true,
+            handle: crate::desktop::monitors()[0].handle,
+        };
+        let picture_share = |px: &[[u8; 4]]| {
+            let hits = px
+                .iter()
+                .filter(|p| (0..3).all(|c| p[c].abs_diff(PICTURE[c]) < 8))
+                .count();
+            hits as f64 / px.len() as f64
+        };
+        let settle = |p: &mut Option<Player>, done: &dyn Fn(&Player, Option<Signal>) -> bool| {
+            let end = Instant::now() + Duration::from_secs(4);
+            loop {
+                let got = pump(p);
+                if p.as_ref().is_none_or(|pl| done(pl, got)) {
+                    break;
+                }
+                assert!(Instant::now() < end, "the player did not answer in time");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // A few frames for the desktop to be composed again.
+            std::thread::sleep(Duration::from_millis(150));
+            pump(p);
+        };
+
+        let mut p = None;
+        settle(&mut p, &|_, _| true);
+        assert!(
+            picture_share(&screenshot(rect)) > 0.95,
+            "test window hidden"
+        );
+
+        p = Some(Player::new(layer.0, &mon, layer.0).unwrap());
+        p.as_mut()
+            .unwrap()
+            .open(sample.to_str().unwrap(), 0.0)
+            .unwrap();
+        settle(&mut p, &|_, got| got == Some(Signal::Shown));
+        assert!(picture_share(&screenshot(rect)) < 0.01, "video not visible");
+
+        p.as_mut().unwrap().pause();
+        settle(&mut p, &|_, _| true);
+        let paused = screenshot(rect);
+        p.as_mut().unwrap().close();
+        settle(&mut p, &|pl, _| pl.visual_token == 0);
+        let resting = screenshot(rect);
+        assert!(picture_share(&resting) < 0.01, "last frame not visible");
+        let sum: u64 = paused
+            .iter()
+            .zip(&resting)
+            .map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>())
+            .sum();
+        let mean = sum as f64 / (paused.len() * 3) as f64;
+        eprintln!("mean difference between paused and resting: {mean:.2}");
+        assert!(mean < 4.0, "resting shows another picture: {mean:.2}");
+    }
+
+    unsafe extern "system" fn backdrop_test_layer_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: The default window procedure paints the class background.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
     #[test]
     #[ignore]
     fn rapid_open_close_drop_leaks_nothing() {
@@ -559,18 +725,6 @@ mod tests {
             // SAFETY: Querying process handle count.
             unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n).unwrap() };
             n
-        };
-        let pump = |p: &mut Option<Player>| -> Option<Signal> {
-            let (mut msg, mut got) = (MSG::default(), None);
-            // SAFETY: Draining pending Win32 messages on the test thread.
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                if msg.message == WM_PLAYER
-                    && let Some(pl) = p.as_mut()
-                {
-                    got = got.or_else(|| pl.on_message(msg.wParam.0, msg.lParam.0));
-                }
-            }
-            got
         };
 
         // Warm up DComp/DXGI/MF process pools once before recording baseline handles.
