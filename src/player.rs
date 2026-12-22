@@ -1,69 +1,23 @@
 #![allow(unsafe_code)]
 
 use crate::desktop::Monitor;
+use crate::video::{
+    CMD_CLOSE, CMD_PAUSE, CMD_PLAY, CMD_STOP, EV_CLOSED, EV_FAILED, EV_SHOWN, Stats, Worker,
+};
 use std::ffi::c_void;
-use std::mem::size_of;
-use std::path::Path;
-use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM,
-    LRESULT, POINT, RECT, WPARAM,
-};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
-    ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionTarget,
-    IDCompositionVisual2,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, HBITMAP, HGDIOBJ, HMONITOR, InvalidateRect,
-    MapWindowPoints, PAINTSTRUCT, SRCCOPY, SelectObject, UpdateWindow,
-};
-use windows::Win32::Media::MediaFoundation::{
-    CLSID_MFMediaEngineClassFactory, IMFByteStream, IMFDXGIDeviceManager,
-    IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
-    MF_ACCESSMODE_READ, MF_FILEFLAGS_NONE, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
-    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY,
-    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_FORCEMUTE,
-    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_MAJOR_TYPE, MF_OPENMODE_FAIL_IF_NOT_EXIST, MFARGB,
-    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateFile, MFMediaType_Audio,
-    MFVideoNormalizedRect,
-};
-use windows::Win32::System::Com::StructuredStorage::PropVariantToGUID;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GA_PARENT, GWL_STYLE,
-    GWLP_USERDATA, GetAncestor, GetWindowLongPtrW, LWA_ALPHA, PostMessageW, RegisterClassW,
-    SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_POPUP, WS_VISIBLE,
-};
-use windows_core::{BSTR, HSTRING, IUnknown, Interface, Result, implement, w};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_core::{IUnknown, PCWSTR, Result, w};
 
 pub const WM_PLAYER: u32 = WM_APP + 1;
 
 // Unique across all Player instances so a shared notify HWND can fan out WM_PLAYER safely.
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
-
-fn next_token() -> usize {
-    NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -75,62 +29,18 @@ pub fn cover_crop(video: (u32, u32), screen: (u32, u32)) -> [f32; 4] {
     if video.0 == 0 || video.1 == 0 || screen.0 == 0 || screen.1 == 0 {
         return [0.0, 0.0, 1.0, 1.0];
     }
-    let lhs = u64::from(video.0) * u64::from(screen.1);
-    let rhs = u64::from(screen.0) * u64::from(video.1);
+    let (lhs, rhs) = (
+        u64::from(video.0) * u64::from(screen.1),
+        u64::from(screen.0) * u64::from(video.1),
+    );
     if lhs == rhs {
-        return [0.0, 0.0, 1.0, 1.0];
-    }
-    if lhs > rhs {
-        let keep = rhs as f64 / lhs as f64;
-        let margin = (1.0 - keep) * 0.5;
-        [margin as f32, 0.0, (1.0 - margin) as f32, 1.0]
+        [0.0, 0.0, 1.0, 1.0]
+    } else if lhs > rhs {
+        let m = (1.0 - rhs as f64 / lhs as f64) * 0.5;
+        [m as f32, 0.0, (1.0 - m) as f32, 1.0]
     } else {
-        let keep = lhs as f64 / rhs as f64;
-        let margin = (1.0 - keep) * 0.5;
-        [0.0, margin as f32, 1.0, (1.0 - margin) as f32]
-    }
-}
-
-#[implement(IMFMediaEngineNotify)]
-struct EngineNotify {
-    notify: usize,
-    token: usize,
-}
-
-impl IMFMediaEngineNotify_Impl for EngineNotify_Impl {
-    fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> Result<()> {
-        let forward = event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32
-            || event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32
-            || event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32;
-        if forward {
-            let code = if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 && param2 == 0 {
-                param1 as u32
-            } else {
-                param2
-            };
-            let packed = ((u64::from(code) << 32) | u64::from(event)) as isize;
-            let hwnd = HWND(self.notify as *mut c_void);
-            // SAFETY: Posting an app message to the owning window handle is thread-safe and never blocks.
-            let _ =
-                unsafe { PostMessageW(Some(hwnd), WM_PLAYER, WPARAM(self.token), LPARAM(packed)) };
-        }
-        Ok(())
-    }
-}
-
-struct ActiveEngine {
-    engine: IMFMediaEngineEx,
-    _dxgi_manager: IMFDXGIDeviceManager,
-    device: ID3D11Device,
-    _stream: IMFByteStream,
-    start_at: f64,
-    src_crop: MFVideoNormalizedRect,
-}
-
-impl Drop for ActiveEngine {
-    fn drop(&mut self) {
-        // SAFETY: Shutting down the Media Engine releases its decoder and worker threads before dropping D3D11.
-        let _ = unsafe { self.engine.Shutdown() };
+        let m = (1.0 - lhs as f64 / rhs as f64) * 0.5;
+        [0.0, m as f32, 1.0, (1.0 - m) as f32]
     }
 }
 
@@ -146,18 +56,25 @@ pub struct Player {
     _target: IDCompositionTarget,
     root: IDCompositionVisual2,
     current_surface: Option<IUnknown>,
-    active: Option<ActiveEngine>,
-    token: usize,
+    visual_token: usize,
+    active: Option<Worker>,
+    closing: Vec<Worker>,
     paused: bool,
     last_position: f64,
+    last_stats: Stats,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.active = None;
+        if let Some(w) = self.active.take() {
+            w.send(CMD_STOP);
+        }
+        for w in self.closing.drain(..) {
+            w.send(CMD_STOP);
+        }
         self.current_surface = None;
         self.clear_backdrop();
-        // SAFETY: `self.hwnd` and `self.backdrop` were created by `Player::new` and are owned exclusively by this `Player`.
+        // SAFETY: Destroying the wallpaper and backdrop windows owned by this Player.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
             let _ = DestroyWindow(self.backdrop);
@@ -168,485 +85,221 @@ impl Drop for Player {
 unsafe extern "system" fn wallpaper_wnd_proc(
     hwnd: HWND,
     msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
+    wp: WPARAM,
+    lp: LPARAM,
 ) -> LRESULT {
     // SAFETY: Forwarding all messages to the default window procedure.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
 unsafe extern "system" fn backdrop_wnd_proc(
     hwnd: HWND,
     msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
+    wp: WPARAM,
+    lp: LPARAM,
 ) -> LRESULT {
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
     if msg == WM_PAINT {
         let mut ps = PAINTSTRUCT::default();
-        // SAFETY: Standard Win32 WM_PAINT handling for our GDI backdrop window.
-        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-        // SAFETY: Reading the HBITMAP stored in GWLP_USERDATA by `Player::set_backdrop`.
-        let raw_bmp = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-        if raw_bmp != 0 {
-            let hbmp = HBITMAP(raw_bmp as *mut c_void);
-            // SAFETY: Creating a temporary memory DC compatible with the paint DC and blitting the DIB.
-            let mem_dc = unsafe { CreateCompatibleDC(Some(hdc)) };
-            if !mem_dc.is_invalid() {
-                // SAFETY: Selecting `hbmp` into `mem_dc`, blitting the damaged region, and restoring the prior object.
-                unsafe {
-                    let prev = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
-                    let x = ps.rcPaint.left;
-                    let y = ps.rcPaint.top;
-                    let w = ps.rcPaint.right - ps.rcPaint.left;
-                    let h = ps.rcPaint.bottom - ps.rcPaint.top;
-                    let _ = BitBlt(hdc, x, y, w, h, Some(mem_dc), x, y, SRCCOPY);
-                    SelectObject(mem_dc, prev);
-                    let _ = DeleteDC(mem_dc);
+        // SAFETY: Standard WM_PAINT blitting the HBITMAP stored in GWLP_USERDATA.
+        unsafe {
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if raw != 0 {
+                let dc = CreateCompatibleDC(Some(hdc));
+                if !dc.is_invalid() {
+                    let prev = SelectObject(dc, HGDIOBJ(raw as *mut c_void));
+                    let (x, y) = (ps.rcPaint.left, ps.rcPaint.top);
+                    let (w, h) = (ps.rcPaint.right - x, ps.rcPaint.bottom - y);
+                    let _ = BitBlt(hdc, x, y, w, h, Some(dc), x, y, SRCCOPY);
+                    SelectObject(dc, prev);
+                    let _ = DeleteDC(dc);
                 }
             }
+            let _ = EndPaint(hwnd, &ps);
         }
-        // SAFETY: Matching `BeginPaint`.
-        let _ = unsafe { EndPaint(hwnd, &ps) };
         return LRESULT(0);
     }
-    // SAFETY: Forwarding all other messages to the default window procedure.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    // SAFETY: Forwarding unhandled messages to the default window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-fn register_window_classes(hinstance: HINSTANCE) -> Result<()> {
-    static REGISTER: Once = Once::new();
+fn register_classes(hinst: HINSTANCE) -> Result<()> {
+    static ONCE: Once = Once::new();
     let mut err: Option<windows_core::Error> = None;
-    REGISTER.call_once(|| {
-        for (name, proc) in [
-            (
-                w!("NaptopWallpaper"),
-                wallpaper_wnd_proc
-                    as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-            ),
-            (
-                w!("NaptopBackdrop"),
-                backdrop_wnd_proc
-                    as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-            ),
-        ] {
+    ONCE.call_once(|| {
+        let classes: [(PCWSTR, WNDPROC); 2] = [
+            (w!("NaptopWallpaper"), Some(wallpaper_wnd_proc)),
+            (w!("NaptopBackdrop"), Some(backdrop_wnd_proc)),
+        ];
+        for (name, proc) in classes {
             let wc = WNDCLASSW {
-                lpfnWndProc: Some(proc),
-                hInstance: hinstance,
+                lpfnWndProc: proc,
+                hInstance: hinst,
                 lpszClassName: name,
                 ..Default::default()
             };
-            // SAFETY: `wc` contains valid static pointers and a valid module handle.
-            let atom = unsafe { RegisterClassW(&wc) };
-            if atom == 0 {
-                let last = windows_core::Error::from_thread();
-                if last.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-                    err = Some(last);
+            // SAFETY: Static class name and valid module handle.
+            if unsafe { RegisterClassW(&wc) } == 0 {
+                let e = windows_core::Error::from_thread();
+                if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                    err = Some(e);
                     break;
                 }
             }
         }
     });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    err.map_or(Ok(()), Err)
 }
 
-fn map_monitor_rect(parent: HWND, monitor: &Monitor) -> (i32, i32, i32, i32) {
-    let mut pts = [
+fn map_rect(parent: HWND, m: &Monitor) -> [i32; 4] {
+    let mut p = [
         POINT {
-            x: monitor.rect.left,
-            y: monitor.rect.top,
+            x: m.rect.left,
+            y: m.rect.top,
         },
         POINT {
-            x: monitor.rect.right,
-            y: monitor.rect.bottom,
+            x: m.rect.right,
+            y: m.rect.bottom,
         },
     ];
-    // SAFETY: `pts` is a valid 2-point slice mapped from screen coordinates into `parent` client space.
-    unsafe {
-        MapWindowPoints(None, Some(parent), &mut pts);
-    }
-    let x = pts[0].x;
-    let y = pts[0].y;
-    let w = (pts[1].x - pts[0].x).max(1);
-    let h = (pts[1].y - pts[0].y).max(1);
-    (x, y, w, h)
+    // SAFETY: Mapping screen-space monitor corners into `parent` client space.
+    unsafe { MapWindowPoints(None, Some(parent), &mut p) };
+    [
+        p[0].x,
+        p[0].y,
+        (p[1].x - p[0].x).max(1),
+        (p[1].y - p[0].y).max(1),
+    ]
 }
 
-fn create_child_window(
-    parent: HWND,
-    class: windows_core::PCWSTR,
-    ex_style: WINDOW_EX_STYLE,
-    visible: bool,
-    bounds: (i32, i32, i32, i32),
-    hinstance: HINSTANCE,
+fn make_win(
+    ex: WINDOW_EX_STYLE,
+    cls: PCWSTR,
+    st: WINDOW_STYLE,
+    b: [i32; 4],
+    parent: Option<HWND>,
+    hi: HINSTANCE,
 ) -> Result<HWND> {
-    let (x, y, w, h) = bounds;
-    let vis = if visible {
-        WS_VISIBLE
-    } else {
-        Default::default()
-    };
-    // SAFETY: Creating a child window inside `parent`.
-    let direct = unsafe {
+    // SAFETY: Creating a window of our registered class with valid module handle.
+    unsafe {
         CreateWindowExW(
-            ex_style,
-            class,
+            ex,
+            cls,
             w!(""),
-            WS_CHILD | WS_CLIPSIBLINGS | vis,
-            x,
-            y,
-            w,
-            h,
-            Some(parent),
+            st,
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            parent,
             None,
-            Some(hinstance),
+            Some(hi),
             None,
         )
-    };
-    if let Ok(hwnd) = direct
-        && !hwnd.is_invalid()
-    {
-        return Ok(hwnd);
     }
+}
 
+fn create_child(
+    parent: HWND,
+    cls: PCWSTR,
+    ex: WINDOW_EX_STYLE,
+    vis: bool,
+    b: [i32; 4],
+    hi: HINSTANCE,
+) -> Result<HWND> {
+    let v = if vis { WS_VISIBLE } else { WINDOW_STYLE(0) };
+    let style = WS_CHILD | WS_CLIPSIBLINGS | v;
+    if let Ok(h) = make_win(ex, cls, style, b, Some(parent), hi)
+        && !h.is_invalid()
+    {
+        return Ok(h);
+    }
     // Fallback when Windows rejects cross-process WS_CHILD creation directly.
-    // SAFETY: Creating a hidden popup window before reparenting it into `parent`.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex_style,
-            class,
-            w!(""),
-            WS_POPUP | WS_CLIPSIBLINGS,
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        )?
-    };
-    let show_flag = if visible {
+    let h = make_win(ex, cls, WS_POPUP | WS_CLIPSIBLINGS, b, None, hi)?;
+    let show = if vis {
         SWP_SHOWWINDOW
     } else {
         Default::default()
     };
-    // SAFETY: `hwnd` was just created by this process and `parent` is the target desktop window.
+    // SAFETY: Reparenting our newly created popup window into `parent`.
     unsafe {
-        let _ = SetParent(hwnd, Some(parent));
-        SetWindowLongW(hwnd, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS | vis).0 as i32);
+        let _ = SetParent(h, Some(parent));
+        SetWindowLongW(h, GWL_STYLE, style.0 as i32);
         let _ = SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            w,
             h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
+            None,
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | show,
         );
     }
-    Ok(hwnd)
+    Ok(h)
 }
 
-fn create_wallpaper_windows(layer: HWND, monitor: &Monitor) -> Result<(HWND, HWND, HWND)> {
-    // SAFETY: Retrieving the current executable module handle.
-    let module = unsafe { GetModuleHandleW(None)? };
-    let hinstance: HINSTANCE = module.into();
-    register_window_classes(hinstance)?;
-
-    let vbounds = map_monitor_rect(layer, monitor);
-    let video_hwnd = create_child_window(
+fn create_windows(layer: HWND, mon: &Monitor) -> Result<(HWND, HWND, HWND)> {
+    // SAFETY: Querying module handle and Progman's SHELLDLL_DefView sibling if present (Win11 24H2+).
+    let (hi, defview) = unsafe {
+        let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+        let parent = GetAncestor(layer, GA_PARENT);
+        let dv = (!parent.is_invalid())
+            .then(|| FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), None).ok())
+            .flatten()
+            .filter(|h| !h.is_invalid())
+            .map(|h| (parent, h));
+        (hi, dv)
+    };
+    register_classes(hi)?;
+    let video = create_child(
         layer,
         w!("NaptopWallpaper"),
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
         true,
-        vbounds,
-        hinstance,
+        map_rect(layer, mon),
+        hi,
     )?;
-
-    // On Windows 11 24H2, WorkerW is a child of Progman (which has WS_EX_NOREDIRECTIONBITMAP),
-    // so GDI children inside WorkerW are not composited. Hosting the layered rest-frame backdrop
-    // directly under Progman's SHELLDLL_DefView sibling keeps it behind icons and above WorkerW.
-    // SAFETY: Querying `layer`'s parent and looking for its `SHELLDLL_DefView` child.
-    let progman_defview = unsafe {
-        let parent = GetAncestor(layer, GA_PARENT);
-        if !parent.is_invalid() {
-            FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), None)
-                .ok()
-                .filter(|h| !h.is_invalid())
-                .map(|defview| (parent, defview))
-        } else {
-            None
-        }
+    // On 24H2, Progman has WS_EX_NOREDIRECTIONBITMAP so GDI children under WorkerW do not composite;
+    // a layered child under Progman below SHELLDLL_DefView stays behind icons while GPU memory is freed.
+    let (bp, after, bex) = match defview {
+        Some((p, dv)) => (p, dv, WS_EX_LAYERED | WS_EX_NOACTIVATE),
+        None => (layer, video, WS_EX_NOACTIVATE),
     };
-
-    let (backdrop_parent, backdrop_after, backdrop_ex) = match progman_defview {
-        Some((progman, defview)) => (progman, defview, WS_EX_LAYERED | WS_EX_NOACTIVATE),
-        None => (layer, video_hwnd, WS_EX_NOACTIVATE),
-    };
-    let bbounds = map_monitor_rect(backdrop_parent, monitor);
-    let (bx, by, bw, bh) = bbounds;
-    let backdrop_hwnd = create_child_window(
-        backdrop_parent,
-        w!("NaptopBackdrop"),
-        backdrop_ex,
-        false,
-        bbounds,
-        hinstance,
-    )?;
-    // SAFETY: Configuring opaque layered alpha (when layered) and initial Z-order below `backdrop_after`.
+    let b = map_rect(bp, mon);
+    let backdrop = create_child(bp, w!("NaptopBackdrop"), bex, false, b, hi)?;
+    // SAFETY: Setting opaque layered alpha (when layered) and initial Z-order below `after`.
     unsafe {
-        if (backdrop_ex.0 & WS_EX_LAYERED.0) != 0 {
-            let _ = SetLayeredWindowAttributes(backdrop_hwnd, COLORREF(0), 255, LWA_ALPHA);
+        if (bex.0 & WS_EX_LAYERED.0) != 0 {
+            let _ = SetLayeredWindowAttributes(backdrop, COLORREF(0), 255, LWA_ALPHA);
         }
         let _ = SetWindowPos(
-            backdrop_hwnd,
-            Some(backdrop_after),
-            bx,
-            by,
-            bw,
-            bh,
+            backdrop,
+            Some(after),
+            b[0],
+            b[1],
+            b[2],
+            b[3],
             SWP_NOACTIVATE,
         );
     }
-    Ok((video_hwnd, backdrop_hwnd, backdrop_after))
-}
-
-fn find_adapter_for_monitor(monitor: HMONITOR) -> Option<IDXGIAdapter> {
-    // SAFETY: Standard DXGI factory creation.
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
-    let mut adapter_idx = 0u32;
-    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
-        let mut output_idx = 0u32;
-        while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
-            // SAFETY: `output` is a valid DXGI output returned by `EnumOutputs`.
-            if let Ok(desc) = unsafe { output.GetDesc() }
-                && desc.Monitor == monitor
-            {
-                return adapter.cast::<IDXGIAdapter>().ok();
-            }
-            output_idx += 1;
-        }
-        adapter_idx += 1;
-    }
-    None
-}
-
-fn create_d3d11_device(monitor: HMONITOR) -> Result<ID3D11Device> {
-    let adapter = find_adapter_for_monitor(monitor);
-    let driver_type = if adapter.is_some() {
-        D3D_DRIVER_TYPE_UNKNOWN
-    } else {
-        D3D_DRIVER_TYPE_HARDWARE
-    };
-    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    let levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-    let mut device: Option<ID3D11Device> = None;
-    // SAFETY: All pointers and slice arguments are valid; `device` receives the created COM interface.
-    unsafe {
-        D3D11CreateDevice(
-            adapter.as_ref(),
-            driver_type,
-            HMODULE::default(),
-            flags,
-            Some(&levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )?;
-    }
-    let device = device.ok_or_else(windows_core::Error::from_thread)?;
-    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-        // SAFETY: Media Foundation decodes on worker threads so the device must be multithread-protected.
-        let _ = unsafe { mt.SetMultithreadProtected(true) };
-    }
-    Ok(device)
-}
-
-fn synthetic_url(path: &str) -> String {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or("mp4");
-    format!("video.{ext}")
-}
-
-fn disable_audio_streams(engine: &IMFMediaEngineEx) -> Result<()> {
-    // SAFETY: Called after LOADEDMETADATA when stream descriptors are populated.
-    let count = unsafe { engine.GetNumberOfStreams()? };
-    let mut changed = false;
-    for idx in 0..count {
-        // SAFETY: `idx` is within `0..count`; `PropVariantToGUID` safely inspects the attribute.
-        if let Ok(pv) = unsafe { engine.GetStreamAttribute(idx, &MF_MT_MAJOR_TYPE) }
-            && unsafe { PropVariantToGUID(&pv) }.is_ok_and(|g| g == MFMediaType_Audio)
-        {
-            // SAFETY: Deselecting audio prevents Media Foundation from playing or keeping audio streams selected.
-            unsafe { engine.SetStreamSelection(idx, false)? };
-            changed = true;
-        }
-    }
-    if changed {
-        // SAFETY: Committing stream selection changes.
-        unsafe { engine.ApplyStreamSelections()? };
-    }
-    Ok(())
-}
-
-fn grab_frame_dib(active: &ActiveEngine, screen_size: (u32, u32)) -> Result<HBITMAP> {
-    let (w, h) = (screen_size.0.max(1), screen_size.1.max(1));
-    let rt_desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut rt_tex: Option<ID3D11Texture2D> = None;
-    // SAFETY: Valid D3D11 texture description and output slot.
-    unsafe {
-        active
-            .device
-            .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))?;
-    }
-    let rt_tex = rt_tex.ok_or_else(windows_core::Error::from_thread)?;
-
-    let dst = RECT {
-        left: 0,
-        top: 0,
-        right: w as i32,
-        bottom: h as i32,
-    };
-    let border = MFARGB {
-        rgbBlue: 0,
-        rgbGreen: 0,
-        rgbRed: 0,
-        rgbAlpha: 255,
-    };
-
-    // SAFETY: Transferring the current video frame into our BGRA render target texture.
-    let transfer = unsafe {
-        active
-            .engine
-            .TransferVideoFrame(&rt_tex, Some(&active.src_crop), &dst, Some(&border))
-    };
-    if transfer.is_err() {
-        // SAFETY: Switching out of windowless swapchain mode if required for TransferVideoFrame.
-        unsafe {
-            let _ = active.engine.EnableWindowlessSwapchainMode(false);
-            active.engine.TransferVideoFrame(
-                &rt_tex,
-                Some(&active.src_crop),
-                &dst,
-                Some(&border),
-            )?;
-        }
-    }
-
-    let staging_desc = D3D11_TEXTURE2D_DESC {
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        ..rt_desc
-    };
-    let mut staging: Option<ID3D11Texture2D> = None;
-    // SAFETY: Valid staging texture description.
-    unsafe {
-        active
-            .device
-            .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-    }
-    let staging = staging.ok_or_else(windows_core::Error::from_thread)?;
-
-    // SAFETY: Obtaining the immediate D3D11 context and copying GPU texture to CPU-readable staging texture.
-    let ctx = unsafe { active.device.GetImmediateContext()? };
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    // SAFETY: `rt_tex` and `staging` have identical dimensions and format.
-    unsafe {
-        ctx.CopyResource(&staging, &rt_tex);
-        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-    }
-
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            // Negative height creates a top-down DIB matching DXGI row order.
-            biHeight: -(h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut c_void = null_mut();
-    // SAFETY: Creating a top-down 32-bit BGRA DIB section; `bits` receives the pixel buffer pointer.
-    let dib_res = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
-    let result = match dib_res {
-        Ok(hbmp) if !hbmp.is_invalid() && !bits.is_null() => {
-            let dst_stride = (w as usize) * 4;
-            let src_stride = mapped.RowPitch as usize;
-            let src_base = mapped.pData as *const u8;
-            let dst_base = bits as *mut u8;
-            for row in 0..(h as usize) {
-                // SAFETY: Each row fits inside both the mapped staging texture and the DIB section buffer.
-                unsafe {
-                    copy_nonoverlapping(
-                        src_base.add(row * src_stride),
-                        dst_base.add(row * dst_stride),
-                        dst_stride,
-                    );
-                }
-            }
-            Ok(hbmp)
-        }
-        Ok(_) => Err(windows_core::Error::from_thread()),
-        Err(e) => Err(e),
-    };
-
-    // SAFETY: Matching `ctx.Map`.
-    unsafe {
-        ctx.Unmap(&staging, 0);
-    }
-    result
+    Ok((video, backdrop, after))
 }
 
 impl Player {
     pub fn new(layer: HWND, monitor: &Monitor, notify: HWND) -> Result<Player> {
-        let (hwnd, backdrop, backdrop_after) = create_wallpaper_windows(layer, monitor)?;
-        // SAFETY: Device-independent DirectComposition device stays alive while engines are closed during rest.
-        let dcomp: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(None)? };
-        // SAFETY: Binding DirectComposition target to the wallpaper HWND.
-        let target = unsafe { dcomp.CreateTargetForHwnd(hwnd, true)? };
-        // SAFETY: Creating root visual on the DirectComposition device.
-        let root = unsafe { dcomp.CreateVisual()? };
-        // SAFETY: Attaching root visual and committing the initial composition tree.
-        unsafe {
-            target.SetRoot(&root)?;
-            dcomp.Commit()?;
-        }
-
+        let (hwnd, backdrop, backdrop_after) = create_windows(layer, monitor)?;
+        // SAFETY: Device-independent DirectComposition device outlives closed workers during rest.
+        let (dcomp, _target, root): (IDCompositionDesktopDevice, _, _) = unsafe {
+            let d: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
+            let t = d.CreateTargetForHwnd(hwnd, true)?;
+            let r = d.CreateVisual()?;
+            t.SetRoot(&r)?;
+            d.Commit()?;
+            (d, t, r)
+        };
         Ok(Player {
             hwnd,
             backdrop,
@@ -656,143 +309,69 @@ impl Player {
             monitor_handle: monitor.handle,
             screen_size: monitor.rect.size(),
             dcomp,
-            _target: target,
+            _target,
             root,
             current_surface: None,
+            visual_token: 0,
             active: None,
-            token: 0,
+            closing: Vec::new(),
             paused: false,
             last_position: 0.0,
+            last_stats: Stats::default(),
         })
     }
 
     fn set_backdrop(&mut self, bmp: HBITMAP) {
         let old = self.backdrop_bmp.replace(bmp);
-        // SAFETY: Storing the DIB handle, showing `backdrop` directly below `backdrop_after`, and painting immediately.
+        // SAFETY: Showing the backdrop DIB immediately below `backdrop_after`.
         unsafe {
             SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, bmp.0 as isize);
-            let _ = SetWindowPos(
-                self.backdrop,
-                Some(self.backdrop_after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(self.backdrop, Some(self.backdrop_after), 0, 0, 0, 0, flags);
             let _ = InvalidateRect(Some(self.backdrop), None, false);
             let _ = UpdateWindow(self.backdrop);
-        }
-        if let Some(old_bmp) = old {
-            // SAFETY: Deleting the replaced GDI bitmap no longer referenced by `backdrop`.
-            let _ = unsafe { DeleteObject(HGDIOBJ(old_bmp.0)) };
+            if let Some(o) = old {
+                let _ = DeleteObject(HGDIOBJ(o.0));
+            }
         }
     }
 
     fn clear_backdrop(&mut self) {
-        if let Some(old_bmp) = self.backdrop_bmp.take() {
-            // SAFETY: Hiding `backdrop` and clearing GWLP_USERDATA before deleting the bitmap.
+        if let Some(old) = self.backdrop_bmp.take() {
+            // SAFETY: Hiding the backdrop and clearing GWLP_USERDATA before deleting the bitmap.
             unsafe {
                 let _ = ShowWindow(self.backdrop, SW_HIDE);
                 SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, 0);
-                let _ = DeleteObject(HGDIOBJ(old_bmp.0));
+                let _ = DeleteObject(HGDIOBJ(old.0));
             }
         }
     }
 
     pub fn open(&mut self, path: &str, at: f64) -> Result<()> {
-        self.token = next_token();
+        if let Some(old) = self.active.take() {
+            old.send(CMD_STOP);
+        }
         self.paused = false;
         self.last_position = at.max(0.0);
-        // Drop any previous engine before creating the new one.
-        self.active = None;
-
-        let device = create_d3d11_device(self.monitor_handle)?;
-        let mut reset_token = 0u32;
-        let mut dxgi_manager: Option<IMFDXGIDeviceManager> = None;
-        // SAFETY: Output pointers are valid stack locals.
-        unsafe {
-            MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_manager)?;
-        }
-        let dxgi_manager = dxgi_manager.ok_or_else(windows_core::Error::from_thread)?;
-        // SAFETY: Associating the D3D11 device with the DXGI device manager using its reset token.
-        unsafe {
-            dxgi_manager.ResetDevice(&device, reset_token)?;
-        }
-
-        let callback: IMFMediaEngineNotify = EngineNotify {
-            notify: self.notify.0 as usize,
-            token: self.token,
-        }
-        .into();
-
-        let mut attrs = None;
-        // SAFETY: Allocating Media Foundation attribute store.
-        unsafe {
-            MFCreateAttributes(&mut attrs, 4)?;
-        }
-        let attrs = attrs.ok_or_else(windows_core::Error::from_thread)?;
-        // SAFETY: Populating valid Media Engine attributes.
-        unsafe {
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &callback)?;
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &dxgi_manager)?;
-            attrs.SetUINT32(
-                &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
-                DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
-            )?;
-        }
-
-        // SAFETY: Creating the in-process Media Engine factory COM object.
-        let factory: IMFMediaEngineClassFactory = unsafe {
-            CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?
-        };
-        // SAFETY: Creating a muted Media Engine configured with our DXGI manager and callback.
-        let base_engine =
-            unsafe { factory.CreateInstance(MF_MEDIA_ENGINE_FORCEMUTE.0 as u32, &attrs)? };
-        let engine: IMFMediaEngineEx = base_engine.cast()?;
-
-        let wide_path = HSTRING::from(path);
-        // SAFETY: Opening the video directly by filesystem path avoids URL parsing issues with `#`, `%`, or spaces.
-        let stream = unsafe {
-            MFCreateFile(
-                MF_ACCESSMODE_READ,
-                MF_OPENMODE_FAIL_IF_NOT_EXIST,
-                MF_FILEFLAGS_NONE,
-                &wide_path,
-            )?
-        };
-        let url = BSTR::from(synthetic_url(path));
-
-        // SAFETY: Configuring silent looping playback and attaching the local byte stream.
-        unsafe {
-            engine.SetLoop(true)?;
-            engine.SetMuted(true)?;
-            engine.SetAutoPlay(false)?;
-            engine.SetSourceFromByteStream(&stream, &url)?;
-        }
-
-        self.active = Some(ActiveEngine {
-            engine,
-            _dxgi_manager: dxgi_manager,
-            device,
-            _stream: stream,
-            start_at: self.last_position,
-            src_crop: MFVideoNormalizedRect {
-                left: 0.0,
-                top: 0.0,
-                right: 1.0,
-                bottom: 1.0,
-            },
-        });
+        self.last_stats = Stats::default();
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.active = Some(Worker::spawn(
+            token,
+            self.notify,
+            self.monitor_handle,
+            self.screen_size,
+            path.to_owned(),
+            self.last_position,
+            self.paused,
+        )?);
         Ok(())
     }
 
     #[allow(dead_code)] // Used by background loop in Task 6.
     pub fn play(&mut self) {
         self.paused = false;
-        if let Some(active) = &self.active {
-            // SAFETY: Resuming playback on an active Media Engine.
-            let _ = unsafe { active.engine.Play() };
+        if let Some(w) = &self.active {
+            w.send(CMD_PLAY);
         }
     }
 
@@ -800,154 +379,93 @@ impl Player {
     pub fn pause(&mut self) {
         self.paused = true;
         self.last_position = self.position();
-        if let Some(active) = &self.active {
-            // SAFETY: Pausing playback on an active Media Engine.
-            let _ = unsafe { active.engine.Pause() };
+        if let Some(w) = &self.active {
+            w.send(CMD_PAUSE);
         }
     }
 
     pub fn close(&mut self) {
         self.last_position = self.position();
-        self.token = next_token();
-
-        if let Some(active) = &self.active
-            && let Ok(bmp) = grab_frame_dib(active, self.screen_size)
-        {
-            self.set_backdrop(bmp);
+        self.last_stats = self.stats();
+        if let Some(w) = self.active.take() {
+            w.send(CMD_CLOSE);
+            self.closing.push(w);
         }
-
-        // Unbind the DComp swapchain surface so shutting down the Media Engine frees its GPU memory.
-        // SAFETY: Clearing the visual content and committing leaves the GDI backdrop visible during rest.
-        unsafe {
-            let _ = self.root.SetContent(None);
-            let _ = self.dcomp.Commit();
-        }
-        self.current_surface = None;
-        self.active = None;
     }
 
     pub fn position(&self) -> f64 {
-        if let Some(active) = &self.active {
-            // SAFETY: Querying current playback position from the active Media Engine.
-            let pos = unsafe { active.engine.GetCurrentTime() };
-            if pos.is_finite() && pos >= 0.0 {
-                return pos;
-            }
-        }
-        self.last_position
+        self.active
+            .as_ref()
+            .map(Worker::position)
+            .filter(|p| p.is_finite() && *p >= 0.0)
+            .unwrap_or(self.last_position)
+    }
+
+    pub(crate) fn stats(&self) -> Stats {
+        self.active.as_ref().map_or(self.last_stats, Worker::stats)
     }
 
     pub fn on_message(&mut self, token: usize, lparam: isize) -> Option<Signal> {
-        if token != self.token {
-            return None;
-        }
         let raw = lparam as u64;
-        let event = (raw & 0xFFFF_FFFF) as u32;
-        let code = (raw >> 32) as u32 as i32;
-
-        if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32 {
-            if let Err(err) = self.on_loaded_metadata() {
-                return Some(Signal::Failed(err.code().0));
+        let (event, code) = ((raw & 0xFFFF_FFFF) as u32, (raw >> 32) as u32 as i32);
+        if event == EV_CLOSED {
+            if let Some(idx) = self.closing.iter().position(|w| w.token == token) {
+                let worker = self.closing.swap_remove(idx);
+                if self.visual_token == token {
+                    if let Some(bmp) = worker.take_backdrop() {
+                        self.set_backdrop(bmp.into_raw());
+                    }
+                    // Unbind swap chain only after the backdrop is visible so GPU memory frees cleanly.
+                    // SAFETY: Clearing visual content and committing the DirectComposition tree.
+                    unsafe {
+                        let _ = self.root.SetContent(None);
+                        let _ = self.dcomp.Commit();
+                    }
+                    self.current_surface = None;
+                    self.visual_token = 0;
+                }
             }
             return None;
         }
-        if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32 {
-            return match self.on_first_frame_ready() {
-                Ok(()) => Some(Signal::Shown),
-                Err(err) => Some(Signal::Failed(err.code().0)),
-            };
+        let active = self.active.as_ref()?;
+        if active.token != token {
+            return None;
         }
-        if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
-            return Some(Signal::Failed(code));
-        }
-        None
-    }
-
-    fn on_loaded_metadata(&mut self) -> Result<()> {
-        let Some(active) = self.active.as_mut() else {
-            return Ok(());
-        };
-        let _ = disable_audio_streams(&active.engine);
-
-        // SAFETY: Enabling DirectComposition swapchain presentation mode.
-        unsafe {
-            active.engine.EnableWindowlessSwapchainMode(true)?;
-        }
-
-        let mut vw = 0u32;
-        let mut vh = 0u32;
-        // SAFETY: Output pointers are valid locals.
-        let _ = unsafe {
-            active
-                .engine
-                .GetNativeVideoSize(Some(&mut vw), Some(&mut vh))
-        };
-        let [l, t, r, b] = cover_crop((vw, vh), self.screen_size);
-        let src = MFVideoNormalizedRect {
-            left: l,
-            top: t,
-            right: r,
-            bottom: b,
-        };
-        active.src_crop = src;
-        let dst = RECT {
-            left: 0,
-            top: 0,
-            right: self.screen_size.0 as i32,
-            bottom: self.screen_size.1 as i32,
-        };
-        let border = MFARGB {
-            rgbBlue: 0,
-            rgbGreen: 0,
-            rgbRed: 0,
-            rgbAlpha: 255,
-        };
-        // SAFETY: Updating destination size and normalized cover-crop rect on the Media Engine.
-        unsafe {
-            active
-                .engine
-                .UpdateVideoStream(Some(&src), Some(&dst), Some(&border))?;
-        }
-
-        if active.start_at > 0.0 {
-            // SAFETY: Seeking to the saved playback position before starting playback.
-            let _ = unsafe { active.engine.SetCurrentTime(active.start_at) };
-        }
-        if !self.paused {
-            // SAFETY: Starting video playback.
-            unsafe {
-                active.engine.Play()?;
+        match event {
+            EV_SHOWN => {
+                let surface = active.take_swapchain()?;
+                // SAFETY: Committing the new swap chain before hiding the backdrop avoids any flash.
+                if let Err(err) = unsafe {
+                    self.root
+                        .SetContent(&surface)
+                        .and_then(|()| self.dcomp.Commit())
+                } {
+                    return Some(Signal::Failed(err.code().0));
+                }
+                self.current_surface = Some(surface);
+                self.visual_token = token;
+                self.clear_backdrop();
+                Some(Signal::Shown)
             }
+            EV_FAILED => {
+                // The worker has ended. Its last frame stays on screen until the next open or drop.
+                self.last_position = self.position();
+                self.active = None;
+                Some(Signal::Failed(code))
+            }
+            _ => None,
         }
-        Ok(())
-    }
-
-    fn on_first_frame_ready(&mut self) -> Result<()> {
-        let Some(active) = &self.active else {
-            return Ok(());
-        };
-        // SAFETY: Obtaining the Media Engine's shared swapchain surface handle.
-        let handle: HANDLE = unsafe { active.engine.GetVideoSwapchainHandle()? };
-        // SAFETY: Wrapping the swapchain handle as a DirectComposition surface before closing our handle copy.
-        let surface = unsafe { self.dcomp.CreateSurfaceFromHandle(handle) };
-        // SAFETY: `GetVideoSwapchainHandle` transfers ownership of a handle that must be closed after use.
-        let _ = unsafe { CloseHandle(handle) };
-        let surface = surface?;
-
-        // SAFETY: Swapping the visual content and committing atomically before hiding the rest backdrop.
-        unsafe {
-            self.root.SetContent(&surface)?;
-            self.dcomp.Commit()?;
-        }
-        self.current_surface = Some(surface);
-        self.clear_backdrop();
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cover_crop;
+    use super::*;
+    use crate::coverage::Rect;
+    use crate::video::LIVE_WORKERS;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
     #[test]
     fn same_shape_is_not_cropped() {
@@ -974,5 +492,116 @@ mod tests {
     #[test]
     fn unknown_size_is_shown_whole() {
         assert_eq!(cover_crop((0, 0), (1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    #[ignore]
+    fn rapid_open_close_drop_leaks_nothing() {
+        let sample =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/Cảnh biển #1 100%.mp4");
+        let path = sample.to_str().unwrap();
+        // SAFETY: Creating hidden test parent and notify windows.
+        let hi: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
+        register_classes(hi).unwrap();
+        let parent = make_win(
+            WINDOW_EX_STYLE(0),
+            w!("NaptopWallpaper"),
+            WS_POPUP,
+            [0, 0, 320, 200],
+            None,
+            hi,
+        )
+        .unwrap();
+        let notify = make_win(
+            WINDOW_EX_STYLE(0),
+            w!("NaptopWallpaper"),
+            WINDOW_STYLE(0),
+            [0, 0, 0, 0],
+            Some(HWND_MESSAGE),
+            hi,
+        )
+        .unwrap();
+        let mon = Monitor {
+            id: "t".into(),
+            rect: Rect::new(0, 0, 320, 200),
+            work: Rect::new(0, 0, 320, 200),
+            primary: true,
+            handle: HMONITOR::default(),
+        };
+        let handles = || -> u32 {
+            let mut n = 0u32;
+            // SAFETY: Querying process handle count.
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n).unwrap() };
+            n
+        };
+        let pump = |p: &mut Option<Player>| -> Option<Signal> {
+            let (mut msg, mut got) = (MSG::default(), None);
+            // SAFETY: Draining pending Win32 messages on the test thread.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_PLAYER
+                    && let Some(pl) = p.as_mut()
+                {
+                    got = got.or_else(|| pl.on_message(msg.wParam.0, msg.lParam.0));
+                }
+            }
+            got
+        };
+
+        // Warm up DComp/DXGI/MF process pools once before recording baseline handles.
+        {
+            let mut p = Some(Player::new(parent, &mon, notify).unwrap());
+            p.as_mut().unwrap().open(path, 0.0).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end && pump(&mut p) != Some(Signal::Shown) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            p.as_mut().unwrap().close();
+            std::thread::sleep(Duration::from_millis(100));
+            pump(&mut p);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let mut none = None;
+        pump(&mut none);
+        let base_handles = handles();
+        assert_eq!(LIVE_WORKERS.load(Ordering::SeqCst), 0);
+
+        for i in 0..50 {
+            let mut p = Some(Player::new(parent, &mon, notify).unwrap());
+            p.as_mut().unwrap().open(path, (i % 5) as f64).unwrap();
+            if i % 3 == 0 {
+                p.as_mut().unwrap().close();
+                p.as_mut().unwrap().open(path, 0.0).unwrap();
+            } else if i % 3 == 1 {
+                std::thread::sleep(Duration::from_millis(10));
+                pump(&mut p);
+                p.as_mut().unwrap().close();
+            }
+            drop(p);
+        }
+
+        let settle = Instant::now() + Duration::from_secs(5);
+        let mut final_handles = handles();
+        while Instant::now() < settle {
+            pump(&mut none);
+            final_handles = handles();
+            if LIVE_WORKERS.load(Ordering::SeqCst) == 0 && final_handles <= base_handles + 8 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // SAFETY: Destroying test windows.
+        unsafe {
+            let _ = DestroyWindow(parent);
+            let _ = DestroyWindow(notify);
+        }
+        let live = LIVE_WORKERS.load(Ordering::SeqCst);
+        eprintln!(
+            "stress 50x: base_handles={base_handles} final_handles={final_handles} live_workers={live}"
+        );
+        assert_eq!(live, 0, "leaked worker threads");
+        assert!(
+            final_handles <= base_handles + 8,
+            "handle leak: base={base_handles} final={final_handles}"
+        );
     }
 }

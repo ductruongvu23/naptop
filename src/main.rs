@@ -3,6 +3,7 @@
 mod coverage;
 mod desktop;
 mod player;
+mod video;
 
 use std::io::{self, Write};
 use std::time::Instant;
@@ -168,6 +169,14 @@ mod try_run {
                 match phase {
                     1 => {
                         for (i, p) in players.iter_mut().enumerate() {
+                            let s = p.stats();
+                            log_line(
+                                start,
+                                &format!(
+                                    "monitor[{i}] phase=open shown={} skipped={} max_gap_ms={:.2}",
+                                    s.shown, s.skipped, s.max_gap_ms
+                                ),
+                            );
                             saved_positions[i] = p.position();
                             p.close();
                         }
@@ -185,6 +194,16 @@ mod try_run {
                         }
                     }
                     _ => {
+                        for (i, p) in players.iter().enumerate() {
+                            let s = p.stats();
+                            log_line(
+                                start,
+                                &format!(
+                                    "monitor[{i}] phase=reopen shown={} skipped={} max_gap_ms={:.2}",
+                                    s.shown, s.skipped, s.max_gap_ms
+                                ),
+                            );
+                        }
                         // SAFETY: Stopping our timer and exiting the message loop.
                         unsafe {
                             let _ = KillTimer(Some(notify.0), TIMER_PHASE);
