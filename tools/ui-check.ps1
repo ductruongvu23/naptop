@@ -1,7 +1,7 @@
 # Uses the settings window the way a screen reader does, and checks what became of it in the registry and
 # in the background program. It opens the window on the second display if there is one, and leaves the
 # mouse and the window in front alone, so the PC can be in use. With -Keys it also types and opens the
-# file dialog: run that when nobody uses the PC. Needs tools/samples.ps1 first, and a PC without Naptop.
+# file dialogs instead: run that when nobody uses the PC. Needs tools/samples.ps1 first, and a PC without Naptop.
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\debug\naptop.exe'),
     [switch]$Keys
@@ -117,8 +117,9 @@ $every = [System.Windows.Automation.Condition]::TrueCondition
 # What is there now. A control can go while we look at it, when the page changes.
 function All {
     foreach ($one in $root.FindAll('Descendants', $every)) {
-        try { $now = $one.Current; if ($null -ne $now.Name) { [pscustomobject]@{
-            Element = $one; Name = $now.Name; Enabled = $now.IsEnabled; Type = $now.ControlType.ProgrammaticName -replace 'ControlType.', ''
+        # Each reading asks the window again.
+        try { $now = $one.Current; $text = $now.Name; if ($null -ne $text) { [pscustomobject]@{
+            Element = $one; Name = $text; Enabled = $now.IsEnabled; Type = $now.ControlType.ProgrammaticName -replace 'ControlType.', ''
         } } } catch [System.Windows.Automation.ElementNotAvailableException] {}
     }
 }
@@ -215,121 +216,122 @@ try {
     Step-Back
     $root = $uia::FromHandle($window)
 
-    # The library.
-    $name = [IO.Path]::GetFileNameWithoutExtension($other)
-    Check 'the library shows both videos' (Wait { (Get-Control $name 'ListItem') -and (Get-Control (Vi 'C\u1ea3nh bi\u1ec3n #1 100%') 'ListItem') })
-    Check-Names 'library'
-    Press $name
-    Check 'a click on a video uses it' (Wait { Is-Used $other })
-    Check 'the background program plays or rests it' (Wait { @(Get-States) -match 'Playing|Resting' } 6000) "$(Get-States)"
-    Press (Vi 'T\u1ea1m d\u1eebng t\u1ea5t c\u1ea3')
-    Check 'pauses' (Wait { @(Get-States) -contains 'UserPaused' }) "$(Get-States)"
-    Press (Vi 'Ch\u1ea1y ti\u1ebfp')
-    Check 'goes on' (Wait { @(Get-States) -match 'Playing|Resting' }) "$(Get-States)"
-    Shoot 'library'
+    if (-not $Keys) {
+        # The library.
+        $name = [IO.Path]::GetFileNameWithoutExtension($other)
+        Check 'the library shows both videos' (Wait { (Get-Control $name 'ListItem') -and (Get-Control (Vi 'C\u1ea3nh bi\u1ec3n #1 100%') 'ListItem') })
+        Check-Names 'library'
+        Press $name
+        Check 'a click on a video uses it' (Wait { Is-Used $other })
+        Check 'the background program plays or rests it' (Wait { @(Get-States) -match 'Playing|Resting' } 6000) "$(Get-States)"
+        Press (Vi 'T\u1ea1m d\u1eebng t\u1ea5t c\u1ea3')
+        Check 'pauses' (Wait { @(Get-States) -contains 'UserPaused' }) "$(Get-States)"
+        Press (Vi 'Ch\u1ea1y ti\u1ebfp')
+        Check 'goes on' (Wait { @(Get-States) -match 'Playing|Resting' }) "$(Get-States)"
+        Shoot 'library'
 
-    # The panel of a video.
-    Press (Vi 'Ch\u1ec9nh')
-    Check 'the panel opens' (Wait { Get-Control (Vi 'Ki\u1ec3u ph\u1ee7') 'ComboBox' })
-    Check 'a video has no other options' (-not (Get-Control (Vi 'M\u1ee9c \u0111\u1ed3 h\u1ecda') 'ComboBox'))
-    Press (Vi '\u0110\u00f3ng')
+        # The panel of a video.
+        Press (Vi 'Ch\u1ec9nh')
+        Check 'the panel opens' (Wait { Get-Control (Vi 'Ki\u1ec3u ph\u1ee7') 'ComboBox' })
+        Check 'a video has no other options' (-not (Get-Control (Vi 'M\u1ee9c \u0111\u1ed3 h\u1ecda') 'ComboBox'))
+        Press (Vi '\u0110\u00f3ng')
 
-    # Wallpapers of Wallpaper Engine, on a PC that has some.
-    if (Test-Path 'HKCU:\Software\Valve\Steam') {
-        Press (Vi 'Th\u00eam h\u00ecnh n\u1ec1n') 'Button'
-        $found = Wait { (Get-Control (Vi 'Th\u00eam t\u1eeb Wallpaper Engine')) } 6000
-        $tiles = @(All | Where-Object { $_.Type -eq 'CheckBox' })
-        $ready = @($tiles | Where-Object { $_.Enabled })
-        Check 'shows the wallpapers of Wallpaper Engine' ($found -and $tiles.Count -gt 0) "$($tiles.Count) on the screen, $($ready.Count) of them can play"
-        Check-Names 'add page'
-        Start-Sleep -Milliseconds 1500 # Their pictures.
-        Shoot 'add'
-        $ready | Select-Object -First 3 | ForEach-Object { Press $_.Name 'CheckBox' }
-        $before = (Get-Library).Count
-        Press (Vi 'Th\u00eam 3 n\u1ec1n')
-        $t = [Diagnostics.Stopwatch]::StartNew()
-        Check 'adds three of them' (Wait { (Get-Library).Count -eq $before + 3 } 40000) "after $($t.ElapsedMilliseconds) ms"
-        Check 'uses the first one at once' (Is-Used (Get-Library)[$before])
+        # Wallpapers of Wallpaper Engine, on a PC that has some.
+        if (Test-Path 'HKCU:\Software\Valve\Steam') {
+            Press (Vi 'Th\u00eam h\u00ecnh n\u1ec1n') 'Button'
+            $found = Wait { (Get-Control (Vi 'Th\u00eam t\u1eeb Wallpaper Engine')) } 6000
+            $tiles = @(All | Where-Object { $_.Type -eq 'CheckBox' })
+            $ready = @($tiles | Where-Object { $_.Enabled })
+            Check 'shows the wallpapers of Wallpaper Engine' ($found -and $tiles.Count -gt 0) "$($tiles.Count) on the screen, $($ready.Count) of them can play"
+            Check-Names 'add page'
+            Start-Sleep -Milliseconds 1500 # Their pictures.
+            Shoot 'add'
+            $ready | Select-Object -First 3 | ForEach-Object { Press $_.Name 'CheckBox' }
+            $before = (Get-Library).Count
+            Press (Vi 'Th\u00eam 3 n\u1ec1n')
+            $t = [Diagnostics.Stopwatch]::StartNew()
+            Check 'adds three of them' (Wait { (Get-Library).Count -eq $before + 3 } 40000) "after $($t.ElapsedMilliseconds) ms"
+            Check 'uses the first one at once' (Is-Used (Get-Library)[$before])
+            Check 'and it plays' (Wait { @(Get-States) -match 'Playing|Resting' } 8000) "$(Get-States)"
+            Check 'and is on the screen' (Wait { Get-Control (Vi 'Ch\u1ec9nh') })
+            Shoot 'added'
+            [void](Wait { (Get-Control (Vi 'Th\u00eam h\u00ecnh n\u1ec1n') 'Button').Enabled })
+        }
+
+        # The panel of a page with options. What is scrolled out of sight cannot be found, so make room.
+        [void][Win]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 1000, 950, 0x16)
+        Press 'Options' 'ListItem'
+        Check 'uses the page' (Wait { Is-Used $page })
+        Press (Vi 'Ch\u1ec9nh')
+        Check 'the panel shows the options of its author' (Wait { Get-Control 'Size' 'Slider' })
+        Check-Names 'panel'
+        Set-Slider 'Size' 73
+        Check 'a slider is stored at once' (Wait { (Get-Adjust $page).set.size -eq 73 } 1000)
+        Press 'Switch' 'Button'
+        Check 'a switch too' (Wait { (Get-Adjust $page).set.on -eq $false } 1000)
+        Press (Vi 'Cho n\u1ec1n n\u00e0y d\u00f9ng m\u1ea1ng') 'Button'
+        Check 'and the internet' (Wait { (Get-Adjust $page).net } 1000)
+        Shoot 'panel'
+        Press (Vi 'V\u1ec1 m\u1eb7c \u0111\u1ecbnh')
+        Check 'back to defaults leaves nothing' (Wait { -not (Get-Adjust $page) } 1000)
+        Check 'and the controls follow' (Wait { (Get-Pattern (Get-Control 'Size' 'Slider') ([System.Windows.Automation.RangeValuePattern])).Current.Value -eq 40 })
+
+        # The panel follows the wallpaper.
+        Press $name 'ListItem'
+        Check 'another wallpaper: the panel follows' (Wait { -not (Get-Control 'Size' 'Slider') -and (Get-Control (Vi 'Ki\u1ec3u ph\u1ee7') 'ComboBox') })
+        Press (Vi 'H\u00ecnh n\u1ec1n Windows') 'ListItem'
+        Check "Windows' own wallpaper: the panel closes" (Wait { -not (Get-Control (Vi 'Ki\u1ec3u ph\u1ee7') 'ComboBox') })
+        Check 'and nothing is used any more' (Wait { @(Get-Used).Count -eq 0 })
+
+        # The settings page.
+        Press (Vi 'C\u00e0i \u0111\u1eb7t') 'Button'
+        Check 'the settings page opens' (Wait { Get-Control (Vi 'Kh\u1edfi \u0111\u1ed9ng c\u00f9ng Windows') })
+        Check-Names 'settings'
+        Shoot 'settings'
+        Press (Vi 'Quay l\u1ea1i')
+
+        # A wallpaper of one's own.
+        Press (Vi 'T\u1ef1 t\u1ea1o') 'Button'
+        Check 'shows the templates' (Wait { Get-Control $wave 'Button' })
+        Check-Names 'templates'
+        Press $wave 'Button'
+        Check 'a template opens with its layers' (Wait { @(All | Where-Object { $_.Type -eq 'ListItem' }).Count -eq 3 })
+        Check-Names 'create page'
+        Press (Vi 'Thanh nh\u1ea1c') 'ListItem'
+        Set-Slider (Vi 'S\u1ed1 thanh') 64
+        Check 'a change is stored by itself' (Wait { (Get-Design $own).layers[1].count -eq 64 })
+        Press (Vi 'Th\u00eam l\u1edbp') 'Button'
+        Press (Vi '\u0110\u1ed3ng h\u1ed3') 'Button'
+        Check 'a new layer lies in front of the others' (Wait { (Get-Design $own).layers[3].type -eq 'clock' })
+        Press (Vi 'D\u00f9ng l\u00e0m h\u00ecnh n\u1ec1n') 'Button'
+        Check 'uses it' ((Wait { Is-Used $own }) -and (Get-Library) -contains $own)
         Check 'and it plays' (Wait { @(Get-States) -match 'Playing|Resting' } 8000) "$(Get-States)"
-        Check 'and is on the screen' (Wait { Get-Control (Vi 'Ch\u1ec9nh') })
-        Shoot 'added'
-        [void](Wait { (Get-Control (Vi 'Th\u00eam h\u00ecnh n\u1ec1n') 'Button').Enabled })
+        Press (Vi 'Ho\u00e0n t\u00e1c') 'Button'
+        Check 'takes the clock away again' (Wait { (Get-Design $own).layers.Count -eq 3 })
+        [IO.File]::WriteAllText($own, (Get-Content -LiteralPath $own -Raw -Encoding UTF8).Replace($wave, 'Another title'))
+        Check 'follows an editor within a second' (Wait { (Get-Pattern (Get-Control (Vi 'T\u00ean h\u00ecnh n\u1ec1n') 'Edit') ([System.Windows.Automation.ValuePattern])).Current.Value -eq 'Another title' } 1500)
+        Shoot 'create'
+        Press (Vi 'Quay l\u1ea1i')
+        Check 'is in the library with a picture' ((Wait { Get-Control 'Another title' 'ListItem' }) -and (Test-Path -LiteralPath (Join-Path (Split-Path $own) 'preview.jpg')))
+        Shoot 'made'
+
+        Step-Back
+        Check 'the window is in the background' ([Win]::GetForegroundWindow() -ne $window)
     }
-
-    # The panel of a page with options. What is scrolled out of sight cannot be found, so make room.
-    [void][Win]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 1000, 950, 0x16)
-    Press 'Options' 'ListItem'
-    Check 'uses the page' (Wait { Is-Used $page })
-    Press (Vi 'Ch\u1ec9nh')
-    Check 'the panel shows the options of its author' (Wait { Get-Control 'Size' 'Slider' })
-    Check-Names 'panel'
-    Set-Slider 'Size' 73
-    Check 'a slider is stored at once' (Wait { (Get-Adjust $page).set.size -eq 73 } 1000)
-    Press 'Switch' 'Button'
-    Check 'a switch too' (Wait { (Get-Adjust $page).set.on -eq $false } 1000)
-    Press (Vi 'Cho n\u1ec1n n\u00e0y d\u00f9ng m\u1ea1ng') 'Button'
-    Check 'and the internet' (Wait { (Get-Adjust $page).net } 1000)
-    Shoot 'panel'
-    Press (Vi 'V\u1ec1 m\u1eb7c \u0111\u1ecbnh')
-    Check 'back to defaults leaves nothing' (Wait { -not (Get-Adjust $page) } 1000)
-    Check 'and the controls follow' (Wait { (Get-Pattern (Get-Control 'Size' 'Slider') ([System.Windows.Automation.RangeValuePattern])).Current.Value -eq 40 })
-
-    # The panel follows the wallpaper.
-    Press $name 'ListItem'
-    Check 'another wallpaper: the panel follows' (Wait { -not (Get-Control 'Size' 'Slider') -and (Get-Control (Vi 'Ki\u1ec3u ph\u1ee7') 'ComboBox') })
-    Press (Vi 'H\u00ecnh n\u1ec1n Windows') 'ListItem'
-    Check "Windows' own wallpaper: the panel closes" (Wait { -not (Get-Control (Vi 'Ki\u1ec3u ph\u1ee7') 'ComboBox') })
-    Check 'and nothing is used any more' (Wait { @(Get-Used).Count -eq 0 })
-
-    # The settings page.
-    Press (Vi 'C\u00e0i \u0111\u1eb7t') 'Button'
-    Check 'the settings page opens' (Wait { Get-Control (Vi 'Kh\u1edfi \u0111\u1ed9ng c\u00f9ng Windows') })
-    Check-Names 'settings'
-    Shoot 'settings'
-    Press (Vi 'Quay l\u1ea1i')
-
-    # A wallpaper of one's own.
-    Press (Vi 'T\u1ef1 t\u1ea1o') 'Button'
-    Check 'shows the templates' (Wait { Get-Control $wave 'Button' })
-    Check-Names 'templates'
-    Press $wave 'Button'
-    Check 'a template opens with its layers' (Wait { @(All | Where-Object { $_.Type -eq 'ListItem' }).Count -eq 3 })
-    Check-Names 'create page'
-    Press (Vi 'Thanh nh\u1ea1c') 'ListItem'
-    Set-Slider (Vi 'S\u1ed1 thanh') 64
-    Check 'a change is stored by itself' (Wait { (Get-Design $own).layers[1].count -eq 64 })
-    Press (Vi 'Th\u00eam l\u1edbp') 'Button'
-    Press (Vi '\u0110\u1ed3ng h\u1ed3') 'Button'
-    Check 'a new layer lies in front of the others' (Wait { (Get-Design $own).layers[3].type -eq 'clock' })
-    Press (Vi 'D\u00f9ng l\u00e0m h\u00ecnh n\u1ec1n') 'Button'
-    Check 'uses it' ((Wait { Is-Used $own }) -and (Get-Library) -contains $own)
-    Check 'and it plays' (Wait { @(Get-States) -match 'Playing|Resting' } 8000) "$(Get-States)"
-    Press (Vi 'Ho\u00e0n t\u00e1c') 'Button'
-    Check 'takes the clock away again' (Wait { (Get-Design $own).layers.Count -eq 3 })
-    [IO.File]::WriteAllText($own, (Get-Content -LiteralPath $own -Raw -Encoding UTF8).Replace($wave, 'Another title'))
-    Check 'follows an editor within a second' (Wait { (Get-Pattern (Get-Control (Vi 'T\u00ean h\u00ecnh n\u1ec1n') 'Edit') ([System.Windows.Automation.ValuePattern])).Current.Value -eq 'Another title' } 1500)
-    Shoot 'create'
-    Press (Vi 'Quay l\u1ea1i')
-    Check 'is in the library with a picture' ((Wait { Get-Control 'Another title' 'ListItem' }) -and (Test-Path -LiteralPath (Join-Path (Split-Path $own) 'preview.jpg')))
-    Shoot 'made'
-
-    Step-Back
-    Check 'the window is in the background' ($Keys -or [Win]::GetForegroundWindow() -ne $window)
-
-    if ($Keys) {
+    else {
         $shell = New-Object -ComObject WScript.Shell
         [void]$shell.AppActivate($started)
         [void](Wait { [Win]::GetForegroundWindow() -eq $window })
         # Keys go to whatever is in front, and that must not be a document of whoever uses this PC.
-        function Type([string]$Key) {
+        function Send-Key([string]$Key) {
             if ([Win]::GetForegroundWindow() -ne $window) { throw 'Another window came to the front. Run this when nobody uses the PC.' }
             [System.Windows.Forms.SendKeys]::SendWait($Key); Start-Sleep -Milliseconds 120
         }
-        foreach ($i in 1..20) { Type '{TAB}'; if ($uia::FocusedElement.Current.ControlType.ProgrammaticName -eq 'ControlType.ListItem') { break } }
-        Type '{HOME}'; Type '{RIGHT}'; Type '{RIGHT}'; Type '{ENTER}'
+        foreach ($i in 1..20) { Send-Key '{TAB}'; if ($uia::FocusedElement.Current.ControlType.ProgrammaticName -eq 'ControlType.ListItem') { break } }
+        Send-Key '{HOME}'; Send-Key '{RIGHT}'; Send-Key '{RIGHT}'; Send-Key '{ENTER}'
         Check 'arrows and Enter choose the third tile' (Wait { Is-Used $other }) $uia::FocusedElement.Current.Name
         $before = (Get-Library).Count
-        Type '{DELETE}'
+        Send-Key '{DELETE}'
         Check 'Delete removes it, but not its file' ((Wait { (Get-Library).Count -eq $before - 1 }) -and (Test-Path -LiteralPath $other))
 
         # Files from the dialog of Windows: a good one and a broken one.
@@ -346,10 +348,12 @@ try {
         $title = Vi '\u0110\u1ed3ng h\u1ed3 tr\u00ean video'
         $folder = Join-Path $data "Wallpapers\$title"
         $package = Join-Path $files 'clock.naptop'
+        Remove-Item -LiteralPath $package -ErrorAction SilentlyContinue # Or the dialog asks about it.
         Press (Vi 'T\u1ef1 t\u1ea1o') 'Button'
         Press $title 'Button'
         Check 'a template asks for its video' (Wait { [Win]::Answer($window, $sea) } 8000)
         Check 'and opens with it' (Wait { Get-Control (Vi 'Video: C\u1ea3nh bi\u1ec3n') 'ListItem' } 8000)
+        Start-Sleep -Milliseconds 1500 # Its first picture, which goes into the file as well.
         Press (Vi 'D\u00f9ng l\u00e0m h\u00ecnh n\u1ec1n') 'Button'
         Check 'it is used and plays' ((Wait { Is-Used "$folder\naptop.json" }) -and (Wait { @(Get-States) -match 'Playing|Resting' } 8000)) "$(Get-States)"
         Shoot 'clock'
@@ -358,15 +362,18 @@ try {
         Check 'puts everything into it' ((Wait { Get-Control (Vi '\u0110\u00e3 xu\u1ea5t file') } 20000) -and (Get-Item -LiteralPath $package).Length -gt (Get-Item -LiteralPath $sea).Length / 2)
         Press (Vi 'Quay l\u1ea1i')
         [void](Wait { Get-Control $title 'ListItem' })
-        foreach ($i in 1..20) { Type '{TAB}'; if ($uia::FocusedElement.Current.ControlType.ProgrammaticName -eq 'ControlType.ListItem') { break } }
-        foreach ($i in 1..20) { if ($uia::FocusedElement.Current.Name.StartsWith($title)) { break }; Type '{RIGHT}' }
-        Type '{DELETE}'
+        foreach ($i in 1..20) { Send-Key '{TAB}'; if ($uia::FocusedElement.Current.ControlType.ProgrammaticName -eq 'ControlType.ListItem') { break } }
+        foreach ($i in 1..20) { if ($uia::FocusedElement.Current.Name.StartsWith($title)) { break }; Send-Key '{RIGHT}' }
+        Send-Key '{DELETE}'
         Press (Vi '\u0110\u01b0a v\u00e0o Th\u00f9ng r\u00e1c') 'Button'
         Check 'its files go to the Recycle Bin' ((Wait { -not (Test-Path -LiteralPath $folder) } 8000) -and (Test-Path -LiteralPath $sea))
         Press (Vi 'Th\u00eam h\u00ecnh n\u1ec1n') 'Button'
         if (Wait { Get-Control (Vi 'Ch\u1ecdn file kh\u00e1c') } 6000) { Press (Vi 'Ch\u1ecdn file kh\u00e1c') }
         Check 'the dialog opens again' (Wait { [Win]::Answer($window, $package) } 8000)
-        Check 'the file brings everything back' ((Wait { Is-Used "$folder\naptop.json" } 15000) -and @(Get-ChildItem -LiteralPath $folder -Filter *.mp4).Count -eq 1)
+        # It is named after the file now.
+        $folder = Join-Path $data 'Wallpapers\clock'
+        $back = Wait { Is-Used "$folder\naptop.json" } 15000
+        Check 'the file brings everything back' ($back -and @(Get-ChildItem -LiteralPath $folder -Recurse -Filter *.mp4).Count -eq 1 -and (Test-Path "$folder\preview.jpg")) ((Get-ChildItem -LiteralPath $folder -Recurse -Name) -join ', ')
         Shoot 'again'
 
         $second = Start-Process $Exe -PassThru

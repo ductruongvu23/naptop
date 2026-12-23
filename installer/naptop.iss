@@ -37,6 +37,8 @@ en.Autostart=Start with Windows
 vi.Autostart=Khởi động cùng Windows
 en.StillRunning=Naptop is still running. Close it from its icon next to the clock, then try again.
 vi.StillRunning=Naptop vẫn đang chạy. Hãy thoát nó từ biểu tượng cạnh đồng hồ rồi thử lại.
+en.Wallpapers=Do you also want to delete the wallpapers that you made or unpacked with Naptop? They are in%n%1%n%nThey cannot be restored.
+vi.Wallpapers=Bạn có muốn xóa luôn các hình nền đã tạo hoặc giải nén bằng Naptop không? Chúng nằm ở%n%1%n%nXóa rồi thì không lấy lại được.
 
 [Tasks]
 ; An upgrade leaves the choice made in the app alone.
@@ -57,6 +59,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 ; Brings the wallpaper back after an upgrade, also when the box below is not ticked.
 Filename: "{app}\naptop.exe"; Parameters: "--background"; Flags: nowait; Check: WasRunning
 Filename: "{app}\naptop.exe"; Description: "{cm:LaunchProgram,Naptop}"; Flags: nowait postinstall skipifsilent
+; The new version was asked for in the window, so that comes back too.
+Filename: "{app}\naptop.exe"; Flags: nowait; Check: IsUpdate
 
 [Code]
 const
@@ -74,6 +78,16 @@ end;
 function WasRunning: Boolean;
 begin
   Result := Running;
+end;
+
+function IsUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/UPDATE') = 0 then
+      Result := True;
 end;
 
 procedure AskToClose(const ClassName: String);
@@ -112,11 +126,35 @@ begin
     Result := CustomMessage('StillRunning');
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+procedure RemoveData(const Data: String);
+var
+  Tries: Integer;
 begin
-  if CurUninstallStep = usUninstall then
+  // The browser that shows web wallpapers lets go of its files a moment after Naptop ends.
+  for Tries := 1 to 50 do begin
+    if not DirExists(Data + '\Web') or DelTree(Data + '\Web', True, True, True) then
+      break;
+    Sleep(100);
+  end;
+  DelTree(Data + '\Update', True, True, True);
+  if DirExists(Data + '\Wallpapers') and not UninstallSilent then
+    if MsgBox(FmtMessage(CustomMessage('Wallpapers'), [Data + '\Wallpapers']), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      DelTree(Data + '\Wallpapers', True, True, True);
+  // Does nothing while something is left in it.
+  RemoveDir(Data);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if CurUninstallStep = usUninstall then begin
     CloseNaptop;
+    // Windows forgets the box that effect wallpapers were drawn in.
+    Exec(ExpandConstant('{app}\naptop.exe'), '--forget', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
   if CurUninstallStep = usPostUninstall then begin
+    RemoveData(ExpandConstant('{localappdata}\Naptop'));
     // The app writes these itself, so the installer has no record of them.
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Naptop');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Naptop');

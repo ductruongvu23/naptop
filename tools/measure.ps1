@@ -111,9 +111,22 @@ public static class NaptopAudioProbe {
 function Get-Role {
     param([int]$ProcessId)
     $wmi = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
+    if ($wmi -and $wmi.Name -ne 'naptop.exe') { return 'browser' }
     $cmd = if ($wmi) { [string]$wmi.CommandLine } else { '' }
     if ($cmd -match '--background') { return 'background' }
+    if ($cmd -match '--scene') { return 'scene' }
     return 'settings'
+}
+
+# Naptop and all that it started: a process for each effect wallpaper, and the browser of web pages.
+function Get-Family {
+    $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name)
+    $ids = @($all | Where-Object { $_.Name -eq 'naptop.exe' } | ForEach-Object { [int]$_.ProcessId })
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        $ids += @($all | Where-Object { $_.ParentProcessId -eq $ids[$i] -and $ids -notcontains $_.ProcessId } |
+            ForEach-Object { [int]$_.ProcessId })
+    }
+    if ($ids.Count) { Get-Process -Id $ids -ErrorAction SilentlyContinue }
 }
 
 function Get-GpuEngineUsage {
@@ -156,7 +169,7 @@ function Get-GpuDedicatedMb {
     return $result
 }
 
-$procsStart = @(Get-Process -Name naptop -ErrorAction SilentlyContinue)
+$procsStart = @(Get-Family)
 if ($procsStart.Count -eq 0) {
     Write-Output 'No naptop process running.'
     exit 0
@@ -185,15 +198,16 @@ while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
 }
 $elapsed = [Math]::Max(0.1, $sw.Elapsed.TotalSeconds)
 
-$procsEnd = @(Get-Process -Name naptop -ErrorAction SilentlyContinue)
+$procsEnd = @(Get-Family)
 $audioSessions = [NaptopAudioProbe]::GetAudioSessions()
 $gpuMem = Get-GpuDedicatedMb -Pids @($procsEnd | ForEach-Object { $_.Id })
 $perfProcs = @{}
-foreach ($row in (Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "Name LIKE 'naptop%'" -ErrorAction SilentlyContinue)) {
+foreach ($row in (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Property IDProcess, WorkingSetPrivate -ErrorAction SilentlyContinue)) {
     $perfProcs[[int]$row.IDProcess] = $row
 }
 
 $logicalCpus = [Environment]::ProcessorCount
+$total = @(0.0) * 5
 
 foreach ($p in $procsEnd) {
     $role = Get-Role -ProcessId $p.Id
@@ -228,4 +242,7 @@ foreach ($p in $procsEnd) {
     $netCount = $tcpCount + $udpCount
 
     Write-Output ("role={0} pid={1} CPU%={2:F2} RAM_MB={3:F1} Commit_MB={4:F1} GPU%={5:F2} GPU_MB={6:F1} Audio={7} Net={8}" -f $role, $p.Id, $cpuPct, $ramMb, $commitMb, $gpuPct, $gpuMb, $audioLabel, $netCount)
+    $n = 0
+    foreach ($x in $cpuPct, $ramMb, $commitMb, $gpuPct, $gpuMb) { $total[$n++] += $x }
 }
+Write-Output ("all CPU%={0:F2} RAM_MB={1:F1} Commit_MB={2:F1} GPU%={3:F2} GPU_MB={4:F1}" -f $total)

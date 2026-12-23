@@ -1,15 +1,18 @@
 # Naptop
 
-**Video as your Windows wallpaper. When you cannot see the wallpaper, the video rests.**
+**Live wallpapers for Windows. When you cannot see the wallpaper, it rests.**
 
-[Tiếng Việt](README.md) · [Download](#download) · [How to use it](#how-to-use-it) · [When the video rests](#when-the-video-rests) · [Troubleshooting](#troubleshooting) · [License](#license)
+[Tiếng Việt](README.md) · [Download](#download) · [How to use it](#how-to-use-it) · [When the wallpaper rests](#when-the-wallpaper-rests) · [Troubleshooting](#troubleshooting) · [License](#license)
 
-![The Naptop window with six wallpaper tiles, the running one has a blue frame and says Playing](docs/naptop-en.png)
+![The Naptop window with six wallpaper tiles, the running one has a blue frame, says Playing and has an Adjust button](docs/naptop-en.png)
 
-- **Light:** on the test PC, two displays playing take about 1% CPU and 68 MB of RAM.
-- **Rests by itself:** the video stops and gives its memory back when windows cover it, when you play a game, and when the PC is locked.
-- **Several displays:** a video for each display, or one for all of them.
-- **Private:** no networking code, and it collects nothing.
+- **Three kinds of wallpapers:** videos, effect wallpapers and web pages. Clocks show your PC's time, and pictures move with your music and your mouse.
+- **Uses what you have:** wallpapers of Wallpaper Engine on your PC, and files exported from Lively.
+- **Make your own:** put clocks, dates, text, pictures, videos and music bars together in the app. If you can code, you can go further.
+- **Light:** a 1080p video takes about 40 MB of memory and less than 1% of the processor. The heaviest of 16 real effect wallpapers takes 2.5%.
+- **Rests by itself:** the wallpaper stops and gives its memory back when windows cover it, when you play a game, and when the PC is locked.
+- **Several displays:** a wallpaper for each display, or one for all of them.
+- **Private:** it collects nothing and needs no account.
 - **Open source:** written in Rust, under the MIT license.
 
 ## Download
@@ -17,7 +20,7 @@
 1. Get `Naptop-Setup-….exe` from the [latest release](../../releases/latest) and open it. It does not need administrator rights.
 2. Windows may show a blue "Windows protected your PC" box, because Naptop has no code signature yet. Click **More info**, then **Run anyway**.
 
-<a href="https://slint.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg" width="160" alt="Made with Slint"></picture></a>
+From then on Naptop tells you when there is a new version. Click **Install update** and you are done: your wallpapers and settings stay as they are.
 
 ### What you need
 
@@ -30,62 +33,109 @@
 To make sure it was built from the source code here, use the [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify Naptop-Setup-0.1.0.exe --repo ductruongvu23/naptop
+gh attestation verify Naptop-Setup-0.2.0.exe --repo ductruongvu23/naptop
 ```
 
 ## How to use it
 
-### 1. Add a video
+### 1. Add a wallpaper
 
-<img src="docs/first-en.png" width="600" alt="Naptop opened for the first time: a large area that says Drop a video here, and a Choose video button">
+<img src="docs/first-en.png" width="600" alt="Naptop opened for the first time: a large area that says Drop a wallpaper here, and a Choose wallpaper button">
 
-Open Naptop and drop a video on the window, or click **Choose video**. It becomes the wallpaper right away. Later, use **Add video** at the top right.
+Open Naptop and drop a file on the window, or click **Choose wallpaper**. It becomes the wallpaper right away. Later, use **Add wallpaper** at the top right.
 
-Most `.mp4` files (H.264) just work. You can also add `.mov`, `.m4v`, `.wmv`, `.avi`, `.mkv` and `.webm` files, as long as Windows on your PC can decode the video inside. Naptop does not play sound.
+| You have | Naptop takes |
+|---|---|
+| A video | `.mp4` files with H.264 just work. `.mov`, `.m4v`, `.wmv`, `.avi`, `.mkv` and `.webm` work too, as long as Windows on your PC can decode the video inside. |
+| Wallpapers of Wallpaper Engine | Naptop finds them on your PC. Click **Add wallpaper**, tick the ones you want and click **Add**. |
+| Wallpapers of Lively | A `.zip` file exported from Lively. |
+| A web page | An `.html` file on your PC. |
+| A wallpaper made in Naptop | A `.naptop` file that someone sent you. |
+
+<img src="docs/add-en.png" width="600" alt="The page Add from Wallpaper Engine: the wallpapers found on this PC, three of them ticked, and the button Add 3 wallpapers">
+
+Naptop reads the files of Wallpaper Engine where they are. It never copies or changes them, so Wallpaper Engine has to stay installed. 3D wallpapers and wallpapers that are programs do not play yet.
+
+Naptop does not play sound.
 
 ### 2. Change the wallpaper
 
 - With more than one display, pick **Display 1**, **Display 2** or **Both** at the top left.
-- Click a tile to use that video. **Windows wallpaper** brings your old wallpaper back.
-- Point at a tile and click **✕** to take the video off the list. The file itself stays where it is.
+- Click a tile to use that wallpaper. **Windows wallpaper** brings your old wallpaper back.
+- Point at a tile and click **✕** to take it out of the library. The file itself stays where it is. For a wallpaper in Naptop's own folder, the app asks whether to keep the files or move them to the Recycle Bin.
 - The keyboard works too: Tab goes to the tiles, the arrow keys move between them, Enter chooses and Delete removes.
 
-### 3. Pause or quit
+### 3. Adjust a wallpaper
+
+<img src="docs/adjust-en.png" width="600" alt="The panel of one wallpaper: a video behind it, show seconds, text size, clock style, text color, greeting, and a picture for the leaves">
+
+Click **Adjust** on the running tile. You can change what the author of the wallpaper left open, such as colors, text size or the clock style. The wallpaper follows while you move a slider.
+
+- **Video behind it:** puts a video of yours behind a clock or an effect.
+- **Fit:** fill the display, show all of it, or stretch.
+- **Graphics level:** makes this one wallpaper lighter or nicer than the rest.
+- **Back to defaults:** takes back all changes.
+
+### 4. Make your own
+
+<img src="docs/create-en.png" width="600" alt="The page Create: on the left the preview with the clock selected, on the right the list of layers and their options">
+
+Click **Create** and pick a template. Drag a layer to move it, drag a corner to resize it, and choose what it reacts to: bass, the mouse or the time of day. Then click **Use as wallpaper**, or **Save as a file to share** to send it to friends.
+
+To go further, click **Edit code**. The wallpaper follows as soon as you save a file. See [how to make a wallpaper](docs/make-a-wallpaper.md).
+
+### 5. Settings
+
+Click **Settings** at the bottom left to change:
+
+- **Graphics:** from **Saving** to **Max**, or your own choice of frame rate, resolution and anti-aliasing. The default is **Balanced**: 30 frames per second, and a lower resolution by itself when the graphics card is weak. The bright glow of some wallpapers only runs at **Nice** and **Max**. Videos always play as they are.
+- **When to pause:** for full-screen apps and on battery.
+- **Sound:** whether wallpapers move with your music, and how much.
+- **General:** start with Windows, and the language.
+- **Updates:** check by itself, or check now.
+
+### 6. Pause or quit
 
 <img src="docs/tray-en.svg" alt="A right-click on the Naptop icon next to the clock shows Open Naptop, Pause and Exit">
 
 Closing the window leaves the wallpaper running. Naptop stays in its icon next to the clock: click it to open the window again, or right-click it to **Pause** or **Exit**. If you do not see the icon, click **^** first.
 
-To stop Naptop from starting with your PC, turn off **Start with Windows** at the bottom of the window.
-
-## When the video rests
+## When the wallpaper rests
 
 | <img src="docs/playing.svg" alt="The wallpaper is visible: a play symbol"> | <img src="docs/covered.svg" alt="Two windows side by side cover the display: a moon symbol"> | <img src="docs/game.svg" alt="A game in full screen: a moon symbol"> |
 |:---:|:---:|:---:|
 | **You can see the wallpaper** | **Windows cover the display** | **A game or film in full screen** |
-| The video plays | That display rests | All displays rest |
+| It plays | That display rests | All displays rest |
 
-All displays also rest when the PC is locked, when the display is off, when you switch Windows accounts, and when you click **Pause**.
+All displays also rest when the PC is locked, when the display is off, when you switch Windows accounts, when Battery Saver is on, and when you click **Pause**.
 
-At rest, the last frame stays on the screen. After 10 seconds Naptop closes the decoder too and gives its memory back. When you can see the wallpaper again, the video goes on from the same place in less than a second.
+At rest, the last frame stays on the screen. After 10 seconds Naptop gives almost all of its memory back. When you can see the wallpaper again, it goes on from the same place in about a second.
 
 ### What it costs
 
 | | CPU | RAM | Graphics card | Graphics memory |
 |---|---|---|---|---|
-| Two displays playing | 1.1% | 68 MB | 4% | 145 MB |
-| Both at rest for over 10 seconds | 0% | 23 MB | 0% | 0 MB |
+| 1080p video, 24 to 60 frames per second | 0.3–1.0% | 37–53 MB | 6–13% | 68 MB |
+| 4K video, 30 frames per second | 0.6% | 54 MB | 9% | 202 MB |
+| Effect wallpapers: 16 real ones of Wallpaper Engine | 0.3–2.5% | 23–127 MB, one 176 MB | 0–20% | 32–348 MB |
+| Wallpapers made in Naptop | 0.1–0.8% | 20–47 MB | 0–13% | 20–65 MB |
+| Web wallpapers | 1% | 88 MB | 1% | 149 MB |
+| At rest for over 10 seconds, any kind | 0% | 7–15 MB | 0% | 0 MB |
 
-Measured on 22 December 2026 on a laptop with a Core i7-13620H and an RTX 5050, displays of 1920×1080 and 1920×1200, and one H.264 video in 1080p at 30 frames per second on each. Other PCs and videos give other numbers.
+Measured on 23 and 24 December 2026 on a laptop with a Core i7-13620H and an RTX 5050, one 1920×1200 display, at the **Balanced** level. The one that takes 176 MB has several 4K videos inside. Other PCs and wallpapers give other numbers.
 
 ## Troubleshooting
 
-<img src="docs/error-en.png" width="600" alt="Naptop says that it couldn't add sea.mkv and 2 more because Windows can't play HEVC video yet, and one tile says File not found">
+<img src="docs/error-en.png" width="600" alt="Naptop says that it couldn't use sea.mkv and 2 more because Windows can't play HEVC video yet, and one tile says File not found">
 
 | What you see | What to do |
 |---|---|
-| "Can't play HEVC video yet", or AV1, or VP9 | Convert the video to H.264, for example with [HandBrake](https://handbrake.fr), and add it again. |
+| "Can't play HEVC", AV1 or VP9 | Convert the video to H.264, for example with [HandBrake](https://handbrake.fr), and add it again. |
 | "File not found" | The file was deleted, renamed or moved. Put it back and click the tile. |
+| "Needs Wallpaper Engine" | This wallpaper uses files of Wallpaper Engine. Install Wallpaper Engine again, then add the wallpaper again. |
+| "The original is missing" | This wallpaper is a version of another one. Subscribe to the original on Steam, wait for the download and add it again. |
+| An effect of a Wallpaper Engine wallpaper is missing | Most effects work, but not all of them. [Tell me](../../issues) the name of the wallpaper. |
+| The PC gets hot or loud | In **Settings**, set **Graphics** to **Saving**. |
 | The wallpaper stands still | Check that you did not click **Pause**, and that no window covers the display or runs in full screen. |
 | You still see the wallpaper of another app | Close Wallpaper Engine or Lively, then open Naptop again. |
 | "The Media Feature Pack is missing" | You have a Windows N edition. Install the Media Feature Pack in Settings under Optional features. |
@@ -94,10 +144,13 @@ Still stuck? [Report it here](../../issues) with your version of Windows and wha
 
 ## Privacy and safety
 
-- Naptop has no networking code and collects nothing.
-- It only remembers the paths of your videos in `HKCU\Software\Naptop`. It never copies, changes or deletes a video.
-- It runs without administrator rights and never loads a foreign DLL that lies next to it.
-- Uninstalling removes everything except your videos.
+- Naptop collects nothing. Once a day it asks GitHub for a new version, and you can turn that off in **Settings**.
+- Effect wallpapers and their code run in a locked process: no network, no other files, no other programs.
+- Web wallpapers have no network either, unless you turn on **Let this wallpaper use the internet** for one of them.
+- When a wallpaper moves with your music, Naptop only measures how loud the sound of the PC is. It records nothing and does not use the microphone.
+- Before it installs an update, Naptop compares the file with the checksum on GitHub. If they differ, it deletes the file.
+- Your library and settings are in `HKCU\Software\Naptop`. Wallpapers that you made or unpacked are in `%LOCALAPPDATA%\Naptop\Wallpapers`.
+- When you uninstall, Naptop asks whether to keep the wallpapers you made. Videos and wallpapers in other places are never touched.
 
 ## Build it yourself
 
@@ -113,12 +166,17 @@ The app is `target\release\naptop.exe`. For the installer, get [Inno Setup 6](ht
 
 Naptop is under the [MIT license](LICENSE). You may use, change, share and sell it for free, also at work. Just keep the copyright line and the text of the license. It comes without a warranty.
 
+Naptop is a project of its own and has no connection to Wallpaper Engine or Lively. Wallpapers that you download still belong to their authors.
+
 Naptop also uses these components, each under its own license:
 
 | Component | Used for | License |
 |---|---|---|
 | [Slint](https://slint.dev) | The user interface | [Slint Royalty-free 2.0](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md) |
-| The Rust standard library, [windows-rs](https://github.com/microsoft/windows-rs) and most other libraries | The basics, and calling Windows | MIT or Apache-2.0 |
+| The Rust standard library, [windows-rs](https://github.com/microsoft/windows-rs), [serde_json](https://github.com/serde-rs/json), [regex](https://github.com/rust-lang/regex), [flate2](https://github.com/rust-lang/flate2-rs) and most other libraries | The basics, calling Windows, reading files | MIT or Apache-2.0 |
+| [QuickJS-ng](https://github.com/quickjs-ng/quickjs) and [rquickjs](https://github.com/DelSkayn/rquickjs) | The code of effect wallpapers | MIT |
+| [lz4_flex](https://github.com/PSeitz/lz4_flex) and [webview2-com](https://github.com/wravery/webview2-rs) | Unpacking pictures, showing web wallpapers | MIT |
+| [Microsoft WebView2 Loader](https://www.nuget.org/packages/Microsoft.Web.WebView2) | Finding WebView2 on the PC | BSD-3-Clause |
 | [winit](https://github.com/rust-windowing/winit) | The window, the mouse and the keyboard | Apache-2.0 |
 | [ICU4X](https://github.com/unicode-org/icu4x) | Text in different languages | Unicode-3.0 |
 | [tiny-skia](https://github.com/linebender/tiny-skia) | Drawing shapes | BSD-3-Clause |
@@ -127,4 +185,4 @@ Naptop also uses these components, each under its own license:
 
 The name and the full license text of every library are in `THIRD-PARTY.txt`, on the release page and in the folder of the installed app.
 
-If you share your own build of Naptop, include `LICENSE` and `THIRD-PARTY.txt`, and show the "Made with Slint" badge on the download page.
+If you share your own build of Naptop, include `LICENSE` and `THIRD-PARTY.txt`, and keep the "Made with Slint" badge in the **About** section of the app.

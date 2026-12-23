@@ -41,12 +41,15 @@ foreach ($p in $packages) {
         Where-Object { $_.Name -match '^(LICEN[SC]E|COPYING|UNLICENSE|NOTICE|COPYRIGHT)' -or $_.Name -eq $p.license_file })
     if (Test-Path -LiteralPath (Join-Path $dir 'LICENSES')) { $files += @(Get-ChildItem -LiteralPath (Join-Path $dir 'LICENSES') -File) }
     if ($files.Count -eq 0) {
-        # Published without its licence. The parts of a project (lyon_path, lyon_geom) share one file here.
-        $own = Join-Path $root "installer\licenses\$(($p.name -split '_')[0]).txt"
+        # Published without its licence. The parts of a project (lyon_path, webview2-com) share one file here.
+        $own = Join-Path $root "installer\licenses\$(($p.name -split '[-_]')[0]).txt"
         if (Test-Path -LiteralPath $own) { $files = @(Get-Item -LiteralPath $own) }
     }
     if ($files.Count -eq 0) { $missing += "$($p.name) $($p.version) ($($p.license))" }
     foreach ($f in $files) { Add-Text "$($p.name) $($p.version) ($($p.license)) $($p.repository)" $f.FullName }
+    # What some packages bring along from others.
+    if ($p.name -eq 'rquickjs-sys') { Add-Text 'QuickJS-ng (MIT) https://github.com/quickjs-ng/quickjs' (Join-Path $dir 'quickjs\LICENSE') }
+    if ($p.name -eq 'webview2-com-sys') { Add-Text 'Microsoft WebView2 loader (BSD-3-Clause) https://aka.ms/webview2' (Join-Path $root 'installer\licenses\webview2-loader.txt') }
 }
 if ($missing.Count -gt 0) {
     Write-Output 'No licence text for:' $missing
