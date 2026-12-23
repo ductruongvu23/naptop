@@ -2,7 +2,7 @@
 
 **Live wallpapers for Windows. When you cannot see the wallpaper, it rests.**
 
-[Tiếng Việt](README.md) · [Download](#download) · [How to use it](#how-to-use-it) · [When the wallpaper rests](#when-the-wallpaper-rests) · [Troubleshooting](#troubleshooting) · [License](#license)
+[Tiếng Việt](README.md) · [Download](#download) · [How to use it](#how-to-use-it) · [When the wallpaper rests](#when-the-wallpaper-rests) · [Troubleshooting](#troubleshooting) · [Disclaimer](#compatibility-and-disclaimer) · [License](#license)
 
 ![The Naptop window with six wallpaper tiles, the running one has a blue frame, says Playing and has an Adjust button](docs/naptop-en.png)
 
@@ -163,13 +163,23 @@ cargo build --release
 
 The app is `target\release\naptop.exe`. For the installer, get [Inno Setup 6](https://jrsoftware.org/isinfo.php), run `tools\licenses.ps1` and compile `installer\naptop.iss`.
 
+## Compatibility and disclaimer
+
+Naptop is an independent open source project. It is not affiliated with or endorsed by Wallpaper Engine, Lively, Valve or Microsoft. Those names belong to their owners and are only used here to say which files Naptop can open.
+
+- The part that plays wallpapers of Wallpaper Engine and Lively is written from scratch. Naptop contains no code and no files of these two apps, and no wallpapers made by others.
+- Naptop only reads wallpapers that are already on your PC. It does not change the other apps, does not get around any copy protection and does not download wallpapers from Steam for you.
+- Wallpapers of Wallpaper Engine still need Wallpaper Engine installed on your PC. If you like a wallpaper, support the person who made it.
+
+**Rights to wallpapers.** Wallpapers that you download still belong to their authors. What you open and share is your choice and your responsibility. Follow the terms of the place you got a wallpaper from, and ask its author before you pass it on. When you export a file to share it, only put in pictures, videos and fonts that you are allowed to share.
+
+**No warranty.** Naptop is free and comes as is, under the [MIT license](LICENSE). As far as the law allows, its author is not liable for damage that comes from using it.
+
+**Do you own something that is mentioned here?** If anything does not look right, [tell me](../../issues). I will look at it soon, and fix or remove it where needed.
+
 ## License
 
-Naptop is under the [MIT license](LICENSE). You may use, change, share and sell it for free, also at work. Just keep the copyright line and the text of the license. It comes without a warranty.
-
-Naptop is a project of its own and has no connection to Wallpaper Engine or Lively. Those names belong to their owners and are only used here to say which files Naptop can open.
-
-Wallpapers that you download still belong to their authors, so ask them before you pass one on. When you export a file to share it, only put in pictures, videos and fonts that you are allowed to share.
+Naptop is under the [MIT license](LICENSE). You may use, change, share and sell it for free, also at work. Just keep the copyright line and the text of the license.
 
 Naptop also uses these components, each under its own license:
 

@@ -2,7 +2,7 @@
 
 **Hình nền động cho Windows. Khi bạn không nhìn thấy hình nền thì nó tự nghỉ.**
 
-[English](README.en.md) · [Tải về](#tải-về) · [Cách dùng](#cách-dùng) · [Khi nào hình nền nghỉ](#khi-nào-hình-nền-nghỉ) · [Gặp trục trặc](#gặp-trục-trặc) · [Giấy phép](#giấy-phép)
+[English](README.en.md) · [Tải về](#tải-về) · [Cách dùng](#cách-dùng) · [Khi nào hình nền nghỉ](#khi-nào-hình-nền-nghỉ) · [Gặp trục trặc](#gặp-trục-trặc) · [Miễn trừ](#tương-thích-và-miễn-trừ) · [Giấy phép](#giấy-phép)
 
 ![Cửa sổ Naptop với sáu ô hình nền, ô đang chạy có viền xanh, nhãn Đang phát và nút Chỉnh](docs/naptop.png)
 
@@ -163,13 +163,23 @@ cargo build --release
 
 File chạy nằm ở `target\release\naptop.exe`. Muốn làm file cài đặt thì cài thêm [Inno Setup 6](https://jrsoftware.org/isinfo.php), chạy `tools\licenses.ps1` rồi biên dịch `installer\naptop.iss`.
 
+## Tương thích và miễn trừ
+
+Naptop là dự án mã nguồn mở độc lập, không liên kết với Wallpaper Engine, Lively, Valve hay Microsoft và không được họ bảo trợ. Các tên đó thuộc về chủ của chúng, ở đây chỉ dùng để nói Naptop mở được những file nào.
+
+- Phần chạy nền của Wallpaper Engine và Lively được viết từ đầu. Naptop không chứa mã hay file nào của hai app này, cũng không kèm hình nền của người khác.
+- Naptop chỉ đọc nền đã có trên máy bạn. Nó không sửa các app kia, không vượt khóa bảo vệ nào và không tải hộ nền từ Steam.
+- Nền của Wallpaper Engine vẫn cần Wallpaper Engine cài trên máy. Thích nền nào thì hãy ủng hộ người làm ra nó.
+
+**Quyền với hình nền.** Hình nền bạn tải về vẫn thuộc về tác giả của nó. Mở và chia sẻ nền nào là do bạn chọn và chịu trách nhiệm. Hãy theo điều khoản của nơi bạn tải nền, và hỏi tác giả trước khi gửi nền của họ cho người khác. Khi xuất file để chia sẻ, chỉ đưa vào ảnh, video và phông mà bạn được phép chia sẻ.
+
+**Không bảo hành.** Naptop miễn phí và được cung cấp nguyên trạng theo [giấy phép MIT](LICENSE). Trong phạm vi luật cho phép, người làm ra Naptop không chịu trách nhiệm về thiệt hại phát sinh từ việc dùng nó.
+
+**Bạn là chủ của thứ được nhắc ở đây?** Nếu thấy có điều chưa ổn, hãy [báo cho mình](../../issues). Mình sẽ xem sớm, và sửa hoặc gỡ khi cần.
+
 ## Giấy phép
 
-Naptop theo [giấy phép MIT](LICENSE). Bạn được dùng, sửa, chia sẻ và bán lại miễn phí, kể cả cho công việc. Chỉ cần giữ dòng bản quyền và nội dung giấy phép. Phần mềm không kèm bảo hành.
-
-Naptop là dự án riêng, không liên quan tới Wallpaper Engine hay Lively. Hai cái tên đó thuộc về chủ của chúng, ở đây chỉ dùng để nói Naptop mở được những file nào.
-
-Hình nền bạn tải về vẫn thuộc về tác giả của nó, muốn gửi lại cho người khác thì phải hỏi họ. Khi xuất file để chia sẻ, chỉ đưa vào ảnh, video và phông mà bạn được phép chia sẻ.
+Naptop theo [giấy phép MIT](LICENSE). Bạn được dùng, sửa, chia sẻ và bán lại miễn phí, kể cả cho công việc. Chỉ cần giữ dòng bản quyền và nội dung giấy phép.
 
 Naptop dùng thêm các thành phần sau, mỗi thứ có giấy phép riêng:
 
