@@ -6,7 +6,7 @@ use super::shader::Program;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HANDLE, HMODULE, LUID, RECT};
@@ -21,8 +21,36 @@ pub const MAX_SIDE: u32 = 8192;
 /// Pictures that a shader can read at once.
 pub const SLOTS: usize = 12;
 
+/// Every picture goes through here with all its points and numbers, and the standard library's own way
+/// takes several times as long.
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
+        }
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(last));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        let m = u128::from(self.0 ^ x ^ 0x2d35_8dcc_aa6c_78a5) * 0x9e37_79b9_7f4a_7c15;
+        self.0 = m as u64 ^ (m >> 64) as u64;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 pub fn hash(x: impl Hash) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = Quick::default();
     x.hash(&mut h);
     h.finish()
 }
@@ -374,7 +402,7 @@ impl Gpu {
         value: &dyn Fn(&str) -> Option<Vec<f32>>,
         seen: &dyn Fn(&ID3D11ShaderResourceView) -> u64,
     ) -> Draw {
-        let mut h = DefaultHasher::new();
+        let mut h = Quick::default();
         (Rc::as_ptr(program) as usize, blend).hash(&mut h);
         let numbers = [0, 1].map(|i| {
             let data = program.stages[i].fill(|name| {

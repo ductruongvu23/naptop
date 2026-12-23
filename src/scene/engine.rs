@@ -1565,6 +1565,35 @@ mod tests {
     }
 
     #[test]
+    fn the_choices_of_the_person_count() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":32,"height":32}},"objects":[
+            {"id":1,"image":"models/pic.json","origin":"16 16 0"},
+            {"id":2,"image":"models/color.json","origin":"4 28 0","size":"8 8",
+             "color":{"user":"tint","value":"1 0 0"},"visible":{"user":"there","value":true}}]}"#;
+        let folder = wallpaper("choices", scene);
+        bmp(&folder.join("blue.bmp"), &[255, 0, 0, 255], 1, 1);
+        let with = Start {
+            back: Some("blue.bmp".into()),
+            ..start((32, 32), 1)
+        };
+        let (mut s, to) = load(folder, &with);
+        for (key, value, color) in [
+            ("other", json!(1), [255, 0, 0]),
+            ("tint", json!("0 1 0"), [0, 255, 0]),
+            ("there", json!(false), [0, 0, 255]),
+        ] {
+            s.set(key, value);
+            assert!(s.frame(&at(0.), &to).unwrap(), "{key}");
+            assert_eq!(pixel(&s, &to, 2, 2), color, "{key}");
+            // The picture at the back is no longer the author's, but as large.
+            for (x, y) in [(28, 2), (2, 28), (28, 28)] {
+                assert_eq!(pixel(&s, &to, x, y), [0, 0, 255], "{key}");
+            }
+        }
+        assert!(s.troubles().is_empty(), "{:?}", s.troubles());
+    }
+
+    #[test]
     fn work_that_is_left_out_changes_nothing() {
         let shift = |by: &str, moves: u8| {
             format!(

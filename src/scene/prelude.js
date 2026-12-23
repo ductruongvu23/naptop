@@ -5,14 +5,21 @@
 const number = (v, usual) => { const n = +v; return n === n ? n : usual; };
 const DEGREE = Math.PI / 180;
 
-/** A class for vectors with these parts. Every operation gives a new vector. */
+/** A class for vectors with these parts. Every operation gives a new vector. Some wallpapers make
+ *  thousands of them for every picture, so what is used the most does without functions in functions. */
 function vector(parts) {
+  const n = parts.length;
   class V {
-    constructor(...a) {
-      let v = a[0];
+    constructor(a, b, c, d) {
+      let v = a;
       if (typeof v === 'string') v = v.trim().split(/\s+/);
-      const at = Array.isArray(v) ? i => v[i] : v && typeof v === 'object' ? i => v[parts[i]] : a.length === 1 ? () => v : i => a[i];
-      parts.forEach((k, i) => { this[k] = number(at(i), 0); });
+      if (Array.isArray(v)) { a = v[0]; b = v[1]; c = v[2]; d = v[3]; }
+      else if (v && typeof v === 'object') { a = v.x; b = v.y; c = v.z; d = v.w; }
+      else if (arguments.length === 1) b = c = d = a;
+      this.x = number(a, 0);
+      this.y = number(b, 0);
+      if (n > 2) this.z = number(c, 0);
+      if (n > 3) this.w = number(d, 0);
     }
     each(f) { const r = new V(this); for (const k of parts) r[k] = f(this[k], k); return r; }
     sum(f) { let s = 0; for (const k of parts) s += f(this[k], k); return s; }
@@ -34,13 +41,17 @@ function vector(parts) {
     }
     equals(o) { return parts.every(k => Math.abs(this[k] - o[k]) < 1e-6); }
     isFinite() { return parts.every(k => Number.isFinite(this[k])); }
-    toString() { return parts.map(k => this[k]).join(' '); }
+    toString() { return this.x + ' ' + this.y + (n > 2 ? ' ' + this.z : '') + (n > 3 ? ' ' + this.w : ''); }
   }
   // With a number, or with another vector. Parts that the other one does not have stay as they are.
   const two = (name, rest, f) => {
     V.prototype[name] = function (o) {
-      const other = typeof o === 'object' && o ? k => o[k] ?? rest : () => +o;
-      return this.each((x, k) => { const y = other(k); return y === undefined ? x : f(x, y); });
+      const r = new V(this), many = o !== null && typeof o === 'object', all = many ? 0 : +o;
+      for (let i = 0; i < n; i++) {
+        const k = parts[i], y = many ? o[k] ?? rest : all;
+        if (y !== undefined) r[k] = f(this[k], y);
+      }
+      return r;
     };
   };
   two('add', 0, (a, b) => a + b);
@@ -273,6 +284,11 @@ const { thisScene, engine } = (() => {
   const layers = [], scripts = [], timers = [], timelines = [];
   let names = null, running = null, now = 0, ticks = 0, colors = new Set();
 
+  /** Whether two values are the same. Writing numbers as text to compare them takes much longer. */
+  const same = (a, b) => a === b || (a instanceof Object && b instanceof Object && a.constructor === b.constructor
+    && (a.x === undefined ? String(a) === String(b) : a.x === b.x && a.y === b.y && a.z === b.z && a.w === b.w));
+  const copy = v => (typeof v?.copy === 'function' ? v.copy() : v);
+
   const send = (id, path, v) => changes.set(id + ' ' + path, [id, path, v !== null && typeof v === 'object' ? v.toString() : v]);
 
   /** Runs a part of a script. One that fails does not stop the others. */
@@ -335,12 +351,12 @@ const { thisScene, engine } = (() => {
       const unit = key === 'angles' ? DEGREE : 0;
       Object.defineProperty(to, key, {
         enumerable: true,
-        get() { const v = this.values[key]; return v === undefined ? fit(key) : v instanceof Object ? v.copy() : v; },
+        get() { const v = this.values[key]; return v === undefined ? fit(key) : copy(v); },
         set(v) {
-          v = fit(key, v);
-          if (typeof v === 'number' && v !== v) return;
           const old = this.values[key];
-          if (old !== undefined && String(old) === String(v)) return;
+          if (same(old, v)) return;
+          v = fit(key, v);
+          if (same(old, v) || (typeof v === 'number' && v !== v)) return;
           this.values[key] = v;
           send(id(this), prefix(this) + key, unit ? v.multiply(unit) : v);
         },
@@ -566,9 +582,8 @@ const { thisScene, engine } = (() => {
   const put = (s, v) => {
     if (v === undefined || v !== v) return;
     s.value = v;
-    if (s.own) { s.layer[s.key] = v; s.value = s.layer[s.key]; return; }
-    const text = String(v);
-    if (text !== s.last) { s.last = text; send(s.layer.id, s.path, v); }
+    if (s.own) { s.layer[s.key] = v; s.value = s.layer.values[s.key]; return; }
+    if (!same(s.last, v)) { s.last = copy(v); send(s.layer.id, s.path, v); }
   };
   const tell = (name, ...a) => { for (const s of [...scripts]) if (!s.off && typeof s.e[name] === 'function') attempt(s, s.e[name], ...a); };
   const colored = o => { for (const k in o) if (colors.has(k)) o[k] = new Vec3(o[k]); return o; };
@@ -594,6 +609,7 @@ const { thisScene, engine } = (() => {
     for (const s of [...scripts]) {
       if (s.off || !s.cursor) continue;
       const id = s.layer.id, here = on.get(id);
+      if (!here && !over.has(id) && !pressed.has(id)) continue;
       const e = Object.assign(new CursorEvent(), { worldPosition: at, localPosition: here ?? over.get(id) ?? new Vec3(0) });
       const call = name => { if (typeof s.e[name] === 'function') attempt(s, s.e[name], e); };
       if (here && !over.has(id)) call('cursorEnter');
@@ -675,7 +691,7 @@ const { thisScene, engine } = (() => {
       for (const s of [...scripts]) {
         // One that always fails is only tried now and then: errors take long to make.
         if (!s.e.update || s.off || (s.bad > 100 && ticks % 30)) continue;
-        put(s, attempt(s, s.e.update, s.value instanceof Object ? s.value.copy() : s.value));
+        put(s, attempt(s, s.e.update, copy(s.value)));
       }
       return host.news();
     },

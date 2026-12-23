@@ -204,24 +204,31 @@ impl Puppet {
             });
             world.push(bone.parent.map_or(own, |p| multiply(&own, &world[p])));
         }
-        let skin: Vec<Matrix> = world
+        // Only what gives x and y, in the order in which it is added up: there can be 20,000 points.
+        let skin: Vec<[[f32; 4]; 2]> = world
             .iter()
             .zip(&self.bones)
-            .map(|(now, bone)| multiply(&bone.back, now))
+            .map(|(now, bone)| {
+                let m = multiply(&bone.back, now);
+                [0, 1].map(|j| m.map(|row| row[j]))
+            })
             .collect();
         let place = |p: &Point| {
-            let mut at = [0.; 2];
+            let mut own = [[0.; 4]; 2];
             for (&b, &w) in p.bones.iter().zip(&p.weights) {
                 let Some(m) = skin.get(b).filter(|_| w != 0.) else {
                     continue;
                 };
-                for (j, x) in at.iter_mut().enumerate() {
-                    let moved = p.at[0] * m[0][j] + p.at[1] * m[1][j] + p.at[2] * m[2][j] + m[3][j];
-                    *x += w * moved;
+                for j in 0..2 {
+                    for i in 0..4 {
+                        own[j][i] += w * m[j][i];
+                    }
                 }
             }
+            let [x, y, z] = p.at;
+            let [x, y] = own.map(|m| x * m[0] + y * m[1] + z * m[2] + m[3]);
             Vertex {
-                at: [at[0], at[1], 0., 1.],
+                at: [x, y, 0., 1.],
                 uv: [p.uv[0], p.uv[1], 0., 1.],
                 color: [1.; 4],
                 ..Default::default()

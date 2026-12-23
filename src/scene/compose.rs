@@ -1130,8 +1130,12 @@ impl Scene {
         if l.behind && !changed {
             return None;
         }
-        let sh = self.shape(l)?;
         let unseen = !changed && l.number("alpha", self.time, 1.) <= 0.002;
+        // A text is made once all the same, so that scripts know how large it is.
+        if unseen && (!l.is_text || l.written.borrow().is_some()) {
+            return None;
+        }
+        let sh = self.shape(l)?;
         if unseen || is_empty(self.visible(&sh)) {
             return None;
         }

@@ -241,6 +241,32 @@ mod tests {
     }
 
     #[test]
+    fn only_what_changed_is_told() {
+        let s = engine();
+        layer(&s, 1, "a", json!({ "color": "1 1 1" }));
+        let back = |what: &str| format!("export function update(v) {{ return {what}; }}");
+        script(&s, 1, "effects.0.passes.0.list", &back("[1, 2]"));
+        script(&s, 1, "effects.0.passes.0.still", &back("new Vec2(3, 4)"));
+        script(&s, 1, "effects.0.passes.0.moves", &back("v.add(1)"));
+        script(&s, 1, "color", &back("new Vec3(v)"));
+        start(&s);
+        let all = tick(&s, 0.1, Value::Null).unwrap();
+        assert_eq!(
+            all["set"],
+            json!([
+                [1, "effects.0.passes.0.list", "1,2"],
+                [1, "effects.0.passes.0.still", "3 4"],
+                [1, "effects.0.passes.0.moves", "2 3 4"]
+            ])
+        );
+        let next = tick(&s, 0.2, Value::Null).unwrap();
+        assert_eq!(
+            next,
+            json!({ "set": [[1, "effects.0.passes.0.moves", "3 4 5"]], "moves": [], "made": [], "gone": [], "errors": [], "order": null })
+        );
+    }
+
+    #[test]
     fn plays_animations_like_the_drawing_side() {
         let s = engine();
         let o = json!({ "id": 1, "name": "a", "values": {}, "timelines": [{ "key": 0, "name": "hover", "fps": 10, "length": 5, "mode": "single", "paused": true }] });
@@ -339,6 +365,9 @@ mod tests {
             near(new Vec2(1, 0).rotate(90), new Vec2(0, 1));
             near(modules.WEColor.hsv2rgb(modules.WEColor.rgb2hsv(new Vec3(0.2, 0.4, 0.6))), new Vec3(0.2, 0.4, 0.6));
             near(new Vec3('3 4 5').add(new Vec2(1, 1)).multiply(2), new Vec3(8, 10, 10));
+            near(new Vec4([1, 2, 3, 4]).add({ y: 1 }).max(3), new Vec4(3, 3, 3, 4));
+            const texts = [new Vec3(), new Vec3(2), new Vec3({ x: 1, z: 'no' }), new Vec3(new Vec2(1, 2)), new Vec2(null), new Vec4(1, 2)];
+            if (texts.join() !== '0 0 0,2 2 2,1 0 0,1 2 0,0 0,1 2 0 0') throw new Error(texts.join());
             near(Vec3.fromSpherical(2, 90, 0).toSpherical(), new Vec3(2, 90, 0));";
         s.run(check, "check").unwrap();
     }
