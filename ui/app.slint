@@ -1,9 +1,12 @@
 import { Palette } from "std-widgets.slint";
+import { AddPage, AddState } from "add.slint";
+import { AdjustPage, AdjustState } from "adjust.slint";
+import { CreatePage, CreateState } from "create.slint";
 import { LibraryPage } from "library.slint";
 import { Page, Tile, UpdateStatus } from "parts.slint";
 import { SettingsPage } from "settings.slint";
 
-export { Page, Palette, Tile, UpdateStatus }
+export { AddState, AdjustState, CreateState, Page, Palette, Tile, UpdateStatus }
 
 export component SettingsWindow inherits Window {
     title: "Naptop";
@@ -86,8 +89,9 @@ export component SettingsWindow inherits Window {
 
     private property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
 
-    if root.page == Page.library: LibraryPage {
-        width: 100%;
+    if root.page == Page.library || root.page == Page.adjust: LibraryPage {
+        x: 0px;
+        width: root.page == Page.adjust ? max(0px, root.width - 322px) : root.width;
         height: 100%;
         tiles: root.tiles;
         monitor-count: root.monitor-count;
@@ -230,5 +234,24 @@ export component SettingsWindow inherits Window {
         open-third-party-licenses => {
             root.open-third-party-licenses();
         }
+    }
+
+    if root.page == Page.add: AddPage {
+        width: 100%;
+        height: 100%;
+        is-dark: root.is-dark;
+    }
+
+    if root.page == Page.adjust: AdjustPage {
+        x: root.width - self.width;
+        width: 322px;
+        height: 100%;
+        is-dark: root.is-dark;
+    }
+
+    if root.page == Page.create: CreatePage {
+        width: 100%;
+        height: 100%;
+        is-dark: root.is-dark;
     }
 }

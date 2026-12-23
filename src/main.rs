@@ -6,6 +6,7 @@
 mod background;
 mod coverage;
 mod desktop;
+mod dialogs;
 mod library;
 mod look;
 mod player;

@@ -3,7 +3,7 @@
 use crate::video;
 use std::mem::size_of;
 use std::path::Path;
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, SIZE};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
@@ -21,16 +21,14 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_YUY2,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    DesktopWallpaper, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FileOpenDialog, IDesktopWallpaper, IFileOpenDialog,
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, SIIGBF_THUMBNAILONLY,
+    DesktopWallpaper, IDesktopWallpaper, IShellItemImageFactory, SHCreateItemFromParsingName,
+    SIIGBF_THUMBNAILONLY,
 };
-use windows_core::{GUID, HSTRING, PCWSTR, PWSTR, Result, w};
+use windows_core::{GUID, HSTRING, PCWSTR, PWSTR, Result};
 
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const THUMB_MAX: i32 = 384;
@@ -48,7 +46,7 @@ pub struct Thumb {
     pub rgb: Vec<u8>,
 }
 
-struct ComScope {
+pub struct ComScope {
     uninit: bool,
 }
 
@@ -65,7 +63,7 @@ impl ComScope {
         }
     }
 
-    fn init_sta() -> Result<Self> {
+    pub fn init_sta() -> Result<Self> {
         // SAFETY: Initializing STA COM on the file-dialog thread; fails if the thread is MTA.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         hr.ok()?;
@@ -121,7 +119,7 @@ impl Drop for OwnedDc {
     }
 }
 
-fn take_co_string(pwstr: PWSTR) -> Option<String> {
+pub fn take_co_string(pwstr: PWSTR) -> Option<String> {
     if pwstr.is_null() {
         return None;
     }
@@ -352,53 +350,6 @@ fn windows_wallpaper_inner(monitor_id: &str) -> Option<String> {
 pub fn windows_wallpaper(monitor_id: &str) -> Option<String> {
     let _com = ComScope::init_flexible(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
     windows_wallpaper_inner(monitor_id)
-}
-
-fn pick_videos_inner(owner: HWND, filter_name: &str) -> Result<Vec<String>> {
-    // SAFETY: Creating the standard Windows file open dialog on this STA thread.
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        let opts = dialog.GetOptions()?;
-        dialog.SetOptions(
-            opts | FOS_ALLOWMULTISELECT
-                | FOS_FILEMUSTEXIST
-                | FOS_PATHMUSTEXIST
-                | FOS_FORCEFILESYSTEM
-                | FOS_NOCHANGEDIR,
-        )?;
-
-        let name = HSTRING::from(filter_name);
-        let spec = w!("*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm");
-        let filters = [COMDLG_FILTERSPEC {
-            pszName: PCWSTR(name.as_ptr()),
-            pszSpec: spec,
-        }];
-        dialog.SetFileTypes(&filters)?;
-        dialog.SetFileTypeIndex(1)?;
-
-        let owner_opt = (!owner.is_invalid()).then_some(owner);
-        dialog.Show(owner_opt)?;
-
-        let items = dialog.GetResults()?;
-        let count = items.GetCount()?;
-        let mut paths = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let item = items.GetItemAt(i)?;
-            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH)?;
-            if let Some(p) = take_co_string(pwstr) {
-                paths.push(p);
-            }
-        }
-        Ok(paths)
-    }
-}
-
-pub fn pick_videos(owner: HWND, filter_name: &str) -> Vec<String> {
-    let Ok(_com) = ComScope::init_sta() else {
-        return Vec::new();
-    };
-    pick_videos_inner(owner, filter_name).unwrap_or_default()
 }
 
 #[cfg(test)]

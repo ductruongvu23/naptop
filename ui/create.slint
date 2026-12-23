@@ -1,0 +1,9 @@
+// What Rust and the page that makes a wallpaper out of layers tell each other.
+export global CreateState {
+    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
+    callback back();
+}
+
+export component CreatePage inherits Rectangle {
+    in property <bool> is-dark;
+}

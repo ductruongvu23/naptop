@@ -1,3 +1,6 @@
+mod add;
+mod adjust;
+mod create;
 mod library;
 mod settings;
 
@@ -353,6 +356,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     library::wire(&window, &ctrl);
     settings::wire(&window, &ctrl);
+    add::wire(&window, &ctrl);
+    adjust::wire(&window, &ctrl);
+    create::wire(&window, &ctrl);
 
     let poll_timer = Timer::default();
     let poll_ctrl = ctrl.clone();
@@ -361,6 +367,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     });
 
     let res = window.run();
+    adjust::close(&ctrl);
+    create::close(&ctrl);
     ctrl.borrow().cancel_active_download();
     res?;
     Ok(())

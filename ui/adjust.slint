@@ -1,0 +1,9 @@
+// What Rust and the page that changes one wallpaper tell each other.
+export global AdjustState {
+    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
+    callback back();
+}
+
+export component AdjustPage inherits Rectangle {
+    in property <bool> is-dark;
+}

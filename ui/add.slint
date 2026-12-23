@@ -1,0 +1,9 @@
+// What Rust and the page that shows the wallpapers of Wallpaper Engine tell each other.
+export global AddState {
+    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
+    callback back();
+}
+
+export component AddPage inherits Rectangle {
+    in property <bool> is-dark;
+}

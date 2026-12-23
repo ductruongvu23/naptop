@@ -13,7 +13,9 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     for dll in [
         "bcrypt",
+        "d2d1",
         "d3d11",
+        "d3dcompiler_47",
         "dcomp",
         "dwmapi",
         "dwrite",
@@ -21,6 +23,7 @@ fn main() {
         "mfplat",
         "mfreadwrite",
         "uiautomationcore",
+        "userenv",
         "uxtheme",
         "winhttp",
         "wtsapi32",

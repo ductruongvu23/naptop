@@ -1,5 +1,8 @@
-use super::{Controller, SettingsWindow, Tile, path_key, same_path, with_active_ctrl};
+use super::{
+    Controller, SettingsWindow, Tile, add, adjust, create, path_key, same_path, with_active_ctrl,
+};
 use crate::background::Remote;
+use crate::dialogs::{self, Owner};
 use crate::probe::{self, Thumb, Verdict};
 use crate::state::Status;
 use crate::text;
@@ -8,11 +11,9 @@ use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandl
 use slint::{ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
-use windows::Win32::Foundation::HWND;
 
 pub const PLAY: char = '\u{E768}';
 pub const PAUSE: char = '\u{E769}';
@@ -763,7 +764,7 @@ fn recheck_missing_and_choose(ctrl: &Rc<RefCell<Controller>>, path: String) {
     });
 }
 
-fn spawn_file_picker(ctrl: &Rc<RefCell<Controller>>) {
+pub(super) fn pick_files(ctrl: &Rc<RefCell<Controller>>) {
     let (owner_raw, filter_name) = {
         let mut c = ctrl.borrow_mut();
         if c.lib.busy || c.lib.picking {
@@ -785,8 +786,8 @@ fn spawn_file_picker(ctrl: &Rc<RefCell<Controller>>) {
 
     // IFileOpenDialog requires its own STA thread, owned by the settings window.
     std::thread::spawn(move || {
-        let owner = HWND(owner_raw as *mut c_void);
-        let paths = probe::pick_videos(owner, &filter_name);
+        let filters = [(&*filter_name, dialogs::VIDEOS)];
+        let paths = dialogs::open(Owner(owner_raw), &filters, true);
         let _ = slint::invoke_from_event_loop(move || {
             with_active_ctrl(|ctrl| {
                 ctrl.borrow_mut().lib.picking = false;
@@ -802,13 +803,23 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
     {
         let c = ctrl.clone();
         window.on_add(move || {
-            spawn_file_picker(&c);
+            add::open(&c);
         });
     }
 
-    // Create and adjust pages arrive in Tasks 13 and 14.
-    window.on_open_create(|| {});
-    window.on_open_adjust(|_| {});
+    {
+        let c = ctrl.clone();
+        window.on_open_create(move || create::open(&c, None));
+    }
+
+    {
+        let c = ctrl.clone();
+        window.on_open_adjust(move |idx| {
+            if let Ok(idx) = usize::try_from(idx) {
+                adjust::open(&c, idx);
+            }
+        });
+    }
 
     {
         let c = ctrl.clone();
