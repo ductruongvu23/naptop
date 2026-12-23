@@ -7,6 +7,7 @@ fn main() {
     // next to naptop.exe first, so they load at their first use. tools/dll-check.ps1 checks this.
     println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     for dll in [
+        "bcrypt",
         "d3d11",
         "dcomp",
         "dwmapi",
@@ -16,6 +17,7 @@ fn main() {
         "mfreadwrite",
         "uiautomationcore",
         "uxtheme",
+        "winhttp",
         "wtsapi32",
     ] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
