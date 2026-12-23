@@ -1,16 +1,26 @@
 #![windows_subsystem = "windows"]
 #![deny(unsafe_code)]
+// Until the parts of 0.2 are wired together.
+#![allow(dead_code)]
 
 mod background;
 mod coverage;
 mod desktop;
+mod library;
+mod look;
 mod player;
 mod probe;
+mod scene;
 mod settings;
+mod song;
+mod sound;
+mod source;
 mod state;
 mod text;
 mod ui;
+mod update;
 mod video;
+mod web;
 
 #[allow(unsafe_code)]
 mod startup {

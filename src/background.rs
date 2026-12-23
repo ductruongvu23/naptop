@@ -457,7 +457,7 @@ impl App {
 
             self.slots.clear();
             for m in mons {
-                let video = settings.as_ref().and_then(|s| s.video(&m.id));
+                let video = settings.as_ref().and_then(|s| s.wallpaper(&m.id));
                 let saved_pos = saved
                     .iter()
                     .find(|(id, _)| id == &m.id)
@@ -591,6 +591,7 @@ impl App {
                 fullscreen,
                 locked,
                 display_off: self.display_off,
+                battery: false,
                 user_paused: self.user_paused,
             };
             // Opening while paused by the person is followed by the pause right away.
@@ -641,7 +642,7 @@ impl App {
         }
         let now = Instant::now();
         for idx in 0..self.slots.len() {
-            let desired = settings.video(&self.slots[idx].monitor.id);
+            let desired = settings.wallpaper(&self.slots[idx].monitor.id);
             let changed = desired != self.slots[idx].video;
             let retry = desired.is_some()
                 && matches!(

@@ -1,3 +1,4 @@
+use crate::look::{Adjust, Battery, General, Level, Look};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows_core::Error;
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Result};
@@ -5,6 +6,8 @@ use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Result};
 const SOFTWARE_KEY: &str = "Software";
 const APP_KEY: &str = "Naptop";
 const MONITORS_KEY: &str = "Monitors";
+const WALLPAPERS_KEY: &str = "Wallpapers";
+const TROUBLES_KEY: &str = "Troubles";
 const RUN_KEY: &str = r"Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_KEY: &str = r"Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const ACCENT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
@@ -13,6 +16,16 @@ const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion
 const VALUE_LIBRARY: &str = "Library";
 const VALUE_LANGUAGE: &str = "Language";
 const VALUE_AUTOSTART: &str = "Naptop";
+const VALUE_FULL_SCREEN: &str = "FullScreen";
+const VALUE_BATTERY: &str = "Battery";
+const VALUE_GRAPHICS: &str = "Graphics";
+const VALUE_FPS: &str = "Fps";
+const VALUE_SIZE: &str = "Size";
+const VALUE_SMOOTH: &str = "Smooth";
+const VALUE_SOUND: &str = "Sound";
+const VALUE_SENSITIVITY: &str = "Sensitivity";
+const VALUE_UPDATE_CHECK: &str = "UpdateCheck";
+const VALUE_UPDATE_SEEN: &str = "UpdateSeen";
 
 fn same_path(a: &str, b: &str) -> bool {
     a.chars()
@@ -36,6 +49,8 @@ pub struct Settings {
     software: Key,
     app: Key,
     monitors: Key,
+    wallpapers: Key,
+    troubles: Key,
 }
 
 impl Settings {
@@ -43,10 +58,14 @@ impl Settings {
         let software = root.create(SOFTWARE_KEY)?;
         let app = software.create(APP_KEY)?;
         let monitors = app.create(MONITORS_KEY)?;
+        let wallpapers = app.create(WALLPAPERS_KEY)?;
+        let troubles = app.create(TROUBLES_KEY)?;
         Ok(Settings {
             software,
             app,
             monitors,
+            wallpapers,
+            troubles,
         })
     }
 
@@ -88,17 +107,18 @@ impl Settings {
         for monitor_id in to_clear {
             ignore_not_found(self.monitors.remove_value(&monitor_id))?;
         }
-        Ok(())
+        ignore_not_found(self.wallpapers.remove_value(path))?;
+        ignore_not_found(self.troubles.remove_value(path))
     }
 
-    pub fn video(&self, monitor_id: &str) -> Option<String> {
+    pub fn wallpaper(&self, monitor_id: &str) -> Option<String> {
         self.monitors
             .get_string(monitor_id)
             .ok()
             .filter(|s| !s.is_empty())
     }
 
-    pub fn set_video(&self, monitor_id: &str, path: Option<&str>) -> Result<()> {
+    pub fn set_wallpaper(&self, monitor_id: &str, path: Option<&str>) -> Result<()> {
         match path {
             Some(p) => self.monitors.set_string(monitor_id, p),
             None => ignore_not_found(self.monitors.remove_value(monitor_id)),
@@ -114,6 +134,94 @@ impl Settings {
 
     pub fn set_language(&self, lang: &str) -> Result<()> {
         self.app.set_string(VALUE_LANGUAGE, lang)
+    }
+
+    /// Goes back to the language of Windows.
+    pub fn forget_language(&self) -> Result<()> {
+        ignore_not_found(self.app.remove_value(VALUE_LANGUAGE))
+    }
+
+    pub fn general(&self) -> General {
+        let number = |name: &str| self.app.get_u32(name).ok();
+        let on = |name: &str, default: bool| number(name).map_or(default, |n| n != 0);
+        let one_of = |name: &str, allowed: &[u32], default: u32| {
+            number(name)
+                .filter(|n| allowed.contains(n))
+                .unwrap_or(default)
+        };
+        let usual = General::default();
+        General {
+            only_that_display: on(VALUE_FULL_SCREEN, usual.only_that_display),
+            battery: number(VALUE_BATTERY)
+                .and_then(|n| Battery::ALL.get(n as usize).copied())
+                .unwrap_or(usual.battery),
+            level: number(VALUE_GRAPHICS).map_or(usual.level, Level::from_number),
+            custom: Look {
+                fps: one_of(VALUE_FPS, &Look::FPS, usual.custom.fps),
+                size: one_of(VALUE_SIZE, &Look::SIZE, usual.custom.size),
+                smooth: one_of(VALUE_SMOOTH, &Look::SMOOTH, usual.custom.smooth),
+                auto: false,
+            },
+            sound: on(VALUE_SOUND, usual.sound),
+            sensitivity: number(VALUE_SENSITIVITY)
+                .filter(|n| (25..=200).contains(n))
+                .unwrap_or(usual.sensitivity),
+            update_check: on(VALUE_UPDATE_CHECK, usual.update_check),
+        }
+    }
+
+    pub fn set_general(&self, g: &General) -> Result<()> {
+        for (name, n) in [
+            (VALUE_FULL_SCREEN, u32::from(g.only_that_display)),
+            (VALUE_BATTERY, g.battery as u32),
+            (VALUE_GRAPHICS, g.level.number()),
+            (VALUE_FPS, g.custom.fps),
+            (VALUE_SIZE, g.custom.size),
+            (VALUE_SMOOTH, g.custom.smooth),
+            (VALUE_SOUND, u32::from(g.sound)),
+            (VALUE_SENSITIVITY, g.sensitivity),
+            (VALUE_UPDATE_CHECK, u32::from(g.update_check)),
+        ] {
+            self.app.set_u32(name, n)?;
+        }
+        Ok(())
+    }
+
+    /// What the person changed for one wallpaper.
+    pub fn adjust(&self, wallpaper: &str) -> Adjust {
+        self.wallpapers
+            .get_string(wallpaper)
+            .map(|text| Adjust::read(&text))
+            .unwrap_or_default()
+    }
+
+    pub fn set_adjust(&self, wallpaper: &str, adjust: &Adjust) -> Result<()> {
+        if *adjust == Adjust::default() {
+            ignore_not_found(self.wallpapers.remove_value(wallpaper))
+        } else {
+            self.wallpapers.set_string(wallpaper, adjust.text())
+        }
+    }
+
+    /// What is wrong in the code of a wallpaper that is being edited, for the settings window.
+    pub fn trouble(&self, wallpaper: &str) -> Option<String> {
+        self.troubles.get_string(wallpaper).ok()
+    }
+
+    pub fn set_trouble(&self, wallpaper: &str, text: Option<&str>) -> Result<()> {
+        match text {
+            Some(text) => self.troubles.set_string(wallpaper, text),
+            None => ignore_not_found(self.troubles.remove_value(wallpaper)),
+        }
+    }
+
+    /// The newest version that Windows has already shown a message about.
+    pub fn update_seen(&self) -> Option<String> {
+        self.app.get_string(VALUE_UPDATE_SEEN).ok()
+    }
+
+    pub fn set_update_seen(&self, version: &str) -> Result<()> {
+        self.app.set_string(VALUE_UPDATE_SEEN, version)
     }
 
     pub fn autostart(&self) -> bool {
@@ -259,10 +367,12 @@ mod tests {
         let scratch = Scratch::new("removing_the_last_video_clears_monitors_and_library");
         let s = Settings::open(scratch.key()).unwrap();
         s.add("a.mp4").unwrap();
-        s.set_video("M1", Some("a.mp4")).unwrap();
-        s.set_video("M2", Some("A.MP4")).unwrap();
+        s.set_wallpaper("M1", Some("a.mp4")).unwrap();
+        s.set_wallpaper("M2", Some("A.MP4")).unwrap();
         s.remove("a.mp4").unwrap();
-        assert!(s.library().is_empty() && s.video("M1").is_none() && s.video("M2").is_none());
+        assert!(
+            s.library().is_empty() && s.wallpaper("M1").is_none() && s.wallpaper("M2").is_none()
+        );
     }
 
     #[test]
@@ -307,5 +417,91 @@ mod tests {
         assert_eq!(s.language().as_deref(), Some("vi"));
         let build = windows_build();
         assert!(build.contains('.') && build.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn a_new_key_gives_the_defaults_and_everything_comes_back() {
+        let scratch = Scratch::new("general_settings");
+        let s = Settings::open(scratch.key()).unwrap();
+        assert_eq!(s.general(), General::default());
+        let g = General {
+            only_that_display: true,
+            battery: Battery::Stop,
+            level: Level::Custom,
+            custom: Look {
+                fps: 0,
+                size: 50,
+                smooth: 4,
+                auto: false,
+            },
+            sound: false,
+            sensitivity: 175,
+            update_check: false,
+        };
+        s.set_general(&g).unwrap();
+        assert_eq!(s.general(), g);
+        s.set_update_seen("0.3.0").unwrap();
+        assert_eq!(s.update_seen().as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn numbers_that_make_no_sense_are_ignored() {
+        let scratch = Scratch::new("strange_numbers");
+        let s = Settings::open(scratch.key()).unwrap();
+        for name in [
+            "Battery",
+            "Graphics",
+            "Fps",
+            "Size",
+            "Smooth",
+            "Sensitivity",
+        ] {
+            s.app.set_u32(name, 99_999).unwrap();
+        }
+        assert_eq!(s.general(), General::default());
+        s.app.set_string("Graphics", "3").unwrap();
+        assert_eq!(s.general(), General::default());
+    }
+
+    #[test]
+    fn changes_of_a_wallpaper_go_with_it() {
+        let scratch = Scratch::new("changes_of_a_wallpaper");
+        let s = Settings::open(scratch.key()).unwrap();
+        let path = r"C:\Nền #1 100%\project.json";
+        let changed = Adjust {
+            net: true,
+            ..Adjust::default()
+        };
+        s.set_adjust(path, &changed).unwrap();
+        assert_eq!(s.adjust(path), changed);
+        s.set_adjust(path, &Adjust::default()).unwrap();
+        assert!(s.wallpapers.get_string(path).is_err());
+
+        s.add(path).unwrap();
+        s.set_adjust(path, &changed).unwrap();
+        s.set_trouble(path, Some("script.js 7")).unwrap();
+        s.remove(path).unwrap();
+        assert_eq!(s.adjust(path), Adjust::default());
+        assert_eq!(s.trouble(path), None);
+    }
+
+    #[test]
+    fn what_version_0_1_stored_still_counts() {
+        let scratch = Scratch::new("from_version_0_1");
+        let app = scratch.key().create(r"Software\Naptop").unwrap();
+        let videos = [r"D:\Video\Biển.mp4", r"D:\Video\núi.mp4"];
+        app.set_multi_string("Library", &videos).unwrap();
+        app.set_string("Language", "vi").unwrap();
+        app.create("Monitors")
+            .unwrap()
+            .set_string("M1", videos[1])
+            .unwrap();
+        let s = Settings::open(scratch.key()).unwrap();
+        assert_eq!(s.library(), videos);
+        assert_eq!(s.language().as_deref(), Some("vi"));
+        assert_eq!(s.wallpaper("M1").as_deref(), Some(videos[1]));
+        assert_eq!(s.adjust(videos[1]), Adjust::default());
+        s.forget_language().unwrap();
+        assert_eq!(s.language(), None);
     }
 }

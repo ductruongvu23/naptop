@@ -306,7 +306,7 @@ impl Controller {
         let library = settings.library();
         let slots = monitors
             .iter()
-            .map(|m| (settings.video(&m.id), Status::Off))
+            .map(|m| (settings.wallpaper(&m.id), Status::Off))
             .collect();
 
         Self {
@@ -530,7 +530,7 @@ impl Controller {
         let mut any_unsupported = false;
         let mut slots = Vec::with_capacity(self.monitors.len());
         for (i, mon) in self.monitors.iter().enumerate() {
-            let assigned = self.settings.video(&mon.id);
+            let assigned = self.settings.wallpaper(&mon.id);
             let status = if let Some((st, paused)) = remote.as_ref().and_then(|r| r.status(i)) {
                 any_paused = Some(paused);
                 if st == Status::Unsupported {
@@ -571,7 +571,7 @@ impl Controller {
         let indices = self.targeted_monitor_indices();
         for idx in indices {
             let id = self.monitors[idx].id.clone();
-            if let Err(err) = self.settings.set_video(&id, path) {
+            if let Err(err) = self.settings.set_wallpaper(&id, path) {
                 self.record_save_error(err);
                 return;
             }

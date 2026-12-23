@@ -14,6 +14,7 @@ pub struct Reasons {
     pub fullscreen: bool,
     pub locked: bool,
     pub display_off: bool,
+    pub battery: bool,
     pub user_paused: bool,
 }
 
@@ -23,7 +24,7 @@ impl Reasons {
     }
 
     fn any(self) -> bool {
-        self.unseen() || self.user_paused
+        self.unseen() || self.battery || self.user_paused
     }
 }
 
@@ -284,6 +285,10 @@ mod tests {
                 ..none
             },
             Reasons {
+                battery: true,
+                ..none
+            },
+            Reasons {
                 user_paused: true,
                 ..none
             },
@@ -452,5 +457,21 @@ mod tests {
         assert_eq!(m.update(paused, t), Action::Open);
         assert_eq!(m.update(paused, t), Action::Pause);
         assert_eq!(m.update(paused, t), Action::Nothing);
+    }
+
+    #[test]
+    fn on_battery_it_shows_a_still_picture_and_then_rests() {
+        let t = Instant::now();
+        let battery = Reasons {
+            battery: true,
+            ..Default::default()
+        };
+        // The wallpaper can be seen, so it needs its first picture even without a power cable.
+        let mut m = Machine::waiting();
+        assert_eq!(m.update(battery, t), Action::Open);
+        assert_eq!(m.update(battery, t), Action::Pause);
+        assert_eq!(m.update(battery, t + secs(10)), Action::Close);
+        assert_eq!(m.status(false), Status::Resting);
+        assert_eq!(m.update(Reasons::default(), t + secs(11)), Action::Open);
     }
 }
