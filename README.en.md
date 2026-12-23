@@ -147,6 +147,7 @@ Still stuck? [Report it here](../../issues) with your version of Windows and wha
 - Naptop collects nothing. Once a day it asks GitHub for a new version, and you can turn that off in **Settings**.
 - Effect wallpapers and their code run in a locked process: no network, no other files, no other programs.
 - Web wallpapers have no network either, unless you turn on **Let this wallpaper use the internet** for one of them.
+- Web wallpapers are shown by Microsoft's [WebView2](https://learn.microsoft.com/microsoft-edge/webview2/concepts/data-privacy). Naptop turns off its SmartScreen and its crash reports. WebView2 may still send diagnostic data to Microsoft. The optional part follows **Diagnostics & feedback** in the Windows settings.
 - When a wallpaper moves with your music, Naptop only measures how loud the sound of the PC is. It records nothing and does not use the microphone.
 - Before it installs an update, Naptop compares the file with the checksum on GitHub. If they differ, it deletes the file.
 - Your library and settings are in `HKCU\Software\Naptop`. Wallpapers that you made or unpacked are in `%LOCALAPPDATA%\Naptop\Wallpapers`.
@@ -166,7 +167,9 @@ The app is `target\release\naptop.exe`. For the installer, get [Inno Setup 6](ht
 
 Naptop is under the [MIT license](LICENSE). You may use, change, share and sell it for free, also at work. Just keep the copyright line and the text of the license. It comes without a warranty.
 
-Naptop is a project of its own and has no connection to Wallpaper Engine or Lively. Wallpapers that you download still belong to their authors.
+Naptop is a project of its own and has no connection to Wallpaper Engine or Lively. Those names belong to their owners and are only used here to say which files Naptop can open.
+
+Wallpapers that you download still belong to their authors, so ask them before you pass one on. When you export a file to share it, only put in pictures, videos and fonts that you are allowed to share.
 
 Naptop also uses these components, each under its own license:
 
@@ -181,7 +184,7 @@ Naptop also uses these components, each under its own license:
 | [ICU4X](https://github.com/unicode-org/icu4x) | Text in different languages | Unicode-3.0 |
 | [tiny-skia](https://github.com/linebender/tiny-skia) | Drawing shapes | BSD-3-Clause |
 | `arrayref`, `slotmap`, `foldhash`, `clipboard-win`, `error-code` | Small jobs inside | BSD-2-Clause, Zlib, BSL-1.0 |
-| [Inno Setup](https://jrsoftware.org/isinfo.php) | The installer | [Inno Setup License](https://jrsoftware.org/files/is/license.txt) |
+| [Inno Setup](https://jrsoftware.org/isinfo.php), Vietnamese translation by Memecoder | The installer | [Inno Setup License](https://jrsoftware.org/files/is/license.txt) |
 
 The name and the full license text of every library are in `THIRD-PARTY.txt`, on the release page and in the folder of the installed app.
 

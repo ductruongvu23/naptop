@@ -147,6 +147,7 @@ Vẫn chưa được thì [báo lỗi ở đây](../../issues), kèm bản Windo
 - Naptop không thu thập gì. Mỗi ngày nó hỏi GitHub một lần xem có bản mới không, và bạn tắt được việc này trong **Cài đặt**.
 - Nền hiệu ứng và mã đi kèm chạy trong một tiến trình bị khóa: không ra mạng, không đọc file khác, không mở chương trình.
 - Nền web không ra mạng được, trừ khi bạn bật **Cho nền này dùng mạng** cho riêng nó.
+- Nền web hiện bằng [WebView2](https://learn.microsoft.com/microsoft-edge/webview2/concepts/data-privacy) của Microsoft. Naptop đã tắt SmartScreen và việc gửi báo cáo lỗi của nó. WebView2 vẫn có thể gửi dữ liệu chẩn đoán cho Microsoft. Phần không bắt buộc thì theo mục **Diagnostics & feedback** trong Settings của Windows.
 - Khi hình nền chuyển động theo nhạc, Naptop chỉ đo độ to nhỏ của tiếng máy đang phát. Nó không ghi âm và không dùng micro.
 - Trước khi cài bản mới, Naptop so file tải về với mã kiểm tra trên GitHub. Không khớp thì xóa.
 - Danh sách nền và cài đặt nằm trong `HKCU\Software\Naptop`. Nền tự tạo và nền giải nén nằm trong `%LOCALAPPDATA%\Naptop\Wallpapers`.
@@ -166,7 +167,9 @@ File chạy nằm ở `target\release\naptop.exe`. Muốn làm file cài đặt 
 
 Naptop theo [giấy phép MIT](LICENSE). Bạn được dùng, sửa, chia sẻ và bán lại miễn phí, kể cả cho công việc. Chỉ cần giữ dòng bản quyền và nội dung giấy phép. Phần mềm không kèm bảo hành.
 
-Naptop là dự án riêng, không liên quan tới Wallpaper Engine hay Lively. Hình nền bạn tải về vẫn thuộc về tác giả của nó.
+Naptop là dự án riêng, không liên quan tới Wallpaper Engine hay Lively. Hai cái tên đó thuộc về chủ của chúng, ở đây chỉ dùng để nói Naptop mở được những file nào.
+
+Hình nền bạn tải về vẫn thuộc về tác giả của nó, muốn gửi lại cho người khác thì phải hỏi họ. Khi xuất file để chia sẻ, chỉ đưa vào ảnh, video và phông mà bạn được phép chia sẻ.
 
 Naptop dùng thêm các thành phần sau, mỗi thứ có giấy phép riêng:
 
@@ -181,7 +184,7 @@ Naptop dùng thêm các thành phần sau, mỗi thứ có giấy phép riêng:
 | [ICU4X](https://github.com/unicode-org/icu4x) | Xử lý chữ của các ngôn ngữ | Unicode-3.0 |
 | [tiny-skia](https://github.com/linebender/tiny-skia) | Vẽ hình | BSD-3-Clause |
 | `arrayref`, `slotmap`, `foldhash`, `clipboard-win`, `error-code` | Việc nhỏ bên trong | BSD-2-Clause, Zlib, BSL-1.0 |
-| [Inno Setup](https://jrsoftware.org/isinfo.php) | Bộ cài đặt | [Inno Setup License](https://jrsoftware.org/files/is/license.txt) |
+| [Inno Setup](https://jrsoftware.org/isinfo.php), bản dịch tiếng Việt của Memecoder | Bộ cài đặt | [Inno Setup License](https://jrsoftware.org/files/is/license.txt) |
 
 Tên và toàn văn giấy phép của từng thư viện nằm trong `THIRD-PARTY.txt`, có ở trang phát hành và trong thư mục app sau khi cài.
 
