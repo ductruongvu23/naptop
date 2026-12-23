@@ -90,6 +90,8 @@
   const wv = window.chrome && window.chrome.webview;
   const post = (m) => { if (wv) wv.postMessage(m); };
   const call = (fn, ...a) => { if (typeof fn === 'function') try { fn(...a); } catch (e) { reportError(e); } };
+  // Many pages keep their things in the object that listens, so it has to be `this`.
+  const ask = (o, name, ...a) => { if (typeof o?.[name] === 'function') try { o[name](...a); } catch (e) { reportError(e); } };
 
   let troubles = 0;
   const report = (file, line, text) => {
@@ -188,7 +190,7 @@
           // Lively's list is one row from low to high, not one for each side.
           const both = Array.from({ length: 65 }, (_, i) => (m.v[Math.min(i, 63)] + m.v[Math.min(i, 63) + 64]) / 2);
           const row = m.v.map((_, i) => (both[i >> 1] + both[(i + 1) >> 1]) / 2);
-          call(window.livelyAudioListener, row);
+          ask(window, 'livelyAudioListener', row);
         }
       } else if (m.t === 'song') {
         const s = m.v;
@@ -200,20 +202,20 @@
         if (typeof window.livelyCurrentTrack === 'function') {
           const payload = s.state === 0 && !s.title ? null : JSON.stringify({ Title: s.title, Artist: s.artist,
             AlbumTitle: s.album, AlbumArtist: '', Subtitle: '', Genres: [], PlaybackType: s.state, Thumbnail: s.cover || null });
-          call(window.livelyCurrentTrack, payload);
+          ask(window, 'livelyCurrentTrack', payload);
         }
       } else if (m.t === 'set') {
         const wl = window.wallpaperPropertyListener;
         for (const [k, list] of Object.entries(m.folders || {})) {
           folders[k] = list;
-          if (loaded && wl && wl.userDirectoryFilesAddedOrChanged) call(wl.userDirectoryFilesAddedOrChanged, k, list);
+          if (loaded) ask(wl, 'userDirectoryFilesAddedOrChanged', k, list);
         }
         if (m.we && Object.keys(m.we).length) {
-          if (loaded) { if (wl && wl.applyUserProperties) call(wl.applyUserProperties, m.we); }
+          if (loaded) ask(wl, 'applyUserProperties', m.we);
           else Object.assign(cfg.we, m.we);
         }
         if (m.lively && Object.keys(m.lively).length) {
-          if (loaded) { for (const [k, v] of Object.entries(m.lively)) call(window.livelyPropertyListener, k, v); }
+          if (loaded) { for (const [k, v] of Object.entries(m.lively)) ask(window, 'livelyPropertyListener', k, v); }
           else Object.assign(cfg.lively, m.lively);
         }
       } else if (m.t === 'pause') {
@@ -221,11 +223,8 @@
         // The picture of the page's sleep lies above it. A little longer does no harm.
         if (!paused) nativeRaf(() => nativeRaf(() => nativeTimer(() => post({ t: 'awake' }), 80)));
         if (loaded) {
-          const wl = window.wallpaperPropertyListener;
-          if (wl && wl.setPaused) call(wl.setPaused, paused);
-          if (typeof window.livelyWallpaperPlaybackChanged === 'function') {
-            call(window.livelyWallpaperPlaybackChanged, JSON.stringify({ IsPaused: paused }));
-          }
+          ask(window.wallpaperPropertyListener, 'setPaused', paused);
+          ask(window, 'livelyWallpaperPlaybackChanged', JSON.stringify({ IsPaused: paused }));
         }
       }
     });
@@ -234,20 +233,12 @@
   addEventListener('load', () => {
     loaded = true;
     const wl = window.wallpaperPropertyListener;
-    if (wl) {
-      if (wl.applyGeneralProperties) call(wl.applyGeneralProperties, { fps: cfg.fps });
-      if (wl.applyUserProperties) call(wl.applyUserProperties, cfg.we);
-      if (wl.userDirectoryFilesAddedOrChanged) {
-        for (const [k, list] of Object.entries(folders)) if (list.length) call(wl.userDirectoryFilesAddedOrChanged, k, list);
-      }
-      if (paused && wl.setPaused) call(wl.setPaused, true);
-    }
-    if (typeof window.livelyPropertyListener === 'function') {
-      for (const [k, v] of Object.entries(cfg.lively)) call(window.livelyPropertyListener, k, v);
-    }
-    if (paused && typeof window.livelyWallpaperPlaybackChanged === 'function') {
-      call(window.livelyWallpaperPlaybackChanged, JSON.stringify({ IsPaused: true }));
-    }
+    ask(wl, 'applyGeneralProperties', { fps: cfg.fps });
+    ask(wl, 'applyUserProperties', cfg.we);
+    for (const [k, list] of Object.entries(folders)) if (list.length) ask(wl, 'userDirectoryFilesAddedOrChanged', k, list);
+    if (paused) ask(wl, 'setPaused', true);
+    for (const [k, v] of Object.entries(cfg.lively)) ask(window, 'livelyPropertyListener', k, v);
+    if (paused) ask(window, 'livelyWallpaperPlaybackChanged', JSON.stringify({ IsPaused: true }));
     syncWants();
     nativeRaf(() => nativeRaf(() => {
       let told = false;

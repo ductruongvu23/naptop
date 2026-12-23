@@ -2202,8 +2202,12 @@ fn build_props(
         state.we.insert(item.key.clone(), json!({ "value": value }));
         effective.insert(item.key.clone(), value);
     }
+    // Pages can depend on the order: Wallpaper Engine tells by name, Lively as the file has it.
+    state.we.sort_keys();
+    let mut lively: Vec<_> = lively_meta.iter().collect();
+    lively.sort_by_key(|(key, _)| source.items.iter().position(|i| i.key == **key));
 
-    for (key, meta) in lively_meta {
+    for (key, meta) in lively {
         let raw = adjust
             .set
             .get(key)
@@ -2616,6 +2620,8 @@ mod tests {
         );
 
         let initial = build_props(&source, &Adjust::default(), &meta);
+        assert!(initial.we.keys().eq(["bg", "mode", "speed"]));
+        assert!(initial.lively.keys().eq(["mode", "bg", "speed"]));
         assert_eq!(initial.lively["mode"], json!(1));
         assert_eq!(initial.lively["bg"], json!("images/sky.jpg"));
         assert_eq!(initial.lively["speed"], json!(5));
@@ -3170,8 +3176,10 @@ const check = () => {
   }
 };
 window.wallpaperPropertyListener = {
-  applyGeneralProperties(p) { state.fps = p.fps; check(); },
+  state,
+  applyGeneralProperties(p) { this.state.fps = p.fps; check(); },
   applyUserProperties(p) {
+    const state = this.state;
     if (!state.init && p.sw && p.sl && p.bg) {
       state.init = [p.sw.value, p.sl.value];
       fetch('file:///' + p.bg.value).then(r => { state.fileOk = r.status === 200; check(); });
@@ -3183,7 +3191,7 @@ window.wallpaperPropertyListener = {
       check();
     }
   },
-  setPaused(v) { state.paused.push(v); check(); },
+  setPaused(v) { this.state.paused.push(v); check(); },
 };
 window.wallpaperRegisterAudioListener(a => { if (a.length === 128 && a[0] > 0.4) { state.audio++; check(); } });
 window.wallpaperRegisterMediaPropertiesListener(m => { state.song = m.title; check(); });

@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn real_windows() {
+    fn real_windows_with_keys_pressed() {
         use std::collections::{BTreeSet, HashSet};
         use std::process::{Child, Command};
         use std::thread;
@@ -930,12 +930,12 @@ mod tests {
         }
 
         println!(
-            "real_windows finished in {:.2}s",
+            "real_windows_with_keys_pressed finished in {:.2}s",
             started.elapsed().as_secs_f64()
         );
         assert!(
             failures.is_empty(),
-            "real_windows failures:\n{}",
+            "real_windows_with_keys_pressed failures:\n{}",
             failures.join("\n")
         );
     }
