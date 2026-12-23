@@ -1332,7 +1332,9 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Call, HeadlessPlatform, Scratch, test_services, write_bmp_rgb};
+    use super::super::tests::{
+        Call, HeadlessPlatform, SUNSET, Scratch, landscape, test_services, write_bmp_rgb,
+    };
     use super::super::{ACTIVE_CTRL, Services, select_bundled_lang, wire};
     use super::*;
     use crate::settings::Settings;
@@ -1743,6 +1745,45 @@ mod tests {
             s.picture(&format!("create-{kind}-dark-900x600-vi"), 900, 600);
             assert_eq!(s.state().get_message(), "", "{kind}");
             s.state().invoke_remove();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card, run it alone"]
+    fn the_picture_of_the_guides() {
+        let s = Stage::new("create-guide");
+        for (lang, code) in [(Lang::Vi, "vi"), (Lang::En, "en")] {
+            s.ctrl.borrow_mut().lang = lang;
+            select_bundled_lang(lang);
+            s.ctrl.borrow().name_kinds();
+            let say = |vi: &'static str, en: &'static str| match lang {
+                Lang::Vi => vi,
+                Lang::En => en,
+            };
+            let folder = s.data.join("Wallpapers").join(code);
+            fs::create_dir_all(&folder).unwrap();
+            let sea = landscape((1280, 720), SUNSET.0, SUNSET.1, SUNSET.2, SUNSET.3);
+            write_bmp_rgb(&folder.join("sea.bmp"), 1280, 720, sea.as_slice());
+            let design = json!({
+                "naptop": 1,
+                "title": say("Hoàng hôn trên biển", "Sunset over the sea"),
+                "layers": [
+                    { "name": say("Biển", "Sea"), "type": "picture", "file": "sea.bmp" },
+                    { "name": say("Thanh nhạc", "Bars"), "type": "bars", "y": 88, "width": 70,
+                      "size": 16, "color": "#FFE3B8" },
+                    { "name": say("Ngày", "Date"), "type": "date", "y": 49, "size": 5 },
+                    { "name": say("Đồng hồ", "Clock"), "type": "clock", "y": 28, "size": 26,
+                      "react": [{ "to": "bass", "change": "size", "by": 10 }] },
+                ],
+            });
+            let design = Design::read(&design.to_string()).unwrap();
+            store(&folder, &design.text()).unwrap();
+            begin(&s.ctrl, &folder, design, false);
+            s.wait("the places of the layers", |w| w.view.places.len() == 4);
+            s.picture(&format!("readme-create-{code}"), 960, 700);
+            assert_eq!(s.state().get_message(), "");
+            s.key(Key::Escape);
+            s.rest(50);
         }
     }
 

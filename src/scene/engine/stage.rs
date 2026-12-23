@@ -813,7 +813,7 @@ mod tests {
             (
                 "function update() {\n  layer('a').color = 'red';\n}",
                 2,
-                "a colour like",
+                "a color like",
             ),
             (
                 "function update() {\n  layer('a').wide = 1;\n}",
@@ -844,6 +844,95 @@ mod tests {
         assert_eq!(s.troubles(), []);
         s.frame(&now, &to).unwrap();
         assert_eq!(value(&s, "a", "x"), json!(80));
+    }
+
+    #[test]
+    fn a_script_can_keep_a_layer_in_a_constant() {
+        let a = json!({ "name": "a", "type": "color", "color": "#FF0000", "size": 20 });
+        let script = "const a = layer('a');\nexport function update() {\n\
+            \x20 a.color = '#00FF00';\n  a.size = 50;\n}\n";
+        let text = design(json!([a]));
+        let files = [(native::FILE, &*text), ("script.js", script)];
+        let (mut s, to) = open(&folder("constant", &files), None);
+        // It did the same in its trial, which must not hide that the layer is still red.
+        s.frame(&at(0.), &to).unwrap();
+        assert_eq!(s.troubles(), []);
+        assert_eq!(value(&s, "a", "size"), json!(50));
+        assert_eq!(pixel(&s, &to, 160, 90), [0, 255, 0]);
+        // Also after a change in the app, for which it does not start again.
+        let mut more = a.clone();
+        more["x"] = json!(40);
+        assert!(s.design(&design(json!([more, { "name": "b", "type": "dial" }]))));
+        s.frame(&at(1.), &to).unwrap();
+        assert_eq!(value(&s, "a", "x"), json!(40));
+        assert_eq!(value(&s, "a", "size"), json!(50));
+        // One that is gone is missed.
+        assert!(s.design(&design(json!([{ "name": "b", "type": "dial" }]))));
+        s.frame(&at(2.), &to).unwrap();
+        let t = s.troubles();
+        assert_eq!((t.len(), t[0].line), (1, 3), "{t:?}");
+        assert!(t[0].text.contains("there is no layer \"a\""), "{t:?}");
+    }
+
+    #[test]
+    fn the_guides_name_everything_and_their_examples_work() {
+        for (text, examples) in native::guides() {
+            let known = |name: &str| {
+                let there = [format!("`{name}`"), format!("\"{name}\"")];
+                assert!(there.iter().any(|n| text.contains(n)), "{name} is missing");
+            };
+            for kind in native::KINDS {
+                known(kind);
+                for key in native::usual(kind).unwrap().keys() {
+                    known(key);
+                    native::choices(kind, key).iter().copied().for_each(known);
+                }
+            }
+            native::CAUSES.into_iter().for_each(known);
+            native::CHANGES.into_iter().for_each(known);
+
+            let of = |kind| examples.iter().filter(move |e| e.0 == kind).map(|e| e.1);
+            let json = || of("json").map(|e| serde_json::from_str::<Value>(e).unwrap());
+            let base = json().find(|v| v["naptop"] == 1).unwrap();
+            // What the layers say and how it looks after a while, with the mouse near a corner.
+            let run = |more: Option<Value>, script: &str, shader: &str| {
+                let mut all = base.clone();
+                all["layers"].as_array_mut().unwrap().extend(more);
+                let all = all.to_string();
+                let files = [
+                    (native::FILE, &*all),
+                    ("script.js", script),
+                    ("my.hlsl", shader),
+                ];
+                let (mut s, to) = open(&folder("guide", &files), None);
+                for i in 0..9 {
+                    let mouse = [0.9, 0.2];
+                    let now = at(f64::from(i));
+                    s.frame(&Input { mouse, ..now }, &to).unwrap();
+                }
+                assert_eq!(s.troubles(), [], "{script}{shader}");
+                let values = s.own.as_ref().unwrap().parts.iter();
+                let values: Vec<_> = values.map(|p| p.values.clone()).collect();
+                (values, gray(&s, &to))
+            };
+            let still = "export function update() {}";
+            let (values, picture) = run(None, still, "");
+            let mut count = [0; 3];
+            for layer in json().filter(|v| v["type"].is_string() && v["name"].is_string()) {
+                assert_ne!(run(Some(layer), still, "").1, picture);
+                count[0] += 1;
+            }
+            for script in of("js") {
+                assert_ne!(run(None, script, "").0, values, "{script}");
+                count[1] += 1;
+            }
+            for shader in of("hlsl") {
+                let layer = json!({ "name": "s", "type": "shader", "file": "my.hlsl" });
+                assert_ne!(run(Some(layer), still, shader).1, picture, "{shader}");
+                count[2] += 1;
+            }
+            assert_eq!(count, [1, 4, 3]);
+        }
     }
 
     #[test]

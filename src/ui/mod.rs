@@ -661,8 +661,24 @@ pub(super) mod tests {
     /// A made-up view: a sky of four colours, a sun or moon, and two rows of hills. With a `height`
     /// of 0 the hills are the sea.
     fn view(sky: [u32; 4], hills: [u32; 2], sun: [f32; 2], height: f32) -> Image {
+        Image::from_rgb8(landscape((270, 152), sky, hills, sun, height))
+    }
+
+    pub(super) const SUNSET: ([u32; 4], [u32; 2], [f32; 2], f32) = (
+        [0x1b2a49, 0x8e3b60, 0xf2784b, 0xffd08a],
+        [0x6b3a5e, 0x33244f],
+        [0.9, 0.6],
+        0.0,
+    );
+
+    pub(super) fn landscape(
+        (w, h): (u32, u32),
+        sky: [u32; 4],
+        hills: [u32; 2],
+        sun: [f32; 2],
+        height: f32,
+    ) -> SharedPixelBuffer<Rgb8Pixel> {
         type Rgb = [f32; 3];
-        let (w, h) = (270u32, 152u32);
         let rgb = |c: u32| -> Rgb { [16, 8, 0].map(|shift| (c >> shift & 0xff) as f32) };
         let mix = |a: Rgb, b: Rgb, t: f32| -> Rgb {
             std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0))
@@ -692,7 +708,7 @@ pub(super) mod tests {
             }
             *px = Rgb8Pixel::new(c[0] as u8, c[1] as u8, c[2] as u8);
         }
-        Image::from_rgb8(buf)
+        buf
     }
 
     #[test]
@@ -715,12 +731,7 @@ pub(super) mod tests {
         let win = SettingsWindow::new().expect("create SettingsWindow");
         let gone = [9.0, 9.0]; // no sun
         let pics = [
-            view(
-                [0x1b2a49, 0x8e3b60, 0xf2784b, 0xffd08a],
-                [0x6b3a5e, 0x33244f],
-                [0.9, 0.6],
-                0.0,
-            ),
+            view(SUNSET.0, SUNSET.1, SUNSET.2, SUNSET.3),
             view(
                 [0x5f7f92, 0x8fabb8, 0xc3d3d8, 0xeef2f0],
                 [0x8fa6ae, 0x4f6973],
@@ -1188,16 +1199,28 @@ pub(super) mod tests {
         let setup_add = |scheme: ColorScheme, lang: Lang, count: usize| {
             select_bundled_lang(lang);
             win.global::<Palette>().set_color_scheme(scheme);
-            let names = [
-                "Hoàng hôn trên biển",
-                "Sương trên núi",
-                "Đồng hồ trong mưa",
-                "Rừng xanh",
-                "Cực quang",
-                "Thành phố về đêm, có tên rất dài",
-                "Tuyết rơi",
-                "Sao băng",
-            ];
+            let names = match lang {
+                Lang::Vi => [
+                    "Hoàng hôn trên biển",
+                    "Sương trên núi",
+                    "Đồng hồ trong mưa",
+                    "Rừng xanh",
+                    "Cực quang",
+                    "Thành phố về đêm, có tên rất dài",
+                    "Tuyết rơi",
+                    "Sao băng",
+                ],
+                Lang::En => [
+                    "Sunset over the sea",
+                    "Mist on the mountains",
+                    "Clock in the rain",
+                    "Green forest",
+                    "Northern lights",
+                    "City at night, which has a long name",
+                    "Snowfall",
+                    "Shooting stars",
+                ],
+            };
             let problem = |p: Problem| -> SharedString { text::reason(&p, lang).short.into() };
             let tile = |i: usize| FoundTile {
                 name: names[i % names.len()].into(),
@@ -1241,14 +1264,18 @@ pub(super) mod tests {
             win.set_can_create(true);
             win.set_can_adjust(true);
             let state = win.global::<AdjustState>();
-            state.set_title("Đồng hồ trong mưa, bản có tên dài".into());
+            let say = |vi: &'static str, en: &'static str| match lang {
+                Lang::Vi => vi,
+                Lang::En => en,
+            };
+            state.set_title(say("Đồng hồ trong mưa, bản có tên dài", "Clock in the rain").into());
             state.set_message(SharedString::default());
             state.set_is_video(kind == 0);
             state.set_is_web(kind == 2);
             state.set_has_layers(kind == 3);
             state.set_has_code(kind == 3);
             state.set_back_name(if kind == 1 {
-                "mua-dem.mp4".into()
+                say("mua-dem.mp4", "rainy-night.mp4").into()
             } else {
                 "".into()
             });
@@ -1265,35 +1292,46 @@ pub(super) mod tests {
                 ..OptionRow::default()
             };
             let rows = vec![
-                row(OptionKind::Heading, "Đồng hồ"),
+                row(OptionKind::Heading, say("Đồng hồ", "Clock")),
                 OptionRow {
                     on: true,
-                    ..row(OptionKind::Switch, "Hiện giây")
+                    ..row(OptionKind::Switch, say("Hiện giây", "Show seconds"))
                 },
                 OptionRow {
                     number: 72.0,
                     text: "72".into(),
-                    ..row(OptionKind::Slider, "Cỡ chữ")
+                    ..row(OptionKind::Slider, say("Cỡ chữ", "Size"))
                 },
                 OptionRow {
-                    choices: adjust::choices(["24 giờ", "12 giờ"].into_iter()),
-                    ..row(OptionKind::List, "Kiểu giờ")
+                    choices: adjust::choices(
+                        [say("24 giờ", "24 hours"), say("12 giờ", "12 hours")].into_iter(),
+                    ),
+                    ..row(OptionKind::List, say("Kiểu giờ", "Format"))
                 },
                 OptionRow {
                     color: Color::from_rgb_u8(0x5c, 0xc8, 0xff),
-                    ..row(OptionKind::Color, "Màu chữ")
+                    ..row(OptionKind::Color, say("Màu chữ", "Color"))
                 },
                 OptionRow {
-                    text: "Xin chào".into(),
-                    ..row(OptionKind::Text, "Lời chào")
+                    text: say("Xin chào", "Hello").into(),
+                    ..row(OptionKind::Text, say("Lời chào", "Greeting"))
                 },
-                row(OptionKind::Note, "Để trống lời chào thì chỉ hiện giờ."),
+                row(
+                    OptionKind::Note,
+                    say(
+                        "Để trống lời chào thì chỉ hiện giờ.",
+                        "Leave the greeting empty to see only the time.",
+                    ),
+                ),
                 OptionRow {
                     on: true,
                     text: "la-cay.png".into(),
-                    ..row(OptionKind::File, "Ảnh lá rơi")
+                    ..row(OptionKind::File, say("Ảnh lá rơi", "Picture of the leaves"))
                 },
-                row(OptionKind::File, "Âm thanh nền của tác giả"),
+                row(
+                    OptionKind::File,
+                    say("Âm thanh nền của tác giả", "Sound of the author"),
+                ),
             ];
             let rows = if matches!(kind, 1 | 2) {
                 rows
@@ -1323,29 +1361,36 @@ pub(super) mod tests {
             .window()
             .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
 
-        // README pictures (kept as before)
+        // --- The pictures of the README ---
         let windows = view(
             [0x0a1f4d, 0x1c46b0, 0x4f8bf0, 0xbcd6ff],
             [0x2a5bd7, 0x0f2f86],
             gone,
             1.0,
         );
-        let en_names = [
-            "sunset-over-the-sea",
-            "mist-on-the-mountains",
-            "moon-over-the-hills",
-            "green-forest",
-            "northern-lights",
-        ];
         for (lang, code, error) in [(Lang::Vi, "vi", vi_err), (Lang::En, "en", en_err)] {
+            let names = match lang {
+                Lang::Vi => [
+                    "Hoàng hôn trên biển",
+                    "Sương trên núi",
+                    "Trăng trên đồi",
+                    "Rừng xanh",
+                    "Cực quang",
+                ],
+                Lang::En => [
+                    "Sunset over the sea",
+                    "Mist on the mountains",
+                    "Moon over the hills",
+                    "Green forest",
+                    "Northern lights",
+                ],
+            };
             let named = |missing: bool| -> ModelRc<Tile> {
                 let shown = make_tiles(lang, Some(0), false, missing);
                 let mut tiles: Vec<Tile> = shown.iter().take(6).collect();
                 tiles[0].picture = windows.clone();
-                if lang == Lang::En {
-                    for (tile, name) in tiles[1..].iter_mut().zip(en_names) {
-                        tile.name = name.into();
-                    }
+                for (tile, name) in tiles[1..].iter_mut().zip(names) {
+                    tile.name = name.into();
                 }
                 ModelRc::new(VecModel::from(tiles))
             };
@@ -1355,8 +1400,16 @@ pub(super) mod tests {
                 ("error", 440, named(true), error),
             ] {
                 setup_library(ColorScheme::Dark, lang, 2, 0, tiles, error, false, false);
+                win.set_can_create(true);
+                win.set_can_adjust(true);
                 render(&format!("readme-{name}-{code}"), 900, height);
             }
+            setup_add(ColorScheme::Dark, lang, 9);
+            render(&format!("readme-add-{code}"), 900, 600);
+            setup_adjust(ColorScheme::Dark, lang, 1, 0.0);
+            win.set_tiles(named(false));
+            win.global::<AdjustState>().set_title(names[0].into());
+            render(&format!("readme-adjust-{code}"), 900, 600);
         }
 
         // --- Keyboard navigation test: Library ---

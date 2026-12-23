@@ -1,4 +1,4 @@
 {
-  "color": { "type": "color", "text": "Colour", "value": "#5CC8FF" },
+  "color": { "type": "color", "text": "Color", "value": "#5CC8FF" },
   "size": { "type": "slider", "text": "Text size", "value": 18, "min": 5, "max": 40, "step": 1 }
 }

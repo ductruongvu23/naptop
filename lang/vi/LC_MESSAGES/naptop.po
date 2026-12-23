@@ -339,7 +339,7 @@ msgstr "Tuyết rơi trên nền trời đêm."
 msgid "Empty"
 msgstr "Nền trống"
 
-msgid "A single colour. You add the layers."
+msgid "A single color. You add the layers."
 msgstr "Chỉ có một màu nền, bạn tự thêm các lớp."
 
 msgid "Web page"

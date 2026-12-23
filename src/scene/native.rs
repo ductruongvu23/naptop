@@ -96,6 +96,20 @@ pub fn choices(kind: &str, key: &str) -> &'static [&'static str] {
     }
 }
 
+/// Both guides, each with its examples and the language that they are written in.
+#[cfg(test)]
+pub fn guides() -> [(&'static str, Vec<(&'static str, &'static str)>); 2] {
+    let guides = [
+        include_str!("../../docs/tu-tao-hinh-nen.md"),
+        include_str!("../../docs/make-a-wallpaper.md"),
+    ];
+    guides.map(|text| {
+        let fenced = text.split("\n```").skip(1).step_by(2);
+        let parts = fenced.filter_map(|e| e.split_once('\n'));
+        (text, parts.map(|(kind, e)| (kind.trim(), e)).collect())
+    })
+}
+
 /// Red, green and blue from 0 to 1 out of `#RRGGBB`.
 pub fn color(text: &str) -> Option<[f32; 3]> {
     let digits = text.strip_prefix('#').filter(|d| d.len() == 6)?;
@@ -174,7 +188,7 @@ impl Layer {
                 _ if key.starts_with("color") => (
                     v.as_str()
                         .is_some_and(|c| color(c).is_some() || (c.is_empty() && u == "")),
-                    "a colour like \"#FFC48A\"".into(),
+                    "a color like \"#FFC48A\"".into(),
                 ),
                 _ if !one_of.is_empty() => (
                     v.as_str().is_some_and(|v| one_of.contains(&v)),
@@ -735,7 +749,7 @@ mod tests {
             (
                 r#"{"name":"c","type":"clock","color":"red"}"#.into(),
                 3,
-                "a colour like",
+                "a color like",
             ),
             (
                 r#"{"name":"c","type":"clock","format":"13"}"#.into(),

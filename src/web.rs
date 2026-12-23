@@ -3358,6 +3358,97 @@ function livelyAudioListener(a) {
 
         #[test]
         #[ignore]
+        fn the_page_of_the_guides_works() {
+            use crate::scene::native;
+            use crate::text::Lang;
+            assert!(available());
+            let host = TestHost::new(320, 200);
+            let root = it_dir("guide");
+            let web = Web::new(root.join("data"));
+            for (i, (_, examples)) in native::guides().into_iter().enumerate() {
+                let folder = root.join(i.to_string());
+                native::page_template(&folder, "Guide", Lang::En).unwrap();
+                let of = |kind, part: &str| {
+                    let mut found = examples.iter().filter(|e| e.0 == kind);
+                    found.find(|e| e.1.contains(part)).unwrap().1
+                };
+                let options = of("json", r#""type": "color", "text""#);
+                std::fs::write(folder.join("index.html"), of("html", "")).unwrap();
+                std::fs::write(folder.join("LivelyProperties.json"), options).unwrap();
+                let source = crate::source::open(&folder.join("LivelyInfo.json"), Lang::En);
+                let source = source.unwrap();
+                assert_eq!(source.items.len(), 1);
+
+                let visual = host.new_visual();
+                let news: Rc<RefCell<Vec<News>>> = Default::default();
+                let n2 = Rc::clone(&news);
+                let page = web.open(
+                    Order {
+                        source,
+                        adjust: Adjust::default(),
+                        fps: 30,
+                        size: (320, 200),
+                        percent: 100,
+                        over_video: false,
+                    },
+                    host.hwnd,
+                    &visual,
+                    Box::new(move |ev| n2.borrow_mut().push(ev)),
+                );
+                let told = |what: News| {
+                    pump_until(Duration::from_secs(15), || news.borrow().contains(&what))
+                };
+                assert!(told(News::Shown), "{:?}", news.borrow());
+                assert!(
+                    told(News::Wants {
+                        sound: true,
+                        song: true
+                    }),
+                    "{:?}",
+                    news.borrow()
+                );
+                host.commit();
+                // How many pixels have the colour of the letters, and the colour of a corner.
+                let look = || {
+                    pump_until(Duration::from_millis(300), || false);
+                    let shot: Rc<RefCell<Option<Option<Vec<u8>>>>> = Default::default();
+                    let s2 = Rc::clone(&shot);
+                    page.picture(Box::new(move |png| *s2.borrow_mut() = Some(png)));
+                    pump_until(Duration::from_secs(5), || shot.borrow().is_some());
+                    let png = shot.take().flatten().expect("no picture");
+                    let (_, _, all) = decode_png_bgra(&png);
+                    let all = all.as_chunks::<4>().0;
+                    let white = all.iter().filter(|p| p[0] > 250 && p[2] > 250).count();
+                    (white, [all[0][2], all[0][1], all[0][0]])
+                };
+                let quiet = look();
+                assert_eq!(quiet.1, [0x12, 0x12, 0x2B]);
+                page.song(&Song {
+                    title: "A much longer title".into(),
+                    artist: "Someone".into(),
+                    album: String::new(),
+                    state: Playback::Playing,
+                    cover: Vec::new(),
+                });
+                let song = look();
+                assert!(song.0 > quiet.0 * 3 / 2, "{} {}", song.0, quiet.0);
+                page.sound(&[1.; 128]);
+                let mut adjust = Adjust::default();
+                adjust.set.insert("back".into(), json!("#204060"));
+                page.set(&adjust);
+                let loud = look();
+                assert!(loud.0 > song.0, "{} {}", loud.0, song.0);
+                assert_eq!(loud.1, [0x20, 0x40, 0x60]);
+                let wrong = |n: &News| matches!(n, News::Trouble(_));
+                assert!(!news.borrow().iter().any(wrong), "{:?}", news.borrow());
+                drop(page);
+            }
+            drop(web);
+            pump_until(Duration::from_millis(300), || false);
+        }
+
+        #[test]
+        #[ignore]
         fn webview_caps_rate_for_canvas_css_and_video() {
             assert!(available());
             let host = TestHost::new(320, 200);
