@@ -6,6 +6,7 @@ rust-version = "1.95"
 license = "MIT"
 
 [dependencies]
+flate2 = "1.1"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode"] }
 regex = "1.13"
 rquickjs = { version = "0.15", default-features = false, features = ["std"] }

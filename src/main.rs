@@ -21,6 +21,7 @@ mod ui;
 mod update;
 mod video;
 mod web;
+mod zip;
 
 #[allow(unsafe_code)]
 mod startup {
