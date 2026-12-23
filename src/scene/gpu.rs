@@ -312,6 +312,30 @@ impl Gpu {
         Ok(self.texture(&desc, Some(&px))?.1)
     }
 
+    /// A picture that looks right at any size, because it brings smaller versions of itself. Four
+    /// bytes for each pixel.
+    pub fn shrinking(&self, px: &[u8], size: (u32, u32)) -> Result<ID3D11ShaderResourceView> {
+        if (px.len() as u64) < u64::from(size.0) * u64::from(size.1) * 4 {
+            return Err(E_INVALIDARG.into());
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+            ..picture_desc(size, DXGI_FORMAT_R8G8B8A8_UNORM, 1)
+        };
+        let (texture, view) = self.texture(&desc, None)?;
+        // SAFETY: There are enough pixels for the largest version, and the call copies them.
+        unsafe {
+            let px = px.as_ptr().cast();
+            self.context
+                .UpdateSubresource(&texture, 0, None, px, size.0 * 4, 0);
+            self.context.GenerateMips(&view);
+        }
+        Ok(view)
+    }
+
     pub fn order(&self, points: &[u32]) -> Result<Order> {
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: size_of_val(points) as u32,

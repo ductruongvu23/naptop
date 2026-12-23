@@ -618,7 +618,7 @@ mod tests {
     fn files(list: &[(&'static str, &'static str)]) -> Files {
         let mut f = Files::new(Box::new(|_| None));
         for (name, text) in list {
-            f.build_in(name, text.as_bytes());
+            f.build_in(*name, text.as_bytes());
         }
         f
     }

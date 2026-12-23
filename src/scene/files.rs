@@ -19,7 +19,7 @@ const MAX_NAME: u32 = 4096;
 pub struct Files {
     ask: Ask,
     package: Option<Package>,
-    built_in: HashMap<&'static str, &'static [u8]>,
+    built_in: HashMap<String, &'static [u8]>,
 }
 
 struct Package {
@@ -117,8 +117,8 @@ impl Files {
     }
 
     /// Adds a file that comes with Naptop. It wins over one of the wallpaper with the same name.
-    pub fn build_in(&mut self, name: &'static str, content: &'static [u8]) {
-        self.built_in.insert(name, content);
+    pub fn build_in(&mut self, name: impl Into<String>, content: &'static [u8]) {
+        self.built_in.insert(name.into(), content);
     }
 
     /// Looks into this package first from now on. False when there is none, as with a wallpaper that

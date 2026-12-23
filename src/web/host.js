@@ -177,7 +177,12 @@
         if (now - lastAudio < 33) return;
         lastAudio = now;
         for (const f of audioFn) call(f, m.v);
-        call(window.livelyAudioListener, m.v);
+        if (typeof window.livelyAudioListener === 'function') {
+          // Lively's list is one row from low to high, not one for each side.
+          const both = Array.from({ length: 65 }, (_, i) => (m.v[Math.min(i, 63)] + m.v[Math.min(i, 63) + 64]) / 2);
+          const row = m.v.map((_, i) => (both[i >> 1] + both[(i + 1) >> 1]) / 2);
+          call(window.livelyAudioListener, row);
+        }
       } else if (m.t === 'song') {
         const s = m.v;
         curProps = { title: s.title, artist: s.artist, subTitle: '', albumTitle: s.album, albumArtist: '', genres: '', contentType: 'music' };

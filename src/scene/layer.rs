@@ -361,6 +361,15 @@ impl Layer {
                 }
             }
             "instance" => put(&mut self.instance, next(), value),
+            "material" => {
+                let key = next();
+                let own = self.material.iter_mut();
+                let particles = self.particles.iter_mut();
+                let of_particles = particles.flat_map(|p| p.materials.iter_mut().flatten());
+                for m in own.chain(of_particles) {
+                    put(&mut m.numbers, key, value.clone());
+                }
+            }
             "parent" => self.parent = value.as_i64(),
             "playing" => self.stopped = value == false,
             "emit" => {

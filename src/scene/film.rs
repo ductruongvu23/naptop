@@ -124,12 +124,31 @@ pub struct Film {
     pub started: Cell<bool>,
     w: u32,
     h: u32,
+    /// Its own width and height, and whether they are known yet.
+    pub full: [f32; 2],
+    known: bool,
+    display: (u32, u32),
+}
+
+/// As large as the display needs it to be covered, but no larger than it is.
+fn covering([w, h]: [f32; 2], display: (u32, u32)) -> (u32, u32) {
+    let (dw, dh) = (display.0 as f32, display.1 as f32);
+    let part = (dw / w).max(dh / h).min(1.);
+    let [w, h] = [w, h].map(|x| (x * part).round().max(2.) as u32);
+    (w, h)
 }
 
 impl Film {
-    /// Plays `len` bytes from `start` of a file in a loop, without sound, scaled to `w` × `h`.
-    pub fn open(gpu: &Gpu, (file, start, len): (File, u64, u64), w: u32, h: u32) -> Result<Film> {
-        let desc = picture_desc((w, h), DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+    /// Plays `len` bytes from `start` of a file in a loop, without sound, as large as the display
+    /// needs it. Finds out its size by itself when it is not given.
+    pub fn open(
+        gpu: &Gpu,
+        (file, start, len): (File, u64, u64),
+        size: Option<[f32; 2]>,
+        display: (u32, u32),
+    ) -> Result<Film> {
+        let room = size.map_or((2, 2), |s| covering(s, display));
+        let desc = picture_desc(room, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
         let (texture, view) = gpu.texture(&desc, None)?;
         let stream: IStream = Part {
             file,
@@ -166,6 +185,9 @@ impl Film {
                 started: Cell::new(false),
                 w: desc.Width,
                 h: desc.Height,
+                full: size.unwrap_or([display.0 as f32, display.1 as f32]),
+                known: size.is_some(),
+                display,
             };
             film.engine.SetMuted(true)?;
             film.engine.SetLoop(true)?;
@@ -192,8 +214,33 @@ impl Film {
         }
     }
 
+    /// Makes room for its pictures as soon as it knows how large they are.
+    fn measure(&mut self, gpu: &Gpu) -> Result<()> {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: Plain calls with pointers to locals.
+        unsafe {
+            if self.engine.GetReadyState() < 1 {
+                return Ok(());
+            }
+            self.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h))?;
+        }
+        if w == 0 || h == 0 {
+            return Err(MF_E_INVALIDMEDIATYPE.into());
+        }
+        self.full = [w as f32, h as f32];
+        let room = covering(self.full, self.display);
+        let desc = picture_desc(room, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+        (self.texture, self.view) = gpu.texture(&desc, None)?;
+        (self.w, self.h) = (desc.Width, desc.Height);
+        self.known = true;
+        Ok(())
+    }
+
     /// Takes over the picture of this moment. False when it is still the last one.
-    pub fn step(&self) -> Result<bool> {
+    pub fn step(&mut self, gpu: &Gpu) -> Result<bool> {
+        if !self.known {
+            self.measure(gpu)?;
+        }
         let all = RECT {
             left: 0,
             top: 0,
@@ -210,7 +257,7 @@ impl Film {
             }
             let tick = Interface::vtable(&self.engine).OnVideoStreamTick;
             let new = tick(self.engine.as_raw(), &mut time) == S_OK;
-            if !new || self.engine.GetReadyState() < 2 {
+            if !new || !self.known || self.engine.GetReadyState() < 2 {
                 return Ok(false);
             }
             self.engine

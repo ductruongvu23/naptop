@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>TITLE</title>
+<style>
+  body { margin: 0; height: 100vh; overflow: hidden; background: linear-gradient(#12122b, #3a2a5c); color: #fff; }
+  #clock { position: absolute; inset: 0; display: grid; place-items: center; font: 300 18vh "Segoe UI", sans-serif; }
+  #bars { position: absolute; left: 0; bottom: 0; width: 100%; height: 30%; }
+</style>
+<div id="clock"></div>
+<canvas id="bars"></canvas>
+<script>
+  // A web wallpaper is an ordinary HTML page. Save this file and the wallpaper loads it again.
+  const clock = document.getElementById("clock");
+  const bars = document.getElementById("bars");
+  let color = "#5CC8FF";
+  let sound = [];
+
+  // Naptop calls this when someone changes a setting. The settings are listed in LivelyProperties.json.
+  function livelyPropertyListener(name, value) {
+    if (name === "color") color = value;
+    if (name === "size") clock.style.fontSize = value + "vh";
+  }
+
+  // Naptop calls this while the PC plays sound, with 128 numbers from 0 to 1, from low to high.
+  function livelyAudioListener(levels) {
+    sound = levels;
+  }
+
+  function draw() {
+    requestAnimationFrame(draw);
+    const now = new Date().toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit" });
+    if (clock.textContent !== now) clock.textContent = now;
+
+    if (bars.width !== innerWidth) [bars.width, bars.height] = [innerWidth, Math.round(innerHeight * 0.3)];
+    const pen = bars.getContext("2d");
+    pen.clearRect(0, 0, bars.width, bars.height);
+    pen.fillStyle = color;
+    const wide = bars.width / 64;
+    for (let i = 0; i < 64; i++) {
+      const high = Math.max(2, (sound[i * 2] || 0) * bars.height);
+      pen.fillRect((i + 0.2) * wide, bars.height - high, wide * 0.6, high);
+    }
+  }
+  draw();
+</script>
+</html>

@@ -9,6 +9,7 @@ mod film;
 mod gpu;
 mod layer;
 mod math;
+pub mod native;
 mod pace;
 mod particle;
 mod plan;

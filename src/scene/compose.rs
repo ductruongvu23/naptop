@@ -4,6 +4,7 @@ use super::engine::{BACK, Scene};
 use super::gpu::{Blend, Draw, Input, Order, SLOTS, Target, Vertex, flat, hash};
 use super::layer::{Buffer, Effect, Layer, Material, Name, Particles, Pass, Size};
 use super::math::*;
+use super::native::spectrum as spread;
 use super::particle::{Look, System};
 use super::plan::{Plan, fresh};
 use super::shader::Program;
@@ -488,6 +489,24 @@ impl Scene {
             return matches!(n, 16 | 32 | 64).then(|| spectrum(side, n));
         }
         let (sw, sh) = (self.view.size.0 as f32, self.view.size.1 as f32);
+        if w.material.shader[1].starts_with("own:") {
+            // The names in own.hlsl.
+            match key {
+                "time" => return Some(vec![(self.time % LONGEST) as f32]),
+                "screen" => return Some(vec![sw, sh]),
+                "mouse" => {
+                    let (x, y) = (self.mouse[0] * 2. - 1., 1. - self.mouse[1] * 2.);
+                    let at = apply(&back(&w.screen)?, x, y);
+                    return Some(vec![at[0] / 2. + 0.5, 0.5 - at[1] / 2.]);
+                }
+                "sound" => {
+                    let mut all = spread(&self.levels, 64);
+                    all.truncate(64);
+                    return Some(all);
+                }
+                _ => {}
+            }
+        }
         let t = &w.tone;
         let color = t.color.map(|c| c * t.light);
         Some(match key {
@@ -684,6 +703,8 @@ impl Scene {
         on_screen: Option<Pixels>,
     ) -> Option<Draw> {
         let m = l.material.as_ref()?;
+        // It cuts out the picture itself, because it also has to know where the layer ends.
+        let cuts = &*m.shader[1] == "naptop_picture";
         let mut uv = ALL;
         let mut extra: &[(&'static str, i64)] = &[];
         if let Some(t) = &sh.text {
@@ -699,7 +720,7 @@ impl Scene {
                 uv = [f.x / w, f.y / h, (f.x + f.w) / w, (f.y + f.h) / h];
                 // The frame is cut out here, not by the shader.
                 extra = &[("SPRITESHEET", 0)];
-            } else if matches!(name, Name::Picked(key, _) if **key == *BACK) {
+            } else if cuts || matches!(name, Name::Picked(key, _) if **key == *BACK) {
                 let [from, to] = [p.size, sh.size].map(|s| (s[0] as u32, s[1] as u32));
                 let cut = cover_crop(from, to);
                 uv = [
@@ -709,6 +730,12 @@ impl Scene {
                     cut[3] * uv[3],
                 ];
             }
+        }
+        let cut = uv;
+        if cuts {
+            // Without its file there is nothing to see.
+            self.picture(m.pictures.first()?.as_ref()?)?;
+            uv = ALL;
         }
         let (vertices, order) = match &l.puppet {
             Some((p, order)) => {
@@ -750,7 +777,16 @@ impl Scene {
             place: if l.full { IDENTITY } else { sh.place },
             world: sh.world,
             screen: if l.full { IDENTITY } else { sh.square() },
-            more: &|key| (key == "naptop_Background").then(|| background.to_vec()),
+            more: &|key| match key {
+                "naptop_Background" => Some(background.to_vec()),
+                "naptop_Cut" => Some(cut.to_vec()),
+                "naptop_Size" => Some(sh.size.to_vec()),
+                "naptop_Levels" => {
+                    let steps = m.numbers.get("steps").map_or(64., |s| s.number(0., 64.));
+                    Some(spread(&self.levels, steps as usize))
+                }
+                _ => None,
+            },
             on_screen,
             ..Wish::new(m, &find)
         })
@@ -1127,15 +1163,19 @@ impl Scene {
             let Some(m) = p.materials.get(s.kind.number).and_then(Option::as_ref) else {
                 return;
             };
-            if let Some(d) = self.swarm(m, s, &world) {
+            if let Some(d) = self.swarm(l, m, s, &world) {
                 self.plan().paint(d, &screen, None);
             }
         });
     }
 
     /// All particles of one system in one draw.
-    fn swarm(&self, m: &Material, s: &System, world: &Matrix) -> Option<Draw> {
+    fn swarm(&self, l: &Layer, m: &Material, s: &System, world: &Matrix) -> Option<Draw> {
         let onto = multiply(world, &self.view.matrix);
+        // Wallpaper Engine's shaders for particles have no use for the colours of the layer.
+        let own = &*m.shader[1] == "naptop_flake";
+        let larger = m.numbers.get("size").filter(|_| own);
+        let larger = larger.map_or(1., |x| x.number(self.time, 1.));
         let picture = m.pictures.first().and_then(Option::as_ref);
         let picture = picture.and_then(|n| self.picture(n));
         let frames = picture.as_ref().map_or(0, |p| p.frames.len());
@@ -1155,11 +1195,11 @@ impl Scene {
                     ("SPRITESHEET", sheet),
                 ]);
                 numbers = [length, most, least, 0.];
-                self.sprites(s, &onto, world, frames, 1.2)
+                self.sprites(s, &onto, world, frames, 1.2, larger)
             }
             Look::Sprite => {
                 extra.extend([("THICKFORMAT", sheet), ("SPRITESHEET", sheet)]);
-                self.sprites(s, &onto, world, frames, 0.)
+                self.sprites(s, &onto, world, frames, 0., larger)
             }
         };
         if vertices.is_empty() {
@@ -1181,8 +1221,10 @@ impl Scene {
             more: &|key| match key {
                 "g_RenderVar0" => Some(numbers.to_vec()),
                 "g_RenderVar1" => Some(frame.clone().unwrap_or(vec![1.; 4])),
+                "naptop_Pixel" => Some(vec![1. / (stretch(world)[1] * self.view.scale[1])]),
                 _ => None,
             },
+            tone: if own { self.tone(l) } else { PLAIN },
             on_screen: Some([0, 0, self.view.size.0 as i32, self.view.size.1 as i32]),
             ..Wish::new(m, &|_, name| self.find(name))
         })
@@ -1196,6 +1238,7 @@ impl Scene {
         world: &Matrix,
         frames: usize,
         along: f32,
+        larger: f32,
     ) -> Vec<Vertex> {
         let (w, h) = (self.view.size.0 as f32, self.view.size.1 as f32);
         let grown = stretch(world);
@@ -1204,8 +1247,9 @@ impl Scene {
         for p in &s.list {
             let at = apply(onto, p.at[0], p.at[1]);
             let (x, y) = ((at[0] + 1.) / 2. * w, (1. - at[1]) / 2. * h);
-            let r = (p.size + along * p.speed[0].hypot(p.speed[1])) * grown;
-            if p.alpha <= 0.002 || x + r < 0. || y + r < 0. || x - r > w || y - r > h {
+            let r = (p.size + along * p.speed[0].hypot(p.speed[1])) * grown * larger;
+            let away = x + r < 0. || y + r < 0. || x - r > w || y - r > h;
+            if away || p.alpha <= 0.002 || !s.shows(p) {
                 continue;
             }
             let life = if s.kind.random_frame {

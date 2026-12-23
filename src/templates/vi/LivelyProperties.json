@@ -1,0 +1,4 @@
+{
+  "color": { "type": "color", "text": "Màu", "value": "#5CC8FF" },
+  "size": { "type": "slider", "text": "Cỡ chữ", "value": 18, "min": 5, "max": 40, "step": 1 }
+}

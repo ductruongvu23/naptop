@@ -3387,6 +3387,9 @@ function livelyPropertyListener(k, v) {
   got[k] = v;
   if (got.mode === 1 && got.bg === 'imgs/sky.jpg') console.error('LIVELY_PASS');
 }
+function livelyAudioListener(a) {
+  if (a.length === 128 && a[0] === 0.75 && a[1] === 0.375 && a[2] === 0 && a[127] === 0.5) console.error('LIVELY_HEARS');
+}
 </script>"#,
             )
             .unwrap();
@@ -3422,6 +3425,18 @@ function livelyPropertyListener(k, v) {
                         .any(|n| matches!(n, News::Trouble(m) if m.contains("LIVELY_PASS")))
                 }),
                 "Lively controls failed: {:?}",
+                lv_news.borrow()
+            );
+            let mut levels = [0.; 128];
+            (levels[0], levels[64], levels[127]) = (1., 0.5, 1.);
+            assert!(
+                pump_until(Duration::from_secs(5), || {
+                    lv_page.sound(&levels);
+                    let hears =
+                        |n: &News| matches!(n, News::Trouble(m) if m.contains("LIVELY_HEARS"));
+                    lv_news.borrow().iter().any(hears)
+                }),
+                "Lively sound failed: {:?}",
                 lv_news.borrow()
             );
 

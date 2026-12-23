@@ -768,6 +768,10 @@ struct Event {
 pub struct System {
     pub kind: Rc<Kind>,
     pub list: Vec<Particle>,
+    /// The part of them that is drawn, and how fast time goes for them. 1 except in wallpapers made in
+    /// Naptop, where both can change at any moment.
+    pub shown: f32,
+    pub pace: f32,
     owed: Vec<f32>,
     dice: Dice,
     time: f32,
@@ -796,6 +800,8 @@ impl System {
             owed: vec![0.; kind.emitters.len()],
             kind: kind.clone(),
             list: Vec::new(),
+            shown: 1.,
+            pace: 1.,
             dice,
             time: 0.,
             begun: false,
@@ -966,7 +972,18 @@ impl System {
                 self.owed[i] += self.kind.emitters[i].at_once;
             }
         }
-        self.pass(step, tuning, now);
+        self.pass(step * self.pace, tuning, now);
+    }
+
+    /// Draws only this part of the particles, always the same ones.
+    pub fn show(&mut self, part: f32) {
+        self.shown = part;
+        self.always.iter_mut().for_each(|s| s.show(part));
+    }
+
+    /// Whether this one belongs to the part that is drawn. Steps of the golden ratio spread evenly.
+    pub fn shows(&self, p: &Particle) -> bool {
+        self.shown >= 1. || (f64::from(p.number) * 0.618_033_988_75).fract() < f64::from(self.shown)
     }
 
     fn pass(&mut self, step: f32, tuning: &Tuning, now: &Now) {

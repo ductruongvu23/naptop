@@ -9,8 +9,10 @@ use std::borrow::Cow;
 use windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
-use windows_core::Result;
+use windows::Win32::System::Variant::VT_UI2;
+use windows_core::{Result, w};
 
 /// The largest side a card can hold.
 const MAX_SIDE: u32 = 16384;
@@ -294,7 +296,7 @@ fn show(
     }
     let mut format = head.format;
     if head.encoded {
-        let image = decode(wic, &px, limit).map_err(|e| e.message())?;
+        let image = decode(wic, &px, limit, false).map_err(|e| e.message())?;
         (w, h, format) = (image.w, image.h, 0);
         px = Cow::Owned(image.rgba);
     }
@@ -372,8 +374,62 @@ pub struct Image {
     pub full: (u32, u32),
 }
 
+/// How a photo has to be turned, as the camera wrote it down: 1 is upright.
+fn upright(frame: &IWICBitmapFrameDecode) -> u16 {
+    let mut v = PROPVARIANT::default();
+    // SAFETY: The value is a local, and only read as what it says it is.
+    unsafe {
+        let found = frame
+            .GetMetadataQueryReader()
+            .and_then(|r| r.GetMetadataByName(w!("System.Photo.Orientation"), &mut v));
+        let v = &v.Anonymous.Anonymous;
+        if found.is_ok() && v.vt == VT_UI2 {
+            v.Anonymous.uiVal
+        } else {
+            1
+        }
+    }
+}
+
+/// Turns a picture the right way up.
+fn turn(i: Image, how: u16) -> Image {
+    if !(2..=8).contains(&how) {
+        return i;
+    }
+    let sideways = how >= 5;
+    let (w, h) = if sideways { (i.h, i.w) } else { (i.w, i.h) };
+    let from = i.rgba.as_chunks::<4>().0;
+    let mut rgba = Vec::with_capacity(i.rgba.len());
+    for y in 0..h {
+        for x in 0..w {
+            let (rx, ry) = (w - 1 - x, h - 1 - y);
+            let (x, y) = match how {
+                2 => (rx, y),
+                3 => (rx, ry),
+                4 => (x, ry),
+                5 => (y, x),
+                6 => (y, rx),
+                7 => (ry, rx),
+                _ => (ry, x),
+            };
+            rgba.extend(from[(y * i.w + x) as usize]);
+        }
+    }
+    let full = match sideways {
+        true => (i.full.1, i.full.0),
+        false => i.full,
+    };
+    Image { rgba, w, h, full }
+}
+
 /// Opens a PNG, JPEG or another picture file, halved until no side is larger than `limit`.
-pub fn decode(wic: &IWICImagingFactory, bytes: &[u8], limit: u32) -> Result<Image> {
+/// `multiplied`: with its colours multiplied by its alpha.
+pub fn decode(
+    wic: &IWICImagingFactory,
+    bytes: &[u8],
+    limit: u32,
+    multiplied: bool,
+) -> Result<Image> {
     // SAFETY: The stream reads from `bytes`, which outlives everything made from it here.
     unsafe {
         let stream = wic.CreateStream()?;
@@ -384,6 +440,7 @@ pub fn decode(wic: &IWICImagingFactory, bytes: &[u8], limit: u32) -> Result<Imag
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
         let full = (w, h);
+        let how = upright(&frame);
         while w.max(h) > limit.clamp(1, MAX_SIDE) {
             (w, h) = ((w / 2).max(1), (h / 2).max(1));
         }
@@ -396,7 +453,11 @@ pub fn decode(wic: &IWICImagingFactory, bytes: &[u8], limit: u32) -> Result<Imag
         let rgba = wic.CreateFormatConverter()?;
         rgba.Initialize(
             &source,
-            &GUID_WICPixelFormat32bppRGBA,
+            if multiplied {
+                &GUID_WICPixelFormat32bppPRGBA
+            } else {
+                &GUID_WICPixelFormat32bppRGBA
+            },
             WICBitmapDitherTypeNone,
             None,
             0.,
@@ -404,12 +465,8 @@ pub fn decode(wic: &IWICImagingFactory, bytes: &[u8], limit: u32) -> Result<Imag
         )?;
         let mut px = vec![0; w as usize * h as usize * 4];
         rgba.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-        Ok(Image {
-            rgba: px,
-            w,
-            h,
-            full,
-        })
+        let rgba = px;
+        Ok(turn(Image { rgba, w, h, full }, how))
     }
 }
 

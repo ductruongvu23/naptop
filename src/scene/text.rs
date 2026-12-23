@@ -8,8 +8,9 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows::Win32::Graphics::Imaging::*;
-use windows_core::{HSTRING, Interface, Result, w};
+use windows_core::{BOOL, HSTRING, Interface, Result, w};
 use windows_numerics::Vector2;
 
 /// Empty pixels around a text, so that its edge is smooth when it is turned.
@@ -52,7 +53,27 @@ pub struct Drawn {
     pub size: [f32; 2],
 }
 
-type Family = (Option<IDWriteFontCollection>, HSTRING);
+/// A family as DirectWrite counts them, and which of its fonts is meant.
+#[derive(Clone)]
+struct Family {
+    fonts: Option<IDWriteFontCollection>,
+    name: HSTRING,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+    stretch: DWRITE_FONT_STRETCH,
+}
+
+impl Family {
+    fn plain(fonts: Option<IDWriteFontCollection>, name: impl Into<HSTRING>) -> Family {
+        Family {
+            fonts,
+            name: name.into(),
+            weight: DWRITE_FONT_WEIGHT_NORMAL,
+            style: DWRITE_FONT_STYLE_NORMAL,
+            stretch: DWRITE_FONT_STRETCH_NORMAL,
+        }
+    }
+}
 
 pub struct Fonts {
     write: IDWriteFactory5,
@@ -94,7 +115,47 @@ impl Fonts {
             let mut name = vec![0; names.GetStringLength(0)? as usize + 1];
             names.GetString(0, &mut name)?;
             name.pop();
-            Ok((Some(fonts.cast()?), HSTRING::from_wide(&name)))
+            Ok(Family::plain(
+                Some(fonts.cast()?),
+                HSTRING::from_wide(&name),
+            ))
+        }
+    }
+
+    /// One that is installed. Most programs call "Segoe UI Light" a family of its own, for DirectWrite
+    /// it is the light font of "Segoe UI".
+    fn installed(&self, name: &str) -> Result<Family> {
+        let family = Family::plain(None, name);
+        // SAFETY: Plain calls with pointers to locals. The name buffers have room for the zero.
+        unsafe {
+            let mut all = None;
+            self.write.GetSystemFontCollection(false, &mut all, false)?;
+            let (mut place, mut there) = (0, BOOL::default());
+            if let Some(all) = all {
+                all.FindFamilyName(&family.name, &mut place, &mut there)?;
+            }
+            if there.as_bool() {
+                return Ok(family);
+            }
+            let mut wanted = LOGFONTW::default();
+            let room = wanted.lfFaceName.len() - 1;
+            for (to, from) in wanted.lfFaceName[..room]
+                .iter_mut()
+                .zip(name.encode_utf16())
+            {
+                *to = from;
+            }
+            let font = self.write.GetGdiInterop()?.CreateFontFromLOGFONT(&wanted)?;
+            let names = font.GetFontFamily()?.GetFamilyNames()?;
+            let mut name = vec![0; names.GetStringLength(0)? as usize + 1];
+            names.GetString(0, &mut name)?;
+            name.pop();
+            Ok(Family {
+                weight: font.GetWeight(),
+                style: font.GetStyle(),
+                stretch: font.GetStretch(),
+                ..Family::plain(None, HSTRING::from_wide(&name))
+            })
         }
     }
 
@@ -102,16 +163,17 @@ impl Fonts {
         if let Some(f) = self.known.borrow().get(font) {
             return f.clone();
         }
-        let usual = || (None, HSTRING::from("Segoe UI"));
+        let usual = || Family::plain(None, "Segoe UI");
+        let installed = |name: &str| self.installed(name).unwrap_or_else(|_| usual());
         let family = if let Some(name) = font.strip_prefix("systemfont_") {
-            (None, HSTRING::from(name.replace('_', " ")))
+            installed(&name.replace('_', " "))
         } else if font.contains('.') {
             let file = files.read(font);
             file.and_then(|b| self.open(&b).ok()).unwrap_or_else(usual)
         } else if font.is_empty() {
             usual()
         } else {
-            (None, HSTRING::from(font))
+            installed(font)
         };
         self.known.borrow_mut().insert(font.into(), family.clone());
         family
@@ -119,18 +181,18 @@ impl Fonts {
 
     pub fn draw(&self, wic: &IWICImagingFactory, files: &Files, t: &Text) -> Result<Drawn> {
         let scale = t.scale.clamp(0.01, 100.);
-        let (fonts, name) = self.family(&t.font, files);
+        let family = self.family(&t.font, files);
         let text: Vec<u16> = t.text.encode_utf16().take(LONGEST).collect();
         let edge = EDGE * scale.max(1.);
         // SAFETY: Every pointer is to a local that outlives its call, and the pixels are copied into a
         // vector of exactly the size that is given.
         unsafe {
             let format = self.write.CreateTextFormat(
-                &name,
-                fonts.as_ref(),
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
+                &family.name,
+                family.fonts.as_ref(),
+                family.weight,
+                family.style,
+                family.stretch,
                 (t.height * scale).clamp(1., 2000.),
                 w!("en-us"),
             )?;

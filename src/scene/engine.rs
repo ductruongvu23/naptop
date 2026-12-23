@@ -1,5 +1,8 @@
 //! A scene that plays: its layers, its scripts, and what happens from one picture to the next.
 
+mod stage;
+
+use self::stage::Stage;
 use super::bloom::Glow;
 use super::compose::{Found, PLAIN, Studio, Tone, Use, Wish, quad};
 use super::files::Files;
@@ -7,16 +10,18 @@ use super::film::Film;
 use super::gpu::{Blend, Gpu, Target};
 use super::layer::{Layer, Material, Name, Notes, Piece, Reading, describe, timelines};
 use super::math::*;
+use super::native::{self, Date};
 use super::particle::Now;
 use super::script::{Mistake, Script};
 use super::setting::{Clock, Clocks, Setting, User};
-use super::shader::{Program, Switches, trouble};
+use super::shader::{Program, Source, Switches, trouble};
 use super::tex::{self, Frame, Picture};
 use super::text::Fonts;
 use super::value::list;
 use super::{Trouble, Wants};
 use crate::look::Fit;
 use crate::song::{Playback, Song};
+use crate::text::Lang;
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +56,8 @@ pub struct Start {
     pub display: (u32, u32),
     /// Samples for each pixel.
     pub smooth: u32,
+    /// For the names of days and months.
+    pub lang: Lang,
 }
 
 /// What happens around a scene at this moment.
@@ -60,6 +67,7 @@ pub struct Input<'a> {
     pub step: f64,
     /// 0 at midnight, 1 at the next one.
     pub day: f64,
+    pub date: Date,
     pub levels: &'a [f32; 128],
     /// 0 to 1 from the top left corner.
     pub mouse: [f32; 2],
@@ -119,6 +127,9 @@ pub struct Scene {
     clocks: Clocks,
     user: User,
     script: Option<Script>,
+    /// What a wallpaper made in Naptop has on top.
+    own: Option<Stage>,
+    own_day: (f64, Date),
     /// Layers whose scripts want to know about the mouse.
     cursor: Vec<i64>,
     /// Sizes of texts that scripts were not told yet.
@@ -159,6 +170,54 @@ pub struct Scene {
     pub frames: Cell<Option<Clock>>,
 }
 
+/// The shaders that come with Naptop.
+fn build_in(files: &mut Files) {
+    const FLAT: &str = include_str!("shaders/copy.vert");
+    for (name, vertex, pixel) in [
+        ("copy", FLAT, include_str!("shaders/copy.frag")),
+        ("blend", FLAT, include_str!("shaders/blend.frag")),
+        ("text", FLAT, include_str!("shaders/text.frag")),
+        ("clear", FLAT, include_str!("shaders/clear.frag")),
+        ("fill", FLAT, include_str!("shaders/fill.frag")),
+        ("picture", FLAT, include_str!("shaders/picture.frag")),
+        ("color", FLAT, include_str!("shaders/color.frag")),
+        ("bars", FLAT, include_str!("shaders/bars.frag")),
+        ("ring", FLAT, include_str!("shaders/ring.frag")),
+        ("dial", FLAT, include_str!("shaders/dial.frag")),
+        (
+            "flake",
+            include_str!("shaders/flake.vert"),
+            include_str!("shaders/flake.frag"),
+        ),
+    ] {
+        files.build_in(format!("shaders/naptop_{name}.vert"), vertex.as_bytes());
+        files.build_in(format!("shaders/naptop_{name}.frag"), pixel.as_bytes());
+    }
+    let shape = include_str!("shaders/shape.h");
+    files.build_in("shaders/naptop_shape.h", shape.as_bytes());
+    let rope = include_str!("shaders/rope.vert");
+    files.build_in("shaders/naptop_rope.vert", rope.as_bytes());
+}
+
+/// A shader that the author of the wallpaper wrote, with what it can use around it.
+fn own_shader(text: &str) -> Source {
+    let vertex = "cbuffer Numbers : register(b0) { float4x4 g_ModelViewProjectionMatrix; };\n\
+        struct Links { float4 at : SV_POSITION; float2 uv : TEXCOORD0; };\n\
+        struct Point { float3 at : POINT0; float2 uv : POINT1; };\n\
+        Links entry(Point p) { Links l; l.uv = p.uv;\n\
+        l.at = mul(float4(p.at, 1.0), g_ModelViewProjectionMatrix); return l; }\n";
+    let pixel = format!(
+        "{}#line 1 \"own\"\n{text}\n#line 1 \"naptop\"\n\
+         float4 entry(Links l) : SV_TARGET {{ float4 c = color(l.uv); return float4(c.rgb, c.a * g_Color4.a); }}\n",
+        include_str!("shaders/own.hlsl")
+    );
+    Source::plain(
+        vertex,
+        &pixel,
+        &[("float3", "a_Position"), ("float2", "a_TexCoord")],
+    )
+}
+
 fn broken(why: &str) -> Error {
     Error::new(ERROR_INVALID_DATA.to_hresult(), why)
 }
@@ -169,59 +228,10 @@ fn on_the_way(p: &Picture) -> bool {
 
 impl Scene {
     pub fn load(mut files: Files, start: &Start, gpu: Gpu) -> Result<Scene> {
-        for (name, text) in [
-            (
-                "shaders/naptop_copy.vert",
-                include_str!("shaders/copy.vert"),
-            ),
-            (
-                "shaders/naptop_copy.frag",
-                include_str!("shaders/copy.frag"),
-            ),
-            (
-                "shaders/naptop_blend.vert",
-                include_str!("shaders/copy.vert"),
-            ),
-            (
-                "shaders/naptop_blend.frag",
-                include_str!("shaders/blend.frag"),
-            ),
-            (
-                "shaders/naptop_text.vert",
-                include_str!("shaders/copy.vert"),
-            ),
-            (
-                "shaders/naptop_text.frag",
-                include_str!("shaders/text.frag"),
-            ),
-            (
-                "shaders/naptop_clear.vert",
-                include_str!("shaders/copy.vert"),
-            ),
-            (
-                "shaders/naptop_clear.frag",
-                include_str!("shaders/clear.frag"),
-            ),
-            (
-                "shaders/naptop_fill.vert",
-                include_str!("shaders/copy.vert"),
-            ),
-            (
-                "shaders/naptop_fill.frag",
-                include_str!("shaders/fill.frag"),
-            ),
-            (
-                "shaders/naptop_rope.vert",
-                include_str!("shaders/rope.vert"),
-            ),
-        ] {
-            files.build_in(name, text.as_bytes());
-        }
+        build_in(&mut files);
         if !files.has(&start.main) {
             return Err(ERROR_FILE_NOT_FOUND.into());
         }
-        let file = files.json(&start.main);
-        let mut file = file.ok_or_else(|| broken("the scene file is broken"))?;
         let white = gpu.picture(&[255; 4], (1, 1), DXGI_FORMAT_R8G8B8A8_UNORM, 4)?;
         let mut s = Scene {
             wic: tex::factory()?,
@@ -241,6 +251,8 @@ impl Scene {
             clocks: Clocks::default(),
             user: start.values.clone(),
             script: None,
+            own: None,
+            own_day: (0., Date::default()),
             cursor: Vec::new(),
             sizes: RefCell::default(),
             pictures: RefCell::default(),
@@ -268,6 +280,12 @@ impl Scene {
             skylight: [0.3; 3],
             frames: Cell::new(None),
         };
+        if start.main == native::FILE {
+            s.open_own(start)?;
+            return Ok(s);
+        }
+        let file = s.files.json(&start.main);
+        let mut file = file.ok_or_else(|| broken("the scene file is broken"))?;
         if let Some(path) = &start.back {
             s.user.insert(BACK.into(), json!(path));
         }
@@ -613,6 +631,9 @@ impl Scene {
                 let value = self.user.get(&**key).and_then(Value::as_str);
                 let own = match value.filter(|v| !v.is_empty()) {
                     Some(v) if song.is_none() => self.open_picked(v),
+                    _ if self.own.is_some() || key.starts_with("$") && song.is_none() => {
+                        return None;
+                    }
                     _ => return song.or_else(|| self.picture(old.as_deref()?)),
                 };
                 if own.is_err() {
@@ -641,8 +662,8 @@ impl Scene {
         let (head, _) = self.files.head(file, tex::HEAD).ok_or_else(missing)?;
         if let Some(v) = tex::video(&head) {
             let (at, start, _) = self.files.part(file).ok_or_else(missing)?;
-            let [w, h] = v.size.map(|x| x as f32);
-            return self.film((at, start + v.at, v.len), w, h);
+            let size = v.size.map(|x| x as f32);
+            return self.film((at, start + v.at, v.len), Some(size));
         }
         let bytes = self.files.read(file).ok_or_else(missing)?;
         if file.ends_with(".tex") {
@@ -658,34 +679,33 @@ impl Scene {
         let end = value.rsplit('.').next().unwrap_or("").to_lowercase();
         let (file, size) = self.files.picked(value).ok_or_else(missing)?;
         if VIDEOS.contains(&&*end) {
-            let (w, h) = self.display;
-            return self.film((file, 0, size), w as f32, h as f32);
+            return self.film((file, 0, size), None);
         }
         let bytes = Files::all(file, size).ok_or_else(missing)?;
         self.still(&bytes).map_err(|e| e.message())
     }
 
     fn still(&self, bytes: &[u8]) -> Result<Picture> {
-        let i = tex::decode(&self.wic, bytes, self.limit())?;
+        // In a wallpaper made in Naptop a large photo can be shown small.
+        let own = self.own.is_some();
+        let i = tex::decode(&self.wic, bytes, self.limit(), own)?;
         let size = (i.w, i.h);
-        let view = self
-            .gpu
-            .picture(&i.rgba, size, DXGI_FORMAT_R8G8B8A8_UNORM, i.w * 4)?;
+        let view = if own {
+            self.gpu.shrinking(&i.rgba, size)?
+        } else {
+            self.gpu
+                .picture(&i.rgba, size, DXGI_FORMAT_R8G8B8A8_UNORM, i.w * 4)?
+        };
         Ok(Picture::plain(view, i.full.0 as f32, i.full.1 as f32))
     }
 
-    /// A video as large as the display needs it.
     fn film(
         &self,
         from: (std::fs::File, u64, u64),
-        w: f32,
-        h: f32,
+        size: Option<[f32; 2]>,
     ) -> std::result::Result<Picture, String> {
-        let (dw, dh) = (self.display.0 as f32, self.display.1 as f32);
-        let part = (dw / w).max(dh / h).min(1.);
-        let size = [w, h].map(|x| (x * part).round().max(2.) as u32);
-        let film = Film::open(&self.gpu, from, size[0], size[1]).map_err(|e| e.message())?;
-        let mut p = Picture::plain(film.view.clone(), w, h);
+        let film = Film::open(&self.gpu, from, size, self.display).map_err(|e| e.message())?;
+        let mut p = Picture::plain(film.view.clone(), film.full[0], film.full[1]);
         p.film = Some(film);
         Ok(p)
     }
@@ -698,17 +718,39 @@ impl Scene {
     ) -> Option<Rc<Program>> {
         let pair = [&*shader[0], &*shader[1]];
         let have = |slot| have >> slot & 1 == 1;
-        match Program::translated(&self.gpu.device, &self.files, pair, switches, &have) {
+        let own = pair[1].strip_prefix(stage::OWN);
+        let own = own.and_then(|n| Some(n.split_once(':')?.1));
+        let made = match own {
+            Some(file) => {
+                let source = own_shader(&self.files.text(file).unwrap_or_default());
+                Program::new(&self.gpu.device, source, ["naptop", "own"])
+            }
+            None => Program::translated(&self.gpu.device, &self.files, pair, switches, &have),
+        };
+        match made {
             Ok(p) => {
                 let mut wants = self.wants.get();
-                wants.sound |= p.asks("g_AudioSpectrum");
-                wants.mouse |= p.asks("g_Pointer") || p.asks("g_Parallax");
+                let asks = |names: &[&str]| names.iter().any(|n| p.asks(n));
+                wants.sound |= asks(&["g_AudioSpectrum", "naptop_Levels"]);
+                wants.mouse |= asks(&["g_Pointer", "g_Parallax"]);
+                if own.is_some() {
+                    wants.sound |= p.asks("sound");
+                    wants.mouse |= p.asks("mouse");
+                }
                 self.wants.set(wants);
                 Some(Rc::new(p))
             }
             Err(e) => {
-                self.notes
-                    .push(trouble(&format!("shaders/{}", shader[1]), &e));
+                self.notes.push(match own {
+                    // What Naptop put around it is right, so the function must be missing.
+                    Some(file) if e.contains("naptop(") => Trouble {
+                        file: file.into(),
+                        line: 0,
+                        text: "there has to be a function float4 color(float2 uv)".into(),
+                    },
+                    Some(file) => trouble(file, &e),
+                    None => trouble(&format!("shaders/{}", shader[1]), &e),
+                });
                 None
             }
         }
@@ -847,11 +889,18 @@ impl Scene {
             l.world.set(None);
         }
         self.run_scripts();
+        self.act(now);
         self.move_particles();
-        for p in self.pictures.borrow().values().flatten() {
-            let Some(f) = &p.film else { continue };
-            match f.step() {
-                Ok(true) => self.studio.plan.borrow_mut().renew(&f.view),
+        let mut pictures = self.pictures.borrow_mut();
+        // Nobody else holds a picture between two frames.
+        for p in pictures.values_mut().flatten().filter_map(Rc::get_mut) {
+            let Some(f) = &mut p.film else { continue };
+            match f.step(&self.gpu) {
+                Ok(true) => {
+                    p.views[0].clone_from(&f.view);
+                    (p.size, p.stored) = (f.full, f.full);
+                    self.studio.plan.borrow_mut().renew(&f.view);
+                }
                 Ok(false) => {}
                 Err(e) => self.notes.add("video", e.message()),
             }
@@ -1054,7 +1103,7 @@ impl Scene {
 
     pub fn song(&mut self, song: &Song) {
         let mut colors = [[0.; 3], [0.; 3], [0.; 3], [1.; 3], [1.; 3]];
-        if let Ok(small) = tex::decode(&self.wic, &song.cover, 64) {
+        if let Ok(small) = tex::decode(&self.wic, &song.cover, 64, false) {
             colors = palette(&small.rgba);
         }
         if song.cover != self.cover {
@@ -1064,6 +1113,9 @@ impl Scene {
             self.covers[1] = old;
             let own = |n: &Name| matches!(n, Name::Picked(k, _) if k.starts_with("$media"));
             self.pictures.borrow_mut().retain(|n, _| !own(n));
+        }
+        if let Some(own) = &mut self.own {
+            own.song(song);
         }
         if let Some(script) = self.script.take() {
             let state = match song.state {
@@ -1127,7 +1179,7 @@ mod tests {
     use std::time::{Duration, Instant};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-    fn com() {
+    pub(super) fn com() {
         #[allow(unsafe_code)]
         // SAFETY: Each test thread starts COM once for itself.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -1223,7 +1275,7 @@ mod tests {
         folder
     }
 
-    fn start(size: (u32, u32), smooth: u32) -> Start {
+    pub(super) fn start(size: (u32, u32), smooth: u32) -> Start {
         Start {
             main: "scene.json".into(),
             values: User::new(),
@@ -1233,10 +1285,11 @@ mod tests {
             size,
             display: size,
             smooth,
+            lang: Lang::Vi,
         }
     }
 
-    fn load(folder: PathBuf, start: &Start) -> (Scene, Rc<Target>) {
+    pub(super) fn load(folder: PathBuf, start: &Start) -> (Scene, Rc<Target>) {
         com();
         let gpu = Gpu::new(Card::Software).unwrap();
         let scene = Scene::load(Files::new(from_folders(vec![folder])), start, gpu).unwrap();
@@ -1244,16 +1297,17 @@ mod tests {
         (scene, to)
     }
 
-    fn target(scene: &Scene, (w, h): (u32, u32)) -> Rc<Target> {
+    pub(super) fn target(scene: &Scene, (w, h): (u32, u32)) -> Rc<Target> {
         let to = scene.gpu.target(w, h, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
         Rc::new(to.unwrap())
     }
 
-    fn at(time: f64) -> Input<'static> {
+    pub(super) fn at(time: f64) -> Input<'static> {
         Input {
             time,
             step: 0.1,
             day: 0.5,
+            date: Date::default(),
             levels: &[0.5; 128],
             mouse: [0.5; 2],
             down: false,
@@ -1261,7 +1315,7 @@ mod tests {
     }
 
     /// Red, green and blue of a pixel.
-    fn pixel(scene: &Scene, to: &Target, x: u32, y: u32) -> [u8; 3] {
+    pub(super) fn pixel(scene: &Scene, to: &Target, x: u32, y: u32) -> [u8; 3] {
         let all = scene.gpu.read(&to.texture).unwrap();
         let i = ((y * to.w + x) * 4) as usize;
         [all[i + 2], all[i + 1], all[i]]
@@ -1356,7 +1410,7 @@ mod tests {
         assert!(s.troubles().is_empty(), "{:?}", s.troubles());
     }
 
-    fn bmp(path: &Path, bgra: &[u8], w: u32, h: u32) {
+    pub(super) fn bmp(path: &Path, bgra: &[u8], w: u32, h: u32) {
         let mut b = b"BM".to_vec();
         for x in [
             54 + bgra.len() as u32,
@@ -1389,11 +1443,14 @@ mod tests {
             number("NAPTOP_W", 1920.) as u32,
             number("NAPTOP_H", 1200.) as u32,
         );
-        let assets = PathBuf::from(var("NAPTOP_ASSETS").unwrap());
+        let assets = PathBuf::from(var("NAPTOP_ASSETS").unwrap_or_default());
         for line in list.lines() {
             let parts: Vec<&str> = line.split('|').collect();
             let folder = PathBuf::from(parts[0]);
             let read = |f: &Path| -> Value {
+                if f.join(native::FILE).exists() {
+                    return json!({ "file": native::FILE });
+                }
                 let text = std::fs::read_to_string(f.join("project.json")).unwrap();
                 super::super::files::read_json(text.trim_start_matches('\u{feff}')).unwrap()
             };
@@ -1468,6 +1525,7 @@ mod tests {
                     time,
                     step,
                     day: 0.4,
+                    date: Date::default(),
                     levels: &levels,
                     mouse: [0, 1].map(|i| way[i] + way[i + 2] * time as f32),
                     down: false,
