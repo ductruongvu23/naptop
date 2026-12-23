@@ -1,0 +1,756 @@
+import { AboutSlint, Button, ComboBox, Palette, ProgressIndicator, ScrollView, Slider, Switch } from "std-widgets.slint";
+import { BackButton, LinkButton, SegmentButton, SettingsCard, UpdateStatus } from "parts.slint";
+
+export component SettingsPage inherits FocusScope {
+    in property <bool> is-dark;
+
+    // General
+    in-out property <bool> autostart;
+    in-out property <int> language-index;
+
+    // When to pause
+    in-out property <int> fullscreen-index;
+    in-out property <int> battery-index;
+
+    // Graphics
+    in-out property <int> level-index;
+    in-out property <int> fps-index;
+    in-out property <int> size-index;
+    in-out property <int> smooth-index;
+
+    // Sound
+    in-out property <bool> sound;
+    in-out property <float> sensitivity;
+
+    // Updates
+    in property <string> current-version;
+    in-out property <bool> update-check;
+    in property <UpdateStatus> update-status;
+    in property <string> update-version;
+    in property <int> download-percent;
+
+    // Scroll position (accessible for screenshot tests)
+    in-out property <length> scroll-y <=> scroll.content-y;
+
+    callback back();
+    callback toggle-autostart(bool);
+    callback set-language(int);
+    callback set-fullscreen(int);
+    callback set-battery(int);
+    callback set-level(int);
+    callback set-fps(int);
+    callback set-size(int);
+    callback set-smooth(int);
+    callback toggle-sound(bool);
+    callback set-sensitivity(int);
+    callback toggle-update-check(bool);
+    callback check-updates();
+    callback install-update();
+    callback cancel-update();
+    callback open-github();
+    callback open-mit-license();
+    callback open-third-party-licenses();
+
+    private property <int> focus-level: -1;
+    private property <int> focus-level-seq: 0;
+    private property <color> muted-color: root.is-dark ? #FFFFFFA0 : #00000099;
+
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+
+    init => {
+        self.focus();
+    }
+
+    function move-level-focus(from: int, delta: int) {
+        let next = from + delta;
+        if (next >= 0 && next < 5) {
+            root.focus-level = next;
+            root.focus-level-seq += 1;
+        }
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            root.back();
+            return accept;
+        }
+        return reject;
+    }
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 14px;
+
+        // Header
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            alignment: start;
+
+            BackButton {
+                label: @tr("Back");
+                is-dark: root.is-dark;
+                clicked => {
+                    root.back();
+                }
+            }
+
+            Text {
+                text: @tr("Settings");
+                font-size: 20px;
+                font-weight: 600;
+                color: Palette.foreground;
+                vertical-alignment: center;
+            }
+        }
+
+        // Scrollable cards area
+        scroll := ScrollView {
+            private property <length> inner-w: max(300px, self.visible-width - 14px);
+            private property <bool> wide: inner-w >= 680px;
+
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: cards-col.preferred-height + 8px;
+
+            cards-col := VerticalLayout {
+                x: 2px;
+                y: 2px;
+                width: scroll.inner-w;
+                spacing: 12px;
+
+                // Row 1: General + When to pause
+                row1 := Rectangle {
+                    private property <length> col-w: scroll.wide ? (parent.width - 12px) / 2 : parent.width;
+                    private property <length> h-left: general-card.preferred-height;
+                    private property <length> h-right: pause-card.preferred-height;
+                    private property <length> row-h: max(h-left, h-right);
+                    height: scroll.wide ? row-h : h-left + 12px + h-right;
+
+                    general-card := SettingsCard {
+                        x: 0px;
+                        y: 0px;
+                        width: row1.col-w;
+                        height: scroll.wide ? row1.row-h : self.preferred-height;
+                        is-dark: root.is-dark;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            Text {
+                                text: @tr("General");
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: Palette.foreground;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("Start with Windows");
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+
+                                    Switch {
+                                        checked <=> root.autostart;
+                                        accessible-label: @tr("Start with Windows");
+                                        toggled => {
+                                            root.toggle-autostart(self.checked);
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("Language");
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                }
+
+                                ComboBox {
+                                    width: 190px;
+                                    horizontal-stretch: 0;
+                                    model: [@tr("Follow Windows"), "Tiếng Việt", "English"];
+                                    current-index <=> root.language-index;
+                                    accessible-label: @tr("Language");
+                                    selected(_) => {
+                                        root.set-language(self.current-index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    pause-card := SettingsCard {
+                        x: scroll.wide ? row1.col-w + 12px : 0px;
+                        y: scroll.wide ? 0px : row1.h-left + 12px;
+                        width: row1.col-w;
+                        height: scroll.wide ? row1.row-h : self.preferred-height;
+                        is-dark: root.is-dark;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            Text {
+                                text: @tr("When to pause");
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: Palette.foreground;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("Full-screen app");
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                ComboBox {
+                                    width: 215px;
+                                    horizontal-stretch: 0;
+                                    model: [@tr("Pause all displays"), @tr("Only that display")];
+                                    current-index <=> root.fullscreen-index;
+                                    accessible-label: @tr("Full-screen app");
+                                    selected(_) => {
+                                        root.set-fullscreen(self.current-index);
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("On battery");
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                ComboBox {
+                                    width: 215px;
+                                    horizontal-stretch: 0;
+                                    model: [@tr("Keep running"), @tr("Pause in Battery Saver"), @tr("Always pause")];
+                                    current-index <=> root.battery-index;
+                                    accessible-label: @tr("On battery");
+                                    selected(_) => {
+                                        root.set-battery(self.current-index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Row 2: Graphics (full width)
+                SettingsCard {
+                    is-dark: root.is-dark;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        gfx-top := Rectangle {
+                            private property <length> h-head: gfx-head.preferred-height;
+                            private property <length> h-seg: gfx-seg.height;
+                            height: scroll.wide ? max(h-head, h-seg) : h-head + 10px + h-seg;
+
+                            gfx-head := VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: scroll.wide ? max(160px, gfx-top.width - gfx-seg.preferred-width - 12px) : gfx-top.width;
+                                height: gfx-top.h-head;
+                                alignment: start;
+                                spacing: 2px;
+
+                                Text {
+                                    text: @tr("Graphics");
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                }
+
+                                Text {
+                                    text: @tr("For effect and web wallpapers. Videos stay as they are.");
+                                    font-size: 12px;
+                                    color: root.muted-color;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            gfx-seg := Rectangle {
+                                x: scroll.wide ? gfx-top.width - self.preferred-width : 0px;
+                                y: scroll.wide ? (gfx-top.height - self.height) / 2 : gfx-top.h-head + 10px;
+                                width: self.preferred-width;
+                                height: 32px;
+                                border-radius: 5px;
+                                background: Palette.control-background;
+                                border-width: 1px;
+                                border-color: root.is-dark ? #FFFFFF1A : #00000018;
+
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+
+                                    for lbl[idx] in [@tr("Saving"), @tr("Balanced"), @tr("Nice"), @tr("Max"), @tr("Custom")]: SegmentButton {
+                                        label: lbl;
+                                        selected: root.level-index == idx;
+                                        is-dark: root.is-dark;
+                                        index: idx;
+                                        focus-target: root.focus-level;
+                                        focus-seq: root.focus-level-seq;
+                                        clicked => {
+                                            root.set-level(idx);
+                                        }
+                                        move-focus(delta) => {
+                                            root.move-level-focus(idx, delta);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Explanation sentence for the chosen level
+                        Text {
+                            text: root.level-index == 0 ? @tr("Lightest, good for laptops on battery.") : (root.level-index == 1 ? @tr("Sharp and steady. Lowers resolution on weaker graphics cards to avoid lag.") : (root.level-index == 2 ? @tr("Smoother and sharper, best with a dedicated graphics card.") : (root.level-index == 3 ? @tr("Smoothest and uses the most power, best with a dedicated graphics card.") : @tr("Uses the choices below."))));
+                            font-size: 13px;
+                            color: Palette.foreground;
+                            wrap: word-wrap;
+                        }
+
+                        // Three lists: Frame rate, Resolution, Anti-aliasing
+                        gfx-lists := Rectangle {
+                            private property <bool> three-cols: gfx-lists.width >= 760px;
+                            private property <length> avail: max(0px, gfx-lists.width - 24px);
+                            private property <length> w1: three-cols ? avail * 0.34 : gfx-lists.width;
+                            private property <length> w2: three-cols ? avail * 0.31 : gfx-lists.width;
+                            private property <length> w3: three-cols ? avail - w1 - w2 : gfx-lists.width;
+                            private property <length> row-h: 32px;
+                            height: three-cols ? row-h : row-h * 3 + 16px;
+
+                            HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: gfx-lists.w1;
+                                height: gfx-lists.row-h;
+                                spacing: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("Frame rate");
+                                    font-size: 13px;
+                                    color: root.muted-color;
+                                    vertical-alignment: center;
+                                }
+
+                                ComboBox {
+                                    horizontal-stretch: 0;
+                                    width: gfx-lists.three-cols ? 160px : 215px;
+                                    model: [@tr("15 fps"), @tr("24 fps"), @tr("30 fps"), @tr("60 fps"), @tr("Match display")];
+                                    current-index <=> root.fps-index;
+                                    accessible-label: @tr("Frame rate");
+                                    selected(_) => {
+                                        root.set-fps(self.current-index);
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                x: gfx-lists.three-cols ? gfx-lists.w1 + 12px : 0px;
+                                y: gfx-lists.three-cols ? 0px : gfx-lists.row-h + 8px;
+                                width: gfx-lists.w2;
+                                height: gfx-lists.row-h;
+                                spacing: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("Resolution");
+                                    font-size: 13px;
+                                    color: root.muted-color;
+                                    vertical-alignment: center;
+                                }
+
+                                ComboBox {
+                                    horizontal-stretch: 0;
+                                    width: gfx-lists.three-cols ? 160px : 215px;
+                                    model: ["100%", "75%", "50%"];
+                                    current-index <=> root.size-index;
+                                    accessible-label: @tr("Resolution");
+                                    selected(_) => {
+                                        root.set-size(self.current-index);
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                x: gfx-lists.three-cols ? gfx-lists.w1 + gfx-lists.w2 + 24px : 0px;
+                                y: gfx-lists.three-cols ? 0px : (gfx-lists.row-h + 8px) * 2;
+                                width: gfx-lists.w3;
+                                height: gfx-lists.row-h;
+                                spacing: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("Anti-aliasing");
+                                    font-size: 13px;
+                                    color: root.muted-color;
+                                    vertical-alignment: center;
+                                }
+
+                                ComboBox {
+                                    horizontal-stretch: 0;
+                                    width: gfx-lists.three-cols ? 160px : 215px;
+                                    model: [@tr("Off"), "2x", "4x"];
+                                    current-index <=> root.smooth-index;
+                                    accessible-label: @tr("Anti-aliasing");
+                                    selected(_) => {
+                                        root.set-smooth(self.current-index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Row 3: Sound (left) + Updates & About (right)
+                row3 := Rectangle {
+                    private property <length> col-w: scroll.wide ? (parent.width - 12px) / 2 : parent.width;
+                    private property <length> h-sound: sound-card.preferred-height;
+                    private property <length> h-updates: updates-card.preferred-height;
+                    private property <length> h-about: about-card.preferred-height;
+                    private property <length> h-right: h-updates + 12px + h-about;
+                    height: scroll.wide ? max(h-sound, h-right) : h-sound + 12px + h-right;
+
+                    sound-card := SettingsCard {
+                        x: 0px;
+                        y: 0px;
+                        width: row3.col-w;
+                        height: scroll.wide ? max(row3.h-sound, row3.h-right) : self.preferred-height;
+                        is-dark: root.is-dark;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 14px;
+                            alignment: start;
+
+                            Text {
+                                text: @tr("Sound");
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: Palette.foreground;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("React to audio");
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+
+                                    Switch {
+                                        checked <=> root.sound;
+                                        accessible-label: @tr("React to audio");
+                                        toggled => {
+                                            root.toggle-sound(self.checked);
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                Text {
+                                    text: @tr("Sensitivity");
+                                    font-size: 13px;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+
+                                    sens-slider := Slider {
+                                        x: 2px;
+                                        y: (parent.height - self.height) / 2;
+                                        width: parent.width - 4px;
+                                        minimum: 25;
+                                        maximum: 200;
+                                        step: 5;
+                                        enabled: root.sound;
+                                        value <=> root.sensitivity;
+                                        accessible-label: @tr("Sensitivity");
+                                        changed(v) => {
+                                            root.set-sensitivity(round(v));
+                                        }
+                                    }
+
+                                    if sens-slider.has-focus: Rectangle {
+                                        border-radius: 4px;
+                                        border-width: 2px;
+                                        border-color: Palette.foreground;
+                                    }
+                                }
+
+                                Text {
+                                    width: 40px;
+                                    text: round(root.sensitivity) + "%";
+                                    font-size: 13px;
+                                    color: root.muted-color;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+                    }
+
+                    updates-card := SettingsCard {
+                        x: scroll.wide ? row3.col-w + 12px : 0px;
+                        y: scroll.wide ? 0px : row3.h-sound + 12px;
+                        width: row3.col-w;
+                        height: self.preferred-height;
+                        is-dark: root.is-dark;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: @tr("Updates");
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                }
+
+                                Text {
+                                    text: "Naptop " + root.current-version;
+                                    font-size: 12px;
+                                    color: root.muted-color;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: stretch;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: @tr("Check for updates automatically");
+                                        font-size: 13px;
+                                        color: Palette.foreground;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: @tr("Asks GitHub once a day");
+                                        font-size: 12px;
+                                        color: root.muted-color;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+
+                                    Switch {
+                                        checked <=> root.update-check;
+                                        accessible-label: @tr("Check for updates automatically");
+                                        toggled => {
+                                            root.toggle-update-check(self.checked);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.update-status != UpdateStatus.downloading: HorizontalLayout {
+                                spacing: 10px;
+                                alignment: stretch;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.update-status == UpdateStatus.checking ? @tr("Checking…") : (root.update-status == UpdateStatus.latest ? @tr("You are using the latest version.") : (root.update-status == UpdateStatus.available ? @tr("Naptop {} is available.", root.update-version) : (root.update-status == UpdateStatus.offline ? @tr("No internet connection or GitHub didn't reply.") : (root.update-status == UpdateStatus.changed ? @tr("The downloaded file didn't match GitHub and was deleted.") : (root.update-status == UpdateStatus.file-error ? @tr("Couldn't save or start the installer.") : "")))));
+                                    font-size: 12px;
+                                    color: (root.update-status == UpdateStatus.changed || root.update-status == UpdateStatus.file-error) ? (root.is-dark ? #FCE100 : #9D5D00) : root.muted-color;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.update-status == UpdateStatus.available: Button {
+                                    text: @tr("Install update");
+                                    primary: true;
+                                    clicked => {
+                                        root.install-update();
+                                    }
+                                }
+
+                                Button {
+                                    text: @tr("Check now");
+                                    enabled: root.update-status != UpdateStatus.checking;
+                                    clicked => {
+                                        root.check-updates();
+                                    }
+                                }
+                            }
+
+                            if root.update-status == UpdateStatus.downloading: VerticalLayout {
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: stretch;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: @tr("Downloading Naptop {}… {}%", root.update-version, root.download-percent);
+                                        font-size: 12px;
+                                        color: Palette.foreground;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Button {
+                                        text: @tr("Cancel");
+                                        clicked => {
+                                            root.cancel-update();
+                                        }
+                                    }
+                                }
+
+                                ProgressIndicator {
+                                    height: 4px;
+                                    progress: root.download-percent / 100.0;
+                                    accessible-label: @tr("Downloading Naptop {}… {}%", root.update-version, root.download-percent);
+                                }
+                            }
+                        }
+                    }
+
+                    about-card := SettingsCard {
+                        x: scroll.wide ? row3.col-w + 12px : 0px;
+                        y: (scroll.wide ? 0px : row3.h-sound + 12px) + row3.h-updates + 12px;
+                        width: row3.col-w;
+                        height: self.preferred-height;
+                        is-dark: root.is-dark;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+
+                            Text {
+                                text: @tr("About");
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: Palette.foreground;
+                            }
+
+                            Text {
+                                text: @tr("Lightweight live wallpapers for Windows that rest when unseen.");
+                                font-size: 13px;
+                                color: root.muted-color;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                LinkButton {
+                                    label: "GitHub";
+                                    is-dark: root.is-dark;
+                                    clicked => {
+                                        root.open-github();
+                                    }
+                                }
+
+                                LinkButton {
+                                    label: @tr("MIT License");
+                                    is-dark: root.is-dark;
+                                    clicked => {
+                                        root.open-mit-license();
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: start;
+
+                                LinkButton {
+                                    label: @tr("Third-party licenses");
+                                    is-dark: root.is-dark;
+                                    clicked => {
+                                        root.open-third-party-licenses();
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: root.is-dark ? #FFFFFF14 : #00000014;
+                            }
+
+                            HorizontalLayout {
+                                alignment: center;
+
+                                AboutSlint {
+                                    width: min(260px, parent.width);
+                                    height: 96px;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

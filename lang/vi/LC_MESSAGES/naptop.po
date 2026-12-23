@@ -1,0 +1,235 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: vi\n"
+
+msgid "Display {}"
+msgstr "Màn hình {}"
+
+msgid "Both"
+msgstr "Cả hai"
+
+msgid "All"
+msgstr "Tất cả"
+
+msgid "Create"
+msgstr "Tự tạo"
+
+msgid "Add wallpaper"
+msgstr "Thêm hình nền"
+
+msgid "Checking…"
+msgstr "Đang kiểm tra…"
+
+msgid "Close"
+msgstr "Đóng"
+
+msgid "Windows wallpaper"
+msgstr "Hình nền Windows"
+
+msgid "Remove from library"
+msgstr "Bỏ khỏi thư viện"
+
+msgid "Adjust"
+msgstr "Chỉnh"
+
+msgid "Drop a wallpaper here"
+msgstr "Thả hình nền vào đây"
+
+msgid "Choose wallpaper"
+msgstr "Chọn hình nền"
+
+msgid "It becomes your wallpaper right away."
+msgstr "Hình nền sẽ hiện ngay."
+
+msgid "It becomes the wallpaper on display {} right away."
+msgstr "Hình nền sẽ hiện ở Màn hình {} ngay."
+
+msgid "It becomes the wallpaper on every display right away."
+msgstr "Hình nền sẽ hiện ở mọi màn hình ngay."
+
+msgid "Settings"
+msgstr "Cài đặt"
+
+msgid "Pause all"
+msgstr "Tạm dừng tất cả"
+
+msgid "Resume"
+msgstr "Chạy tiếp"
+
+msgid "Naptop {} is available. Your wallpaper comes back after the install."
+msgstr "Đã có Naptop {}. Cài xong hình nền tự chạy lại."
+
+msgid "See what's new"
+msgstr "Xem có gì mới"
+
+msgid "Install update"
+msgstr "Cài bản mới"
+
+msgid "Downloading Naptop {}… {}%"
+msgstr "Đang tải Naptop {}… {}%"
+
+msgid "Cancel"
+msgstr "Hủy"
+
+msgid "Remove \"{}\" from the library?"
+msgstr "Bỏ \"{}\" khỏi thư viện?"
+
+msgid "Its files are in Naptop's folder. Do you want to keep them or move them to the Recycle Bin?"
+msgstr "File của hình nền này nằm trong thư mục của Naptop. Bạn muốn giữ file hay đưa vào Thùng rác?"
+
+msgid "Keep files"
+msgstr "Giữ file"
+
+msgid "Move to Recycle Bin"
+msgstr "Đưa vào Thùng rác"
+
+msgid "Back"
+msgstr "Quay lại"
+
+msgid "General"
+msgstr "Chung"
+
+msgid "Start with Windows"
+msgstr "Khởi động cùng Windows"
+
+msgid "Language"
+msgstr "Ngôn ngữ"
+
+msgid "Follow Windows"
+msgstr "Theo Windows"
+
+msgid "When to pause"
+msgstr "Khi nào dừng"
+
+msgid "Full-screen app"
+msgstr "Có app toàn màn hình"
+
+msgid "Pause all displays"
+msgstr "Dừng mọi màn hình"
+
+msgid "Only that display"
+msgstr "Chỉ dừng màn hình đó"
+
+msgid "On battery"
+msgstr "Đang dùng pin"
+
+msgid "Keep running"
+msgstr "Vẫn chạy"
+
+msgid "Pause in Battery Saver"
+msgstr "Dừng khi bật Tiết kiệm pin"
+
+msgid "Always pause"
+msgstr "Luôn dừng"
+
+msgid "Graphics"
+msgstr "Đồ họa"
+
+msgid "For effect and web wallpapers. Videos stay as they are."
+msgstr "Cho nền hiệu ứng và nền web. Video luôn giữ nguyên bản."
+
+msgid "Saving"
+msgstr "Tiết kiệm"
+
+msgid "Balanced"
+msgstr "Cân bằng"
+
+msgid "Nice"
+msgstr "Đẹp"
+
+msgid "Max"
+msgstr "Tối đa"
+
+msgid "Custom"
+msgstr "Tự chọn"
+
+msgid "Lightest, good for laptops on battery."
+msgstr "Nhẹ nhất, hợp với laptop dùng pin"
+
+msgid "Sharp and steady. Lowers resolution on weaker graphics cards to avoid lag."
+msgstr "Đủ nét, chạy đều. Card yếu thì Naptop tự giảm độ nét để máy không bị lag"
+
+msgid "Smoother and sharper, best with a dedicated graphics card."
+msgstr "Mượt và mịn hơn, nên có card rời"
+
+msgid "Smoothest and uses the most power, best with a dedicated graphics card."
+msgstr "Mượt nhất và tốn điện nhất, nên có card rời"
+
+msgid "Uses the choices below."
+msgstr "Theo các lựa chọn bên dưới."
+
+msgid "Frame rate"
+msgstr "Tốc độ hình"
+
+msgid "15 fps"
+msgstr "15 hình/giây"
+
+msgid "24 fps"
+msgstr "24 hình/giây"
+
+msgid "30 fps"
+msgstr "30 hình/giây"
+
+msgid "60 fps"
+msgstr "60 hình/giây"
+
+msgid "Match display"
+msgstr "Theo màn hình"
+
+msgid "Resolution"
+msgstr "Độ nét"
+
+msgid "Anti-aliasing"
+msgstr "Khử răng cưa"
+
+msgid "Off"
+msgstr "Tắt"
+
+msgid "Sound"
+msgstr "Âm thanh"
+
+msgid "React to audio"
+msgstr "Chuyển động theo âm thanh"
+
+msgid "Sensitivity"
+msgstr "Độ nhạy"
+
+msgid "Updates"
+msgstr "Cập nhật"
+
+msgid "Check for updates automatically"
+msgstr "Tự kiểm tra bản mới"
+
+msgid "Asks GitHub once a day"
+msgstr "Mỗi ngày hỏi GitHub một lần"
+
+msgid "Check now"
+msgstr "Kiểm tra ngay"
+
+msgid "You are using the latest version."
+msgstr "Bạn đang dùng bản mới nhất."
+
+msgid "Naptop {} is available."
+msgstr "Đã có Naptop {}."
+
+msgid "No internet connection or GitHub didn't reply."
+msgstr "Không có mạng hoặc GitHub không trả lời."
+
+msgid "The downloaded file didn't match GitHub and was deleted."
+msgstr "File tải về không đúng với file trên GitHub nên đã bị xóa."
+
+msgid "Couldn't save or start the installer."
+msgstr "Không lưu hoặc chạy được file cài."
+
+msgid "About"
+msgstr "Giới thiệu"
+
+msgid "Lightweight live wallpapers for Windows that rest when unseen."
+msgstr "Hình nền động nhẹ cho Windows, tự nghỉ khi không ai nhìn."
+
+msgid "MIT License"
+msgstr "Giấy phép MIT"
+
+msgid "Third-party licenses"
+msgstr "Giấy phép của các thư viện"

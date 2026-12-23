@@ -1,564 +1,9 @@
-import { Button, Palette, ScrollView, Switch } from "std-widgets.slint";
-export { Palette }
-
-export struct Strings {
-    display: string,
-    both: string,
-    all: string,
-    add: string,
-    checking: string,
-    windows: string,
-    playing: string,
-    playing-n: string,
-    resting: string,
-    resting-n: string,
-    paused: string,
-    paused-n: string,
-    missing: string,
-    failed: string,
-    remove: string,
-    autostart: string,
-    language: string,
-    pause-all: string,
-    resume-all: string,
-    drop: string,
-    pick: string,
-    hint-one: string,
-    hint-n: string,
-    hint-all: string,
-    not-added: string,
-    not-added-more: string,
-    needs-codec: string,
-    unreadable: string,
-    not-saved: string,
-    unsupported: string,
-    report: string,
-    close: string,
-    videos: string,
-}
-
-export struct Tile {
-    name: string,
-    picture: image,
-    badge: string,
-    badge-icon: string,
-    selected: bool,
-    problem: string,
-}
-
-component SegmentButton inherits FocusScope {
-    in property <string> label;
-    in property <bool> selected;
-    in property <bool> is-dark;
-    in property <int> index;
-    in property <int> focus-target;
-    in property <int> focus-seq;
-
-    callback clicked();
-    callback move-focus(int);
-
-    height: 28px;
-    min-width: label-text.preferred-width + 26px;
-
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-checkable: true;
-    accessible-checked: root.selected;
-    accessible-action-default => {
-        root.clicked();
-    }
-
-    changed focus-seq => {
-        if (root.focus-target == root.index) {
-            root.focus();
-        }
-    }
-
-    key-pressed(event) => {
-        if (event.text == Key.Return || event.text == Key.Space) {
-            root.clicked();
-            return accept;
-        }
-        if (event.text == Key.LeftArrow) {
-            root.move-focus(-1);
-            return accept;
-        }
-        if (event.text == Key.RightArrow) {
-            root.move-focus(1);
-            return accept;
-        }
-        return reject;
-    }
-
-    bg := Rectangle {
-        border-radius: 4px;
-        background: root.selected ? Palette.accent-background : (touch.pressed ? (root.is-dark ? #FFFFFF0C : #00000010) : (touch.has-hover ? (root.is-dark ? #FFFFFF14 : #0000000A) : transparent));
-
-        label-text := Text {
-            text: root.label;
-            font-size: 13px;
-            font-weight: root.selected ? 600 : 400;
-            color: root.selected ? Palette.accent-foreground : Palette.foreground;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            accessible-role: none;
-        }
-    }
-
-    if root.has-focus: Rectangle {
-        x: -1px;
-        y: -1px;
-        width: parent.width + 2px;
-        height: parent.height + 2px;
-        border-radius: 5px;
-        border-width: 2px;
-        border-color: Palette.foreground;
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-}
-
-component LinkButton inherits FocusScope {
-    in property <string> label;
-    in property <bool> is-dark;
-
-    callback clicked();
-
-    height: 28px;
-    width: txt.preferred-width + 12px;
-
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => {
-        root.clicked();
-    }
-
-    key-pressed(event) => {
-        if (event.text == Key.Return || event.text == Key.Space) {
-            root.clicked();
-            return accept;
-        }
-        return reject;
-    }
-
-    Rectangle {
-        border-radius: 4px;
-        background: touch.pressed ? (root.is-dark ? #FFFFFF0C : #00000010) : (touch.has-hover ? (root.is-dark ? #FFFFFF10 : #0000000A) : transparent);
-
-        txt := Text {
-            text: root.label;
-            font-size: 13px;
-            color: Palette.accent-background;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            accessible-role: none;
-        }
-    }
-
-    if root.has-focus: Rectangle {
-        x: -1px;
-        y: -1px;
-        width: parent.width + 2px;
-        height: parent.height + 2px;
-        border-radius: 5px;
-        border-width: 2px;
-        border-color: Palette.foreground;
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-}
-
-component CloseButton inherits FocusScope {
-    in property <string> label;
-    in property <bool> is-dark;
-
-    callback clicked();
-
-    width: 28px;
-    height: 28px;
-
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => {
-        root.clicked();
-    }
-
-    key-pressed(event) => {
-        if (event.text == Key.Return || event.text == Key.Space) {
-            root.clicked();
-            return accept;
-        }
-        return reject;
-    }
-
-    Rectangle {
-        border-radius: 4px;
-        background: touch.pressed ? (root.is-dark ? #FFFFFF18 : #00000018) : (touch.has-hover ? (root.is-dark ? #FFFFFF14 : #00000010) : transparent);
-
-        Text {
-            text: "\u{E711}";
-            font-family: "Segoe MDL2 Assets";
-            font-size: 11px;
-            color: Palette.foreground;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            accessible-role: none;
-        }
-
-        Tooltip {
-            text: @markdown("\{root.label}");
-        }
-    }
-
-    if root.has-focus: Rectangle {
-        border-radius: 4px;
-        border-width: 2px;
-        border-color: Palette.foreground;
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-}
-
-component DropCard inherits Rectangle {
-    in property <string> heading;
-    in property <string> hint;
-    in property <string> button-text;
-    in property <bool> show-button;
-    in property <bool> busy;
-    in property <bool> highlighted;
-    in property <bool> is-dark;
-
-    callback action();
-
-    border-radius: 8px;
-    border-width: root.highlighted ? 2px : 1px;
-    border-color: root.highlighted ? Palette.accent-background : (root.is-dark ? #FFFFFF28 : #00000028);
-    background: root.highlighted ? (root.is-dark ? #1C1C1CF5 : #FAFAFAF5) : (root.is-dark ? #FFFFFF04 : #00000003);
-
-    VerticalLayout {
-        alignment: center;
-        padding: 24px;
-        spacing: 8px;
-
-        HorizontalLayout {
-            alignment: center;
-
-            Rectangle {
-                width: 44px;
-                height: 32px;
-                border-radius: 5px;
-                border-width: 1.5px;
-                border-color: root.highlighted ? Palette.accent-background : (root.is-dark ? #FFFFFF88 : #00000078);
-
-                Text {
-                    text: "\u{E768}";
-                    font-family: "Segoe MDL2 Assets";
-                    font-size: 12px;
-                    color: root.highlighted ? Palette.accent-background : (root.is-dark ? #FFFFFF88 : #00000078);
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
-            }
-        }
-
-        Rectangle {
-            height: 4px;
-        }
-
-        Text {
-            text: root.heading;
-            font-size: 18px;
-            font-weight: 600;
-            color: Palette.foreground;
-            horizontal-alignment: center;
-        }
-
-        Text {
-            text: root.hint;
-            font-size: 13px;
-            color: root.is-dark ? #FFFFFFA8 : #00000099;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-        }
-
-        if root.show-button: Rectangle {
-            height: 8px;
-        }
-
-        if root.show-button: HorizontalLayout {
-            alignment: center;
-
-            Button {
-                text: root.button-text;
-                primary: true;
-                enabled: !root.busy;
-                clicked => {
-                    root.action();
-                }
-            }
-        }
-    }
-}
-
-component VideoTile inherits FocusScope {
-    in property <Tile> tile;
-    in property <length> thumb-height;
-    in property <bool> removable;
-    in property <string> remove-label;
-    in property <bool> is-dark;
-    in property <int> index;
-    in property <int> focus-target;
-    in property <int> focus-seq;
-
-    callback choose();
-    callback remove();
-    callback move-focus(int);
-    callback got-focus();
-
-    accessible-role: list-item;
-    accessible-label: root.tile.problem != "" ? root.tile.name + ", " + root.tile.problem : (root.tile.badge != "" ? root.tile.name + ", " + root.tile.badge : root.tile.name);
-    accessible-item-index: root.index;
-    accessible-item-selectable: true;
-    accessible-item-selected: root.tile.selected;
-    accessible-action-default => {
-        root.choose();
-    }
-
-    changed focus-seq => {
-        if (root.focus-target == root.index) {
-            root.focus();
-        }
-    }
-
-    changed has-focus => {
-        if (root.has-focus) {
-            root.got-focus();
-        }
-    }
-
-    key-pressed(event) => {
-        if (event.text == Key.Return || event.text == Key.Space) {
-            root.choose();
-            return accept;
-        }
-        if (event.text == Key.Delete && root.removable) {
-            root.remove();
-            return accept;
-        }
-        if (event.text == Key.LeftArrow) {
-            root.move-focus(-1);
-            return accept;
-        }
-        if (event.text == Key.RightArrow) {
-            root.move-focus(1);
-            return accept;
-        }
-        if (event.text == Key.UpArrow) {
-            root.move-focus(-2);
-            return accept;
-        }
-        if (event.text == Key.DownArrow) {
-            root.move-focus(2);
-            return accept;
-        }
-        if (event.text == Key.Home) {
-            root.move-focus(-10000);
-            return accept;
-        }
-        if (event.text == Key.End) {
-            root.move-focus(10000);
-            return accept;
-        }
-        return reject;
-    }
-
-    VerticalLayout {
-        spacing: 6px;
-
-        frame := Rectangle {
-            height: root.thumb-height;
-            border-radius: 6px;
-            clip: true;
-            background: Palette.alternate-background;
-
-            if root.tile.problem == "" && root.tile.picture.width > 0 && root.tile.picture.height > 0: Image {
-                width: 100%;
-                height: 100%;
-                source: root.tile.picture;
-                image-fit: cover;
-                accessible-role: none;
-            }
-
-            if root.tile.problem == "" && (root.tile.picture.width <= 0 || root.tile.picture.height <= 0): Text {
-                text: "\u{E8B9}";
-                font-family: "Segoe MDL2 Assets";
-                font-size: 28px;
-                color: root.is-dark ? #FFFFFF66 : #00000059;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-
-            if root.tile.problem != "": VerticalLayout {
-                alignment: center;
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-
-                Text {
-                    text: "\u{E783}";
-                    font-family: "Segoe MDL2 Assets";
-                    font-size: 22px;
-                    color: root.is-dark ? #FFFFFF80 : #00000073;
-                    horizontal-alignment: center;
-                    accessible-role: none;
-                }
-
-                Text {
-                    text: root.tile.problem;
-                    font-size: 12px;
-                    color: root.is-dark ? #FFFFFFA0 : #0000008C;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                    accessible-role: none;
-                }
-            }
-
-            // Subtle hover highlight over thumbnail
-            if tile-touch.has-hover && !tile-touch.pressed: Rectangle {
-                background: root.is-dark ? #FFFFFF10 : #0000000A;
-            }
-            if tile-touch.pressed: Rectangle {
-                background: root.is-dark ? #00000024 : #00000018;
-            }
-
-            // Click target for choosing this tile (below the remove button)
-            tile-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.choose();
-                }
-            }
-
-            // Status pill badge
-            if root.tile.problem == "" && root.tile.badge != "": Rectangle {
-                x: 8px;
-                y: 8px;
-                height: 22px;
-                width: min(parent.width - (root.removable ? 44px : 16px), badge-layout.preferred-width);
-                border-radius: 4px;
-                background: #000000BD;
-
-                badge-layout := HorizontalLayout {
-                    padding-left: 7px;
-                    padding-right: 8px;
-                    spacing: 5px;
-                    alignment: start;
-
-                    if root.tile.badge-icon != "": Text {
-                        text: root.tile.badge-icon;
-                        font-family: "Segoe MDL2 Assets";
-                        font-size: 9px;
-                        color: #FFFFFF;
-                        vertical-alignment: center;
-                        accessible-role: none;
-                    }
-
-                    Text {
-                        text: root.tile.badge;
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: #FFFFFF;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        accessible-role: none;
-                    }
-                }
-            }
-
-            // Remove button shown on hover or keyboard focus
-            if root.removable: Rectangle {
-                visible: tile-touch.has-hover || remove-touch.has-hover || root.has-focus;
-                x: parent.width - self.width - 8px;
-                y: 8px;
-                width: 24px;
-                height: 24px;
-                border-radius: 4px;
-                background: remove-touch.pressed ? #C42B1CE6 : (remove-touch.has-hover ? #000000E6 : #000000B8);
-
-                accessible-role: button;
-                accessible-label: root.remove-label;
-                accessible-action-default => {
-                    root.remove();
-                }
-
-                Text {
-                    text: "\u{E711}";
-                    font-family: "Segoe MDL2 Assets";
-                    font-size: 10px;
-                    color: #FFFFFF;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
-
-                remove-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        root.remove();
-                    }
-                }
-
-                Tooltip {
-                    text: @markdown("\{root.remove-label}");
-                }
-            }
-
-            // Selection accent border (drawn above clipped content so it stays crisp)
-            Rectangle {
-                border-radius: 6px;
-                border-width: root.tile.selected ? 2px : 1px;
-                border-color: root.tile.selected ? Palette.accent-background : (root.is-dark ? #FFFFFF1A : #00000018);
-            }
-        }
-
-        Text {
-            text: root.tile.name;
-            font-size: 13px;
-            color: root.tile.problem != "" ? (root.is-dark ? #FFFFFF7A : #00000073) : Palette.foreground;
-            overflow: elide;
-            vertical-alignment: center;
-            height: 20px;
-            accessible-role: none;
-        }
-    }
-
-    if root.has-focus: Rectangle {
-        x: -2px;
-        y: -2px;
-        width: parent.width + 4px;
-        height: root.thumb-height + 4px;
-        border-radius: 8px;
-        border-width: 2px;
-        border-color: Palette.foreground;
-    }
-}
+import { Palette } from "std-widgets.slint";
+import { LibraryPage } from "library.slint";
+import { Page, Tile, UpdateStatus } from "parts.slint";
+import { SettingsPage } from "settings.slint";
+
+export { Page, Palette, Tile, UpdateStatus }
 
 export component SettingsWindow inherits Window {
     title: "Naptop";
@@ -569,319 +14,221 @@ export component SettingsWindow inherits Window {
     min-height: 480px;
     background: Palette.background;
 
-    in property <Strings> t;
+    in-out property <Page> page: Page.library;
+
+    // Library state
     in property <[Tile]> tiles;
-    in property <[string]> targets;
+    in property <int> monitor-count;
     in-out property <int> target;
-    in property <string> drop-hint;
     in property <string> error-title;
     in property <string> error-text;
-    in property <bool> autostart;
     in property <bool> paused;
     in property <bool> busy;
     in property <bool> dragging;
+    in property <bool> can-create: false;
+    in property <bool> can-adjust: false;
+    in property <string> remove-confirm-name;
 
+    // Settings state
+    in-out property <bool> autostart;
+    in-out property <int> language-index;
+    in-out property <int> fullscreen-index;
+    in-out property <int> battery-index;
+    in-out property <int> level-index;
+    in-out property <int> fps-index;
+    in-out property <int> size-index;
+    in-out property <int> smooth-index;
+    in-out property <bool> sound;
+    in-out property <float> sensitivity: 100;
+    in-out property <length> settings-scroll-y: 0px;
+
+    // Update state (shared between library bar and settings card)
+    in property <string> current-version;
+    in-out property <bool> update-check: true;
+    in property <bool> update-bar-visible;
+    in property <UpdateStatus> update-status: UpdateStatus.idle;
+    in property <string> update-version;
+    in property <int> download-percent;
+
+    // Library callbacks
     callback add();
+    callback open-create();
+    callback open-adjust(int);
     callback choose(int);
     callback remove(int);
     callback retarget(int);
-    callback toggle-autostart();
-    callback toggle-language();
     callback toggle-pause();
     callback dismiss-error();
+    callback confirm-remove-keep();
+    callback confirm-remove-recycle();
+    callback cancel-remove();
+
+    // Settings callbacks
+    callback toggle-autostart(bool);
+    callback set-language(int);
+    callback set-fullscreen(int);
+    callback set-battery(int);
+    callback set-level(int);
+    callback set-fps(int);
+    callback set-size(int);
+    callback set-smooth(int);
+    callback toggle-sound(bool);
+    callback set-sensitivity(int);
+    callback toggle-update-check(bool);
+    callback check-updates();
+    callback open-release-notes();
+    callback install-update();
+    callback cancel-update();
+    callback dismiss-update-bar();
+    callback open-github();
+    callback open-mit-license();
+    callback open-third-party-licenses();
 
     private property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
-    private property <bool> has-videos: root.tiles.length > 1;
-    private property <bool> sw-checked: root.autostart;
-    private property <int> focus-tile: -1;
-    private property <int> focus-seq: 0;
-    private property <int> focus-seg: -1;
-    private property <int> focus-seg-seq: 0;
 
-    changed autostart => {
-        root.sw-checked = root.autostart;
+    if root.page == Page.library: LibraryPage {
+        width: 100%;
+        height: 100%;
+        tiles: root.tiles;
+        monitor-count: root.monitor-count;
+        target <=> root.target;
+        error-title: root.error-title;
+        error-text: root.error-text;
+        paused: root.paused;
+        busy: root.busy;
+        dragging: root.dragging;
+        is-dark: root.is-dark;
+        can-create: root.can-create;
+        can-adjust: root.can-adjust;
+        update-bar-visible: root.update-bar-visible;
+        update-status: root.update-status;
+        update-version: root.update-version;
+        download-percent: root.download-percent;
+        remove-confirm-name: root.remove-confirm-name;
+        add => {
+            root.add();
+        }
+        open-create => {
+            root.open-create();
+        }
+        open-adjust(idx) => {
+            root.open-adjust(idx);
+        }
+        open-settings => {
+            root.settings-scroll-y = 0px;
+            root.page = Page.settings;
+        }
+        choose(idx) => {
+            root.choose(idx);
+        }
+        remove(idx) => {
+            root.remove(idx);
+        }
+        retarget(idx) => {
+            root.retarget(idx);
+        }
+        toggle-pause => {
+            root.toggle-pause();
+        }
+        dismiss-error => {
+            root.dismiss-error();
+        }
+        open-release-notes => {
+            root.open-release-notes();
+        }
+        install-update => {
+            root.install-update();
+        }
+        cancel-update => {
+            root.cancel-update();
+        }
+        dismiss-update-bar => {
+            root.dismiss-update-bar();
+        }
+        confirm-remove-keep => {
+            root.confirm-remove-keep();
+        }
+        confirm-remove-recycle => {
+            root.confirm-remove-recycle();
+        }
+        cancel-remove => {
+            root.cancel-remove();
+        }
     }
 
-    function move-tile-focus(from: int, dir: int, cols: int) {
-        if (dir == -10000) {
-            root.focus-tile = 0;
-            root.focus-seq += 1;
-            return;
+    if root.page == Page.settings: SettingsPage {
+        width: 100%;
+        height: 100%;
+        is-dark: root.is-dark;
+        autostart <=> root.autostart;
+        language-index <=> root.language-index;
+        fullscreen-index <=> root.fullscreen-index;
+        battery-index <=> root.battery-index;
+        level-index <=> root.level-index;
+        fps-index <=> root.fps-index;
+        size-index <=> root.size-index;
+        smooth-index <=> root.smooth-index;
+        sound <=> root.sound;
+        sensitivity <=> root.sensitivity;
+        current-version: root.current-version;
+        update-check <=> root.update-check;
+        update-status: root.update-status;
+        update-version: root.update-version;
+        download-percent: root.download-percent;
+        scroll-y <=> root.settings-scroll-y;
+        back => {
+            root.page = Page.library;
         }
-        if (dir == 10000) {
-            root.focus-tile = max(0, root.tiles.length - 1);
-            root.focus-seq += 1;
-            return;
+        toggle-autostart(on) => {
+            root.toggle-autostart(on);
         }
-        let step = dir == -2 ? -cols : (dir == 2 ? cols : dir);
-        let next = from + step;
-        if (next >= 0 && next < root.tiles.length) {
-            root.focus-tile = next;
-            root.focus-seq += 1;
+        set-language(idx) => {
+            root.set-language(idx);
         }
-    }
-
-    function move-seg-focus(from: int, delta: int) {
-        let next = from + delta;
-        if (next >= 0 && next < root.targets.length) {
-            root.focus-seg = next;
-            root.focus-seg-seq += 1;
+        set-fullscreen(idx) => {
+            root.set-fullscreen(idx);
         }
-    }
-
-    VerticalLayout {
-        padding: 24px;
-        spacing: 14px;
-
-        // Top toolbar: monitor selector on left, primary Add button on right
-        if root.targets.length > 0 || root.has-videos: HorizontalLayout {
-            vertical-stretch: 0;
-            spacing: 14px;
-            alignment: stretch;
-
-            if root.targets.length > 0: Rectangle {
-                height: 32px;
-                border-radius: 5px;
-                background: Palette.control-background;
-                border-width: 1px;
-                border-color: root.is-dark ? #FFFFFF1A : #00000018;
-
-                HorizontalLayout {
-                    padding: 2px;
-                    spacing: 2px;
-
-                    for label[idx] in root.targets: SegmentButton {
-                        label: label;
-                        selected: root.target == idx;
-                        is-dark: root.is-dark;
-                        index: idx;
-                        focus-target: root.focus-seg;
-                        focus-seq: root.focus-seg-seq;
-                        clicked => {
-                            root.retarget(idx);
-                        }
-                        move-focus(delta) => {
-                            root.move-seg-focus(idx, delta);
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                horizontal-stretch: 1;
-            }
-
-            if root.has-videos: Button {
-                text: root.busy ? root.t.checking : root.t.add;
-                primary: true;
-                enabled: !root.busy;
-                clicked => {
-                    root.add();
-                }
-            }
+        set-battery(idx) => {
+            root.set-battery(idx);
         }
-
-        // Error banner
-        if root.error-title != "": Rectangle {
-            vertical-stretch: 0;
-            border-radius: 6px;
-            background: root.is-dark ? #433519 : #FFF4CE;
-            border-width: 1px;
-            border-color: root.is-dark ? #FCE10033 : #9D5D0033;
-
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 10px;
-                padding-top: 10px;
-                padding-bottom: 10px;
-                spacing: 10px;
-                alignment: stretch;
-
-                VerticalLayout {
-                    alignment: start;
-                    padding-top: 2px;
-
-                    Text {
-                        text: "\u{E7BA}";
-                        font-family: "Segoe MDL2 Assets";
-                        font-size: 15px;
-                        color: root.is-dark ? #FCE100 : #9D5D00;
-                        accessible-role: none;
-                    }
-                }
-
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-
-                    Text {
-                        text: root.error-title;
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: Palette.foreground;
-                        wrap: word-wrap;
-                    }
-
-                    if root.error-text != "": Text {
-                        text: root.error-text;
-                        font-size: 13px;
-                        color: Palette.foreground;
-                        wrap: word-wrap;
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: start;
-
-                    CloseButton {
-                        label: root.t.close;
-                        is-dark: root.is-dark;
-                        clicked => {
-                            root.dismiss-error();
-                        }
-                    }
-                }
-            }
+        set-level(idx) => {
+            root.set-level(idx);
         }
-
-        // Main area: either empty drop zone or responsive video grid (with drag overlay)
-        Rectangle {
-            vertical-stretch: 1;
-
-            if !root.has-videos: DropCard {
-                width: 100%;
-                height: 100%;
-                heading: root.t.drop;
-                hint: root.drop-hint;
-                button-text: root.busy ? root.t.checking : root.t.pick;
-                show-button: true;
-                busy: root.busy;
-                highlighted: root.dragging;
-                is-dark: root.is-dark;
-                action => {
-                    root.add();
-                }
-            }
-
-            if root.has-videos: scroll := ScrollView {
-                private property <length> grid-w: max(414px, self.visible-width - 14px);
-                private property <int> cols: max(2, floor((grid-w + 14px) / 214px));
-                private property <length> tile-w: (grid-w - (cols - 1) * 14px) / cols;
-                private property <length> thumb-h: round((tile-w / 1px) * 9 / 16) * 1px;
-                private property <length> tile-h: thumb-h + 26px;
-                private property <int> rows: ceil(root.tiles.length / cols);
-
-                width: 100%;
-                height: 100%;
-                content-width: self.visible-width;
-                content-height: rows * tile-h + max(0, rows - 1) * 14px + 6px;
-
-                for tile[idx] in root.tiles: VideoTile {
-                    x: 2px + mod(idx, scroll.cols) * (scroll.tile-w + 14px);
-                    y: 2px + floor(idx / scroll.cols) * (scroll.tile-h + 14px);
-                    width: scroll.tile-w;
-                    height: scroll.tile-h;
-                    thumb-height: scroll.thumb-h;
-                    tile: tile;
-                    removable: idx > 0;
-                    remove-label: root.t.remove;
-                    is-dark: root.is-dark;
-                    index: idx;
-                    focus-target: root.focus-tile;
-                    focus-seq: root.focus-seq;
-                    choose => {
-                        root.choose(idx);
-                    }
-                    remove => {
-                        root.remove(idx);
-                    }
-                    move-focus(dir) => {
-                        root.move-tile-focus(idx, dir, scroll.cols);
-                    }
-                    got-focus => {
-                        if (self.y < -scroll.content-y) {
-                            scroll.content-y = -(self.y - 2px);
-                        } else if (self.y + self.height > -scroll.content-y + scroll.visible-height) {
-                            scroll.content-y = -(self.y + self.height - scroll.visible-height + 4px);
-                        }
-                    }
-                }
-            }
-
-            if root.has-videos && root.dragging: DropCard {
-                width: 100%;
-                height: 100%;
-                heading: root.t.drop;
-                hint: root.drop-hint;
-                button-text: "";
-                show-button: false;
-                busy: false;
-                highlighted: true;
-                is-dark: root.is-dark;
-            }
+        set-fps(idx) => {
+            root.set-fps(idx);
         }
-
-        // Bottom bar
-        VerticalLayout {
-            vertical-stretch: 0;
-            spacing: 14px;
-
-            Rectangle {
-                height: 1px;
-                background: root.is-dark ? #FFFFFF14 : #00000014;
-            }
-
-            HorizontalLayout {
-                vertical-stretch: 0;
-                min-height: 32px;
-                spacing: 16px;
-                alignment: stretch;
-
-                HorizontalLayout {
-                    spacing: 16px;
-                    alignment: start;
-
-                    VerticalLayout {
-                        alignment: center;
-
-                        Switch {
-                            text: root.t.autostart;
-                            checked <=> root.sw-checked;
-                            toggled => {
-                                root.sw-checked = root.autostart;
-                                root.toggle-autostart();
-                            }
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-
-                        LinkButton {
-                            label: root.t.language;
-                            is-dark: root.is-dark;
-                            clicked => {
-                                root.toggle-language();
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                }
-
-                if root.has-videos: VerticalLayout {
-                    alignment: center;
-
-                    Button {
-                        text: root.paused ? root.t.resume-all : root.t.pause-all;
-                        clicked => {
-                            root.toggle-pause();
-                        }
-                    }
-                }
-            }
+        set-size(idx) => {
+            root.set-size(idx);
+        }
+        set-smooth(idx) => {
+            root.set-smooth(idx);
+        }
+        toggle-sound(on) => {
+            root.toggle-sound(on);
+        }
+        set-sensitivity(v) => {
+            root.set-sensitivity(v);
+        }
+        toggle-update-check(on) => {
+            root.toggle-update-check(on);
+        }
+        check-updates => {
+            root.check-updates();
+        }
+        install-update => {
+            root.install-update();
+        }
+        cancel-update => {
+            root.cancel-update();
+        }
+        open-github => {
+            root.open-github();
+        }
+        open-mit-license => {
+            root.open-mit-license();
+        }
+        open-third-party-licenses => {
+            root.open-third-party-licenses();
         }
     }
 }
