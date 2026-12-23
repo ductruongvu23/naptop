@@ -1,9 +1,352 @@
+import { Button, ComboBox, Palette, ScrollView, Switch } from "std-widgets.slint";
+import { OptionRow, OptionView } from "options.slint";
+import { CloseButton, IconTextButton } from "parts.slint";
+
 // What Rust and the page that changes one wallpaper tell each other.
 export global AdjustState {
-    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
+    in property <string> title;
+    // A mistake in its code, or why a file was not taken.
+    in property <string> message;
+    // A video only has the way it fills the display.
+    in property <bool> is-video;
+    in property <bool> is-web;
+    in property <bool> has-layers;
+    in property <bool> has-code;
+    in property <string> back-name;
+    in property <image> back-picture;
+    in property <bool> back-missing;
+    in property <[OptionRow]> rows;
+    in-out property <int> fit;
+    in-out property <int> level;
+    in-out property <bool> net;
+    in-out property <length> scroll-y: 0px;
+
+    // Esc and the cross. Rust stores what is not stored yet and shows the library again.
     callback back();
+    callback pick-back();
+    callback clear-back();
+    callback set-on(int, bool);
+    callback set-number(int, float);
+    callback set-choice(int, int);
+    callback set-text(int, string);
+    callback pick-color(int);
+    callback pick-file(int);
+    callback clear-file(int);
+    callback set-fit(int);
+    callback set-level(int);
+    callback set-net(bool);
+    callback edit-layers();
+    callback edit-code();
+    callback reset();
 }
 
-export component AdjustPage inherits Rectangle {
+component GroupTitle inherits Text {
     in property <bool> is-dark;
+
+    font-size: 12px;
+    font-weight: 600;
+    color: root.is-dark ? #FFFFFFA0 : #00000099;
+}
+
+export component AdjustPage inherits FocusScope {
+    in property <bool> is-dark;
+
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+
+    init => {
+        self.focus();
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            AdjustState.back();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        background: root.is-dark ? #FFFFFF06 : #FFFFFF80;
+    }
+
+    Rectangle {
+        x: 0px;
+        width: 1px;
+        background: root.is-dark ? #FFFFFF14 : #00000014;
+    }
+
+    VerticalLayout {
+        padding-top: 20px;
+        padding-bottom: 20px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            vertical-stretch: 0;
+            padding-left: 18px;
+            padding-right: 12px;
+            spacing: 8px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: AdjustState.title;
+                font-size: 15px;
+                font-weight: 600;
+                color: Palette.foreground;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            CloseButton {
+                label: @tr("Close");
+                is-dark: root.is-dark;
+                clicked => {
+                    AdjustState.back();
+                }
+            }
+        }
+
+        scroll := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: list.preferred-height + 8px;
+            content-y <=> AdjustState.scroll-y;
+
+            list := VerticalLayout {
+                y: 2px;
+                width: scroll.visible-width;
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 10px;
+                alignment: start;
+
+                if AdjustState.message != "": Rectangle {
+                    border-radius: 6px;
+                    background: root.is-dark ? #433519 : #FFF4CE;
+                    border-width: 1px;
+                    border-color: root.is-dark ? #FCE10033 : #9D5D0033;
+
+                    VerticalLayout {
+                        padding: 10px;
+
+                        Text {
+                            text: AdjustState.message;
+                            font-size: 12px;
+                            color: Palette.foreground;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if !AdjustState.is-video: GroupTitle {
+                    text: @tr("Video behind it");
+                    is-dark: root.is-dark;
+                }
+
+                if !AdjustState.is-video: HorizontalLayout {
+                    spacing: 8px;
+
+                    if AdjustState.back-name != "" && !AdjustState.back-missing: Rectangle {
+                        width: 68px;
+                        height: 40px;
+                        border-radius: 4px;
+                        clip: true;
+                        background: Palette.alternate-background;
+
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: AdjustState.back-picture;
+                            image-fit: cover;
+                            accessible-role: none;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 40px;
+                        text: AdjustState.back-name == "" ? @tr("None") : (AdjustState.back-missing ? @tr("File not found") + ": " + AdjustState.back-name : AdjustState.back-name);
+                        font-size: 13px;
+                        color: AdjustState.back-name == "" ? (root.is-dark ? #FFFFFFA0 : #00000099) : Palette.foreground;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if AdjustState.back-name != "": VerticalLayout {
+                        alignment: center;
+
+                        CloseButton {
+                            label: @tr("Remove video");
+                            is-dark: root.is-dark;
+                            clicked => {
+                                AdjustState.clear-back();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Button {
+                            text: AdjustState.back-name == "" ? @tr("Choose") : @tr("Change");
+                            accessible-label: self.text + ", " + @tr("Video behind it");
+                            clicked => {
+                                AdjustState.pick-back();
+                            }
+                        }
+                    }
+                }
+
+                if AdjustState.rows.length > 0 || AdjustState.has-layers || AdjustState.has-code: Rectangle {
+                    height: 2px;
+                }
+
+                if AdjustState.rows.length > 0 || AdjustState.has-layers || AdjustState.has-code: GroupTitle {
+                    text: @tr("This wallpaper");
+                    is-dark: root.is-dark;
+                }
+
+                if AdjustState.has-layers || AdjustState.has-code: HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+
+                    if AdjustState.has-layers: IconTextButton {
+                        icon: "\u{E70F}";
+                        label: @tr("Edit layers");
+                        is-dark: root.is-dark;
+                        clicked => {
+                            AdjustState.edit-layers();
+                        }
+                    }
+
+                    if AdjustState.has-code: IconTextButton {
+                        icon: "\u{E943}";
+                        label: @tr("Edit code");
+                        is-dark: root.is-dark;
+                        clicked => {
+                            AdjustState.edit-code();
+                        }
+                    }
+                }
+
+                for row[i] in AdjustState.rows: OptionView {
+                    option: row;
+                    is-dark: root.is-dark;
+                    set-on(on) => {
+                        AdjustState.set-on(i, on);
+                    }
+                    set-number(number) => {
+                        AdjustState.set-number(i, number);
+                    }
+                    set-choice(choice) => {
+                        AdjustState.set-choice(i, choice);
+                    }
+                    set-text(text) => {
+                        AdjustState.set-text(i, text);
+                    }
+                    pick-color => {
+                        AdjustState.pick-color(i);
+                    }
+                    pick-file => {
+                        AdjustState.pick-file(i);
+                    }
+                    clear-file => {
+                        AdjustState.clear-file(i);
+                    }
+                }
+
+                Rectangle {
+                    height: 2px;
+                }
+
+                GroupTitle {
+                    text: @tr("Display");
+                    is-dark: root.is-dark;
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Fit");
+                        font-size: 13px;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+
+                    ComboBox {
+                        width: 172px;
+                        model: [@tr("Fill the display"), @tr("Show all of it"), @tr("Stretch")];
+                        current-index <=> AdjustState.fit;
+                        accessible-label: @tr("Fit");
+                        selected(_) => {
+                            AdjustState.set-fit(self.current-index);
+                        }
+                    }
+                }
+
+                if !AdjustState.is-video: HorizontalLayout {
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Graphics level");
+                        font-size: 13px;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+
+                    ComboBox {
+                        width: 172px;
+                        model: [@tr("Same as in Settings"), @tr("Saving"), @tr("Balanced"), @tr("Nice"), @tr("Max"), @tr("Custom")];
+                        current-index <=> AdjustState.level;
+                        accessible-label: @tr("Graphics level");
+                        selected(_) => {
+                            AdjustState.set-level(self.current-index);
+                        }
+                    }
+                }
+
+                if AdjustState.is-web: HorizontalLayout {
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Let this wallpaper use the internet");
+                        font-size: 13px;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Switch {
+                            checked <=> AdjustState.net;
+                            accessible-label: @tr("Let this wallpaper use the internet");
+                            toggled => {
+                                AdjustState.set-net(self.checked);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 0;
+            padding-left: 18px;
+            padding-right: 18px;
+            alignment: start;
+
+            Button {
+                text: @tr("Back to defaults");
+                clicked => {
+                    AdjustState.reset();
+                }
+            }
+        }
+    }
 }

@@ -1,5 +1,7 @@
 #![allow(unsafe_code)]
 
+use crate::dialogs;
+use crate::scene::tex;
 use crate::video;
 use std::mem::size_of;
 use std::path::Path;
@@ -326,7 +328,26 @@ pub fn thumbnail(path: &str) -> Option<Thumb> {
     let abs = std::path::absolute(Path::new(path)).ok()?;
     let wide = HSTRING::from(abs.as_os_str());
     let _com = ComScope::init_flexible(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
-    thumbnail_inner(&wide)
+    let first = thumbnail_inner(&wide)?;
+    let black = first.rgb.iter().all(|&b| b < 16);
+    if black && dialogs::is_one_of(&abs, "*.gif") {
+        return Some(middle_of(&abs, &first).unwrap_or(first));
+    }
+    Some(first)
+}
+
+/// Many animated previews begin black. Their middle says more, if it is a whole picture.
+fn middle_of(gif: &Path, first: &Thumb) -> Option<Thumb> {
+    let small = std::fs::metadata(gif).is_ok_and(|m| m.len() < 64 << 20);
+    let bytes = small.then(|| std::fs::read(gif).ok())??;
+    let all = tex::decode_middle(&tex::factory().ok()?, &bytes, THUMB_MAX as u32).ok()?;
+    let pixels = all.rgba.as_chunks::<4>().0;
+    let whole = all.w * first.height == all.h * first.width && pixels.iter().all(|p| p[3] == 255);
+    whole.then(|| Thumb {
+        width: all.w,
+        height: all.h,
+        rgb: pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(),
+    })
 }
 
 fn windows_wallpaper_inner(monitor_id: &str) -> Option<String> {

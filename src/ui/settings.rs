@@ -13,24 +13,29 @@ const GITHUB_URL: &str = "https://github.com/ductruongvu23/naptop";
 const GITHUB_LICENSE_URL: &str = "https://github.com/ductruongvu23/naptop/blob/main/LICENSE";
 const RELEASE_PAGE_PREFIX: &str = "https://github.com/ductruongvu23/naptop/";
 
+pub(super) fn open_external(target: &str) {
+    open_with("open", target);
+}
+
+/// Does what Windows would do with a file, a folder or an address. False when it cannot.
 #[allow(unsafe_code)]
-fn open_external(target: &str) {
+pub(super) fn open_with(verb: &str, target: &str) -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows_core::{HSTRING, w};
+    use windows_core::HSTRING;
 
-    // SAFETY: ShellExecuteW with null HWND and valid null-terminated wide strings launches
-    // the default browser or viewer for the given URL or local file path.
-    unsafe {
+    // SAFETY: Both texts outlive the call.
+    let done = unsafe {
         ShellExecuteW(
             None,
-            w!("open"),
+            &HSTRING::from(verb),
             &HSTRING::from(target),
             None,
             None,
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    done.0 as usize > 32
 }
 
 fn file_next_to_exe(name: &str) -> Option<PathBuf> {

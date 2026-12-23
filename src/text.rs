@@ -1,3 +1,6 @@
+use crate::library::Trouble;
+use crate::source::Problem;
+
 const LANG_VIETNAMESE: u16 = 0x2A;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,17 +74,17 @@ pub struct Strings {
     pub resting_n: &'static str,
     pub paused: &'static str,
     pub paused_n: &'static str,
-    pub missing: &'static str,
+    pub in_code: &'static str,
     pub failed: &'static str,
     pub not_added: &'static str,
     pub not_added_more: &'static str,
-    pub needs_codec: &'static str,
-    pub unreadable: &'static str,
     pub not_saved: &'static str,
     pub unsupported: &'static str,
     pub report: &'static str,
     pub no_media: &'static str,
     pub videos: &'static str,
+    pub pictures: &'static str,
+    pub wallpapers: &'static str,
 }
 
 pub fn strings(lang: Lang) -> Strings {
@@ -93,17 +96,17 @@ pub fn strings(lang: Lang) -> Strings {
             resting_n: "Màn hình {n} đang nghỉ",
             paused: "Đã tạm dừng",
             paused_n: "Màn hình {n} đã tạm dừng",
-            missing: "Không tìm thấy file",
+            in_code: "Trong mã có lỗi:",
             failed: "Không phát được ({code})",
-            not_added: "Không thêm được {file}.",
-            not_added_more: "Không thêm được {file} và {n} file khác.",
-            needs_codec: "Windows trên máy này chưa phát được video {codec}. Hãy dùng video H.264.",
-            unreadable: "File bị hỏng hoặc không phải video.",
+            not_added: "Không dùng được {file}.",
+            not_added_more: "Không dùng được {file} và {n} nền khác.",
             not_saved: "Không lưu được thay đổi ({code}).",
             unsupported: "Naptop chưa hỗ trợ bản Windows này.",
             report: "Hãy báo lỗi trên GitHub, ghi kèm số bản dựng {build}.",
             no_media: "Windows trên máy này thiếu Media Feature Pack nên chưa phát được video.\n\nHãy cài nó trong Settings, mục Optional features, rồi mở lại Naptop.",
             videos: "Video",
+            pictures: "Ảnh",
+            wallpapers: "Hình nền",
         },
         Lang::En => Strings {
             playing: "Playing",
@@ -112,18 +115,167 @@ pub fn strings(lang: Lang) -> Strings {
             resting_n: "Resting on display {n}",
             paused: "Paused",
             paused_n: "Paused on display {n}",
-            missing: "File not found",
+            in_code: "There is a mistake in the code:",
             failed: "Can't play ({code})",
-            not_added: "Couldn't add {file}.",
-            not_added_more: "Couldn't add {file} and {n} more.",
-            needs_codec: "Windows on this PC can't play {codec} video yet. Use an H.264 video instead.",
-            unreadable: "The file is damaged or isn't a video.",
+            not_added: "Couldn't use {file}.",
+            not_added_more: "Couldn't use {file} and {n} more.",
             not_saved: "Couldn't save the change ({code}).",
             unsupported: "Naptop doesn't support this version of Windows yet.",
             report: "Please report it on GitHub and include build {build}.",
             no_media: "Windows on this PC can't play videos yet, because the Media Feature Pack is missing.\n\nInstall it in Settings under Optional features, then open Naptop again.",
             videos: "Videos",
+            pictures: "Pictures",
+            wallpapers: "Wallpapers",
         },
+    }
+}
+
+/// Why a wallpaper cannot be used.
+pub struct Reason {
+    /// A few words for its tile.
+    pub short: String,
+    pub long: String,
+    /// A page that helps: the words on the button, and the address.
+    pub link: Option<(&'static str, String)>,
+}
+
+pub fn reason(problem: &Problem, lang: Lang) -> Reason {
+    let say = |vi: &'static str, en: &'static str| match lang {
+        Lang::Vi => vi,
+        Lang::En => en,
+    };
+    let mut link = None;
+    let (short, long) = match problem {
+        Problem::Missing => (
+            say("Không tìm thấy file", "File not found"),
+            say(
+                "File đã bị xóa hoặc chuyển đi chỗ khác.",
+                "The file was deleted or moved.",
+            ),
+        ),
+        Problem::ThreeD => (
+            say("Nền 3D, chưa chạy được", "3D, can't play yet"),
+            say(
+                "Naptop chưa chạy được nền 3D.",
+                "Naptop can't play 3D wallpapers yet.",
+            ),
+        ),
+        Problem::Program => (
+            say("Là chương trình, không chạy", "A program, not supported"),
+            say(
+                "Nền này là một chương trình. Naptop không chạy chương trình trong hình nền.",
+                "This wallpaper is a program. Naptop doesn't run programs in wallpapers.",
+            ),
+        ),
+        Problem::Address => (
+            say(
+                "Là địa chỉ web, chưa hỗ trợ",
+                "A web address, not supported",
+            ),
+            say(
+                "Nền này mở một địa chỉ web. Naptop chỉ chạy nền web có file trên máy.",
+                "This wallpaper opens a web address. Naptop only plays web wallpapers whose files are on this PC.",
+            ),
+        ),
+        Problem::Unsupported => (
+            say("Loại này chưa hỗ trợ", "Not supported yet"),
+            say(
+                "Naptop chưa hỗ trợ loại nền này.",
+                "Naptop doesn't support this kind of wallpaper yet.",
+            ),
+        ),
+        Problem::NeedsEngine => (
+            say("Cần có Wallpaper Engine", "Needs Wallpaper Engine"),
+            say(
+                "Nền này dùng file của Wallpaper Engine, nên máy phải cài sẵn Wallpaper Engine.",
+                "This wallpaper uses files of Wallpaper Engine, so that has to be installed on this PC.",
+            ),
+        ),
+        Problem::NeedsBase(id) => {
+            // The number comes from a stranger's file.
+            if id.bytes().all(|b| b.is_ascii_digit()) {
+                let page = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}");
+                link = Some((
+                    say("Mở nền gốc trên Steam", "Open the original on Steam"),
+                    page,
+                ));
+            }
+            (
+                say("Thiếu nền gốc", "The original is missing"),
+                say(
+                    "Nền này sửa từ một nền khác chưa có trên máy. Hãy đăng ký nền gốc trên Steam, đợi tải xong rồi thêm lại.",
+                    "This wallpaper changes another one that isn't on this PC. Subscribe to the original on Steam, wait until it is downloaded, then add this one again.",
+                ),
+            )
+        }
+        Problem::NeedsWebView => {
+            let page = "https://developer.microsoft.com/microsoft-edge/webview2/";
+            link = Some((say("Tải WebView2", "Get WebView2"), page.to_string()));
+            (
+                say("Thiếu WebView2", "Needs WebView2"),
+                say(
+                    "Nền web cần WebView2 của Microsoft, mà máy này chưa có.",
+                    "Web wallpapers need Microsoft's WebView2, which isn't on this PC.",
+                ),
+            )
+        }
+        Problem::NeedsCodec(codec) => {
+            return Reason {
+                short: say("Chưa phát được {}", "Can't play {}").replace("{}", codec),
+                long: say(
+                    "Windows trên máy này chưa phát được video {}. Hãy dùng video H.264.",
+                    "Windows on this PC can't play {} video yet. Use an H.264 video instead.",
+                )
+                .replace("{}", codec),
+                link: None,
+            };
+        }
+        Problem::Unreadable => (
+            say("File bị hỏng", "The file is damaged"),
+            say(
+                "File bị hỏng, hoặc không phải video hay hình nền.",
+                "The file is damaged, or isn't a video or a wallpaper.",
+            ),
+        ),
+        Problem::Broken(file) => {
+            let short = say("{} bị lỗi", "{} is broken").replace("{}", file);
+            return Reason {
+                long: format!("{short}."),
+                short,
+                link: None,
+            };
+        }
+    };
+    Reason {
+        short: short.into(),
+        long: long.into(),
+        link,
+    }
+}
+
+/// Why nothing was taken out of a .zip or .naptop, or found in a folder.
+pub fn package(trouble: &Trouble, lang: Lang) -> &'static str {
+    let (vi, en) = match trouble {
+        Trouble::Unsafe(_) => (
+            "File này chứa đường dẫn không an toàn nên Naptop không mở.",
+            "This file holds unsafe paths, so Naptop doesn't open it.",
+        ),
+        Trouble::TooLarge => (
+            "Bung ra thì file này lớn hơn 4 GB.",
+            "Unpacked, this file is larger than 4 GB.",
+        ),
+        Trouble::Empty => (
+            "Bên trong không có hình nền nào.",
+            "There is no wallpaper inside.",
+        ),
+        Trouble::Tool(_) => (
+            "Không giải nén được file này.",
+            "Couldn't unpack this file.",
+        ),
+    };
+    match lang {
+        Lang::Vi => vi,
+        Lang::En => en,
     }
 }
 

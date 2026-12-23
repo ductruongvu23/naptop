@@ -107,26 +107,40 @@ pub fn open(path: &Path, lang: Lang) -> Result<Source, Problem> {
     open_with(path, lang, &|| crate::library::engine().is_some())
 }
 
+/// The file that makes a folder a wallpaper. The first one there counts.
+const MANIFESTS: [&str; 4] = [
+    "project.json",
+    "naptop.json",
+    "LivelyInfo.json",
+    "index.html",
+];
+
+pub fn is_wallpaper(folder: &Path) -> bool {
+    MANIFESTS.iter().any(|name| folder.join(name).is_file())
+}
+
+/// The title and the picture of a wallpaper of Wallpaper Engine, also of one that cannot be used.
+pub fn label(folder: &Path) -> (String, Option<PathBuf>) {
+    let project = read_json(&folder.join("project.json"), "").unwrap_or_default();
+    let Some(obj) = project.as_object() else {
+        return (folder_name(folder), None);
+    };
+    let preview = obj.get("preview").and_then(Value::as_str);
+    let preview = preview.and_then(|p| existing_inside(folder, p));
+    (title_or_dir(obj, "title", folder), preview)
+}
+
 fn open_with(path: &Path, lang: Lang, has_engine: &dyn Fn() -> bool) -> Result<Source, Problem> {
     let path = abs_path(path)?;
     if path.is_dir() {
-        for (name, kind) in [
-            ("project.json", 0u8),
-            ("naptop.json", 1),
-            ("LivelyInfo.json", 2),
-            ("index.html", 3),
-        ] {
-            let candidate = path.join(name);
-            if candidate.is_file() {
-                return match kind {
-                    0 => open_engine(&candidate, lang, has_engine, true),
-                    1 => open_naptop(&candidate),
-                    2 => open_lively(&candidate),
-                    _ => open_plain_html(&candidate),
-                };
-            }
-        }
-        return Err(Problem::Missing);
+        let manifest = MANIFESTS.iter().map(|name| path.join(name));
+        return match manifest.enumerate().find(|(_, m)| m.is_file()) {
+            Some((0, m)) => open_engine(&m, lang, has_engine, true),
+            Some((1, m)) => open_naptop(&m),
+            Some((2, m)) => open_lively(&m),
+            Some((_, m)) => open_plain_html(&m),
+            None => Err(Problem::Missing),
+        };
     }
     if !path.is_file() {
         return Err(Problem::Missing);

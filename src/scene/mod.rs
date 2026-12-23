@@ -18,7 +18,7 @@ pub mod run;
 mod script;
 mod setting;
 mod shader;
-mod tex;
+pub mod tex;
 mod text;
 mod value;
 

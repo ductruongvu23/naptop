@@ -5,16 +5,22 @@ mod library;
 mod settings;
 
 use crate::background::Remote;
+use crate::cage::{self, Order};
 use crate::desktop::{self, Monitor};
+use crate::dialogs::Owner;
+use crate::look::{Adjust, Look};
+use crate::probe::{self, Verdict};
 use crate::settings::{self as app_settings, Settings};
+use crate::source::{Kind, Problem, Source};
 use crate::state::Status;
 use crate::text::{self, Lang};
-use crate::update;
+use crate::{update, web};
 use library::{Banner, LibraryState};
 use settings::SettingsState;
 use slint::private_unstable_api::re_exports::WindowInner;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, Weak};
 use std::cell::RefCell;
@@ -50,6 +56,32 @@ pub(super) fn ensure_background_running() {
     }
 }
 
+/// Whether a wallpaper plays on this PC. Takes a second or so.
+fn plays(source: &Source, lang: Lang) -> Result<(), Problem> {
+    match source.kind {
+        Kind::Video => match probe::check(&source.main_file().to_string_lossy()) {
+            Verdict::Playable => Ok(()),
+            Verdict::NeedsCodec(codec) => Err(Problem::NeedsCodec(codec)),
+            Verdict::Unreadable => Err(Problem::Unreadable),
+        },
+        Kind::Web => web::available().then_some(()).ok_or(Problem::NeedsWebView),
+        Kind::Scene => {
+            let order = Order {
+                source: source.clone(),
+                adjust: Adjust::default(),
+                look: Look::default(),
+                size: (640, 360),
+                refresh: 60,
+                at: 0.0,
+                card: None,
+                lang,
+            };
+            cage::try_out(&order).map(drop)
+        }
+    }
+}
+
+type PlaysOp = Arc<dyn Fn(&Source, Lang) -> Result<(), Problem> + Send + Sync>;
 type PathOp = Arc<dyn Fn(&Path) -> windows_core::Result<()> + Send + Sync>;
 type CheckOp = Arc<dyn Fn() -> Result<Option<update::Release>, update::Trouble> + Send + Sync>;
 type DownloadOp = Arc<
@@ -62,6 +94,7 @@ type DownloadOp = Arc<
 #[derive(Clone)]
 pub(super) struct Services {
     pub data_dir: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    pub plays: PlaysOp,
     pub recycle: PathOp,
     pub current_version: Arc<dyn Fn() -> update::Version + Send + Sync>,
     pub check_update: CheckOp,
@@ -74,6 +107,7 @@ impl Services {
     fn live() -> Self {
         Self {
             data_dir: Arc::new(crate::library::data),
+            plays: Arc::new(plays),
             recycle: Arc::new(crate::library::recycle),
             current_version: Arc::new(update::current),
             check_update: Arc::new(update::newer),
@@ -96,6 +130,8 @@ struct Controller {
     monitors: Vec<Monitor>,
     accent: Option<[u8; 3]>,
     lib: LibraryState,
+    add: add::Found,
+    panel: Option<adjust::Panel>,
     page_settings: SettingsState,
 }
 
@@ -121,6 +157,8 @@ impl Controller {
             monitors,
             accent: app_settings::windows_accent(),
             lib: LibraryState::new(items, slots),
+            add: add::Found::default(),
+            panel: None,
             page_settings: SettingsState::new(general, saved_lang.as_deref(), current),
         }
     }
@@ -139,6 +177,8 @@ impl Controller {
             monitors: Vec::new(),
             accent: None,
             lib: LibraryState::new(items, Vec::new()),
+            add: add::Found::default(),
+            panel: None,
             page_settings: SettingsState::new(general, saved_lang.as_deref(), current),
         }
     }
@@ -147,12 +187,24 @@ impl Controller {
         let Some(win) = self.weak.upgrade() else {
             return;
         };
-        let t = text::strings(self.lang);
         win.set_monitor_count(self.monitors.len() as i32);
         win.set_target(self.lib.target_idx as i32);
-        let (title, body) = self.lib.banner.format(&t);
-        win.set_error_title(title.into());
-        win.set_error_text(body.into());
+        self.show_banner();
+    }
+
+    /// The window that Windows' own dialogs belong to.
+    fn owner(&self) -> Owner {
+        let mut handle = 0;
+        if let Some(win) = self.weak.upgrade() {
+            win.window().with_winit_window(|w| {
+                if let Ok(h) = w.window_handle()
+                    && let RawWindowHandle::Win32(h) = h.as_raw()
+                {
+                    handle = h.hwnd.get();
+                }
+            });
+        }
+        Owner(handle)
     }
 
     /// Slint takes the accent colour from DWM, which can still answer with an earlier one.
@@ -231,6 +283,7 @@ impl Controller {
         }
 
         self.sync_tiles();
+        self.show_trouble();
     }
 }
 
@@ -250,6 +303,18 @@ fn with_active_ctrl(f: impl FnOnce(Rc<RefCell<Controller>>)) {
     if let Some(ctrl) = ctrl {
         f(ctrl);
     }
+}
+
+/// Opens a file of text. The usual "open" would run a script and show a page in the browser.
+fn edit_file(file: &Path) {
+    if !settings::open_with("edit", &file.to_string_lossy()) {
+        let _ = Command::new("notepad.exe").arg(file).spawn();
+    }
+}
+
+/// Runs `f` on the window's thread. Nothing happens when the window is gone.
+fn on_ui(f: impl FnOnce(Rc<RefCell<Controller>>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || with_active_ctrl(f));
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
@@ -278,14 +343,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         window.set_busy(false);
         window.set_dragging(false);
         window.set_can_create(false);
-        window.set_can_adjust(false);
+        window.set_can_adjust(true);
         c.apply_header_and_banner();
         c.sync_tiles();
         c.sync_settings_to_window();
     }
 
     ctrl.borrow_mut().refresh_from_background();
-    library::spawn_initial_thumbs(&ctrl);
+    library::read_library(&ctrl);
     if ctrl.borrow().page_settings.general.update_check {
         settings::start_update_check(&ctrl, true);
     }
@@ -344,7 +409,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 c.lib.drop_flush_queued = false;
                                 std::mem::take(&mut c.lib.pending_drops)
                             };
-                            library::start_import_paths(&ctrl, paths);
+                            library::take_files(&ctrl, paths);
                         }
                     });
                 }
@@ -359,6 +424,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     add::wire(&window, &ctrl);
     adjust::wire(&window, &ctrl);
     create::wire(&window, &ctrl);
+    {
+        let c = ctrl.clone();
+        window.on_left(move |page| match page {
+            Page::Add => add::close(&c),
+            Page::Adjust => adjust::close(&c),
+            Page::Create => create::close(&c),
+            Page::Library | Page::Settings => {}
+        });
+    }
 
     let poll_timer = Timer::default();
     let poll_ctrl = ctrl.clone();
@@ -376,7 +450,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::library::{Badge, Banner, ImportFail, MOON, PAUSE, PLAY, badge};
+    use super::library::{Badge, Banner, MOON, PAUSE, PLAY, Why, Words, badge};
     use super::*;
     use slint::language::ColorScheme;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -416,6 +490,7 @@ pub(super) mod tests {
     pub(super) fn test_services() -> Services {
         Services {
             data_dir: Arc::new(|| None),
+            plays: Arc::new(|_, _| Ok(())),
             recycle: Arc::new(|_| Ok(())),
             current_version: Arc::new(|| [0, 2, 0]),
             check_update: Arc::new(|| Ok(None)),
@@ -693,7 +768,7 @@ pub(super) mod tests {
                         badge: SharedString::default(),
                         badge_icon: SharedString::default(),
                         selected: false,
-                        problem: t.missing.into(),
+                        problem: text::reason(&Problem::Missing, lang).short.into(),
                     });
                 } else {
                     list.push(Tile {
@@ -739,7 +814,7 @@ pub(super) mod tests {
                              mon_count: usize,
                              target_idx: usize,
                              tiles: ModelRc<Tile>,
-                             error: (String, String),
+                             error: Words,
                              paused: bool,
                              dragging: bool| {
             select_bundled_lang(lang);
@@ -750,6 +825,7 @@ pub(super) mod tests {
             win.set_tiles(tiles);
             win.set_error_title(error.0.into());
             win.set_error_text(error.1.into());
+            win.set_error_link(error.2.map_or("", |l| l.0).into());
             win.set_paused(paused);
             win.set_busy(false);
             win.set_dragging(dragging);
@@ -785,18 +861,13 @@ pub(super) mod tests {
                 win.set_settings_scroll_y(scroll_y);
             };
 
-        let vi_err = Banner::Import {
-            first_file: "canh-bien.mkv".into(),
-            more: 0,
-            reason: ImportFail::NeedsCodec("HEVC".into()),
-        }
-        .format(&text::strings(Lang::Vi));
-        let en_err = Banner::Import {
-            first_file: "sea.mkv".into(),
-            more: 2,
-            reason: ImportFail::NeedsCodec("HEVC".into()),
-        }
-        .format(&text::strings(Lang::En));
+        let codec = |name: &str, more| Banner::Unusable {
+            first: name.into(),
+            more,
+            why: Why::Wallpaper(Problem::NeedsCodec("HEVC".into())),
+        };
+        let vi_err = codec("canh-bien.mkv", 0).words(Lang::Vi);
+        let en_err = codec("sea.mkv", 2).words(Lang::En);
 
         // --- Library screenshots ---
         setup_library(
@@ -805,7 +876,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -817,7 +888,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -829,7 +900,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -841,7 +912,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -853,7 +924,7 @@ pub(super) mod tests {
             2,
             0,
             make_empty(),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -865,7 +936,7 @@ pub(super) mod tests {
             2,
             0,
             make_empty(),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -901,7 +972,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             true,
         );
@@ -913,7 +984,7 @@ pub(super) mod tests {
             3,
             3,
             make_tiles(Lang::En, None, false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -926,7 +997,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -945,7 +1016,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::En, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -967,7 +1038,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -984,7 +1055,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -998,7 +1069,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::En, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -1048,11 +1119,145 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
         render_scaled("library-200pct-dark-640x480-vi", 640, 480, 2.0);
+
+        // --- Add page ---
+        let setup_add = |scheme: ColorScheme, lang: Lang, count: usize| {
+            select_bundled_lang(lang);
+            win.global::<Palette>().set_color_scheme(scheme);
+            let names = [
+                "Hoàng hôn trên biển",
+                "Sương trên núi",
+                "Đồng hồ trong mưa",
+                "Rừng xanh",
+                "Cực quang",
+                "Thành phố về đêm, có tên rất dài",
+                "Tuyết rơi",
+                "Sao băng",
+            ];
+            let problem = |p: Problem| -> SharedString { text::reason(&p, lang).short.into() };
+            let tile = |i: usize| FoundTile {
+                name: names[i % names.len()].into(),
+                picture: if i == 7 {
+                    Image::default()
+                } else {
+                    pics[i % pics.len()].clone()
+                },
+                problem: match i {
+                    9 => problem(Problem::ThreeD),
+                    10 => problem(Problem::NeedsBase("1".into())),
+                    11 => problem(Problem::Program),
+                    _ => SharedString::default(),
+                },
+                added: i == 4,
+                chosen: matches!(i, 0 | 2 | 3),
+            };
+            let state = win.global::<AddState>();
+            state.set_tiles(ModelRc::new((0..count).map(tile).collect::<VecModel<_>>()));
+            state.set_chosen(3);
+            win.set_page(Page::Add);
+        };
+        setup_add(ColorScheme::Dark, Lang::Vi, 12);
+        render("add-dark-900x600-vi", 900, 600);
+        render("add-dark-640x480-vi", 640, 480);
+        setup_add(ColorScheme::Light, Lang::En, 12);
+        render("add-light-900x600-en", 900, 600);
+
+        // --- Adjust panel ---
+        let setup_adjust = |scheme: ColorScheme, lang: Lang, kind: usize, scroll: f32| {
+            setup_library(
+                scheme,
+                lang,
+                2,
+                0,
+                make_tiles(lang, Some(0), false, false),
+                Words::default(),
+                false,
+                false,
+            );
+            win.set_can_create(true);
+            win.set_can_adjust(true);
+            let state = win.global::<AdjustState>();
+            state.set_title("Đồng hồ trong mưa, bản có tên dài".into());
+            state.set_message(SharedString::default());
+            state.set_is_video(kind == 0);
+            state.set_is_web(kind == 2);
+            state.set_has_layers(kind == 3);
+            state.set_has_code(kind == 3);
+            state.set_back_name(if kind == 1 {
+                "mua-dem.mp4".into()
+            } else {
+                "".into()
+            });
+            state.set_back_picture(pics[4].clone());
+            state.set_back_missing(false);
+            state.set_fit(0);
+            state.set_level(0);
+            state.set_net(false);
+            let row = |kind, label: &str| OptionRow {
+                kind,
+                label: label.into(),
+                max: 100.0,
+                step: 1.0,
+                ..OptionRow::default()
+            };
+            let rows = vec![
+                row(OptionKind::Heading, "Đồng hồ"),
+                OptionRow {
+                    on: true,
+                    ..row(OptionKind::Switch, "Hiện giây")
+                },
+                OptionRow {
+                    number: 72.0,
+                    text: "72".into(),
+                    ..row(OptionKind::Slider, "Cỡ chữ")
+                },
+                OptionRow {
+                    choices: adjust::choices(["24 giờ", "12 giờ"].into_iter()),
+                    ..row(OptionKind::List, "Kiểu giờ")
+                },
+                OptionRow {
+                    color: Color::from_rgb_u8(0x5c, 0xc8, 0xff),
+                    ..row(OptionKind::Color, "Màu chữ")
+                },
+                OptionRow {
+                    text: "Xin chào".into(),
+                    ..row(OptionKind::Text, "Lời chào")
+                },
+                row(OptionKind::Note, "Để trống lời chào thì chỉ hiện giờ."),
+                OptionRow {
+                    on: true,
+                    text: "la-cay.png".into(),
+                    ..row(OptionKind::File, "Ảnh lá rơi")
+                },
+                row(OptionKind::File, "Âm thanh nền của tác giả"),
+            ];
+            let rows = if matches!(kind, 1 | 2) {
+                rows
+            } else {
+                Vec::new()
+            };
+            state.set_rows(ModelRc::new(VecModel::from(rows)));
+            state.set_scroll_y(scroll);
+            win.set_page(Page::Adjust);
+        };
+        setup_adjust(ColorScheme::Dark, Lang::Vi, 1, 0.0);
+        render("adjust-dark-900x600-vi", 900, 600);
+        setup_adjust(ColorScheme::Dark, Lang::Vi, 1, -200.0);
+        render("adjust-bottom-dark-900x600-vi", 900, 600);
+        setup_adjust(ColorScheme::Light, Lang::En, 2, -300.0);
+        render("adjust-web-light-900x600-en", 900, 600);
+        setup_adjust(ColorScheme::Light, Lang::Vi, 0, 0.0);
+        render("adjust-video-light-900x600-vi", 900, 600);
+        setup_adjust(ColorScheme::Dark, Lang::Vi, 3, 0.0);
+        win.global::<AdjustState>().set_message(
+            "Trong mã có lỗi:\nscript.js:12: ReferenceError: layr is not defined".into(),
+        );
+        render("adjust-own-dark-640x480-vi", 640, 480);
 
         // Reset scale factor to 1.0 for README renders and keyboard tests
         sw_window
@@ -1102,7 +1307,7 @@ pub(super) mod tests {
             2,
             0,
             make_tiles(Lang::Vi, Some(0), false, false),
-            (String::new(), String::new()),
+            Words::default(),
             false,
             false,
         );
@@ -1201,5 +1406,103 @@ pub(super) mod tests {
             Page::Library,
             "Escape should return to Library page"
         );
+
+        // --- Keyboard navigation test: Add page ---
+        let log = Rc::new(RefCell::new(Vec::<String>::new()));
+        let note = |what: &'static str| {
+            let log = log.clone();
+            move || log.borrow_mut().push(what.into())
+        };
+        let taken = || std::mem::take(&mut *log.borrow_mut()).join(" ");
+        use slint::platform::Key as K;
+        let state = win.global::<AddState>();
+        state.on_back(note("back"));
+        state.on_add(note("add"));
+        state.on_pick_files(note("files"));
+        {
+            let log = log.clone();
+            state.on_toggle(move |i| log.borrow_mut().push(i.to_string()));
+        }
+        setup_add(ColorScheme::Dark, Lang::Vi, 12);
+        let go = |keys: &[K]| keys.iter().for_each(|k| press((*k).into()));
+        slint::platform::update_timers_and_animations();
+        go(&[
+            K::Tab,
+            K::Return,
+            K::Tab,
+            K::Space,
+            K::RightArrow,
+            K::RightArrow,
+            K::Space,
+        ]);
+        go(&[K::DownArrow, K::Return, K::LeftArrow, K::UpArrow, K::Return]);
+        assert_eq!(taken(), "back 0 2 5 1");
+        // Tab leaves the tiles, and comes back to the one it left.
+        go(&[
+            K::Tab,
+            K::Return,
+            K::Tab,
+            K::Return,
+            K::Backtab,
+            K::Backtab,
+            K::Return,
+        ]);
+        go(&[K::Escape]);
+        assert_eq!(taken(), "files add 1 back");
+
+        // --- Keyboard navigation test: Adjust panel ---
+        let state = win.global::<AdjustState>();
+        state.on_back(note("back"));
+        state.on_pick_back(note("pick"));
+        state.on_clear_back(note("clear"));
+        state.on_reset(note("reset"));
+        {
+            let log = log.clone();
+            state.on_set_on(move |i, on| log.borrow_mut().push(format!("{i}={on}")));
+        }
+        {
+            let log = log.clone();
+            state.on_set_number(move |i, n| log.borrow_mut().push(format!("{i}={n}")));
+        }
+        setup_adjust(ColorScheme::Dark, Lang::Vi, 1, 0.0);
+        slint::platform::update_timers_and_animations();
+        go(&[K::Escape]);
+        assert_eq!(
+            taken(),
+            "back",
+            "the panel has the keyboard as soon as it opens"
+        );
+        // Close, remove the video, choose another one, the switch, the slider.
+        go(&[K::Tab, K::Return, K::Tab, K::Return, K::Tab, K::Return]);
+        go(&[K::Tab, K::Space, K::Tab, K::RightArrow]);
+        assert_eq!(taken(), "back clear pick 1=false 2=73");
+
+        // --- A wallpaper far down is scrolled to ---
+        let seen = Rc::new(RefCell::new((0, 0)));
+        {
+            let seen = seen.clone();
+            win.on_seen(move |first, last| *seen.borrow_mut() = (first, last));
+        }
+        let mut many: Vec<Tile> = make_tiles(Lang::Vi, Some(0), false, false).iter().collect();
+        many.extend(vec![many[1].clone(); 40]);
+        let many = ModelRc::new(VecModel::from(many));
+        setup_library(
+            ColorScheme::Dark,
+            Lang::Vi,
+            2,
+            0,
+            many,
+            Words::default(),
+            false,
+            false,
+        );
+        slint::platform::update_timers_and_animations();
+        assert_eq!(seen.borrow().0, 0);
+        win.set_show_tile(30);
+        slint::platform::update_timers_and_animations();
+        slint::platform::update_timers_and_animations();
+        assert_eq!(win.get_show_tile(), -1);
+        let (first, last) = *seen.borrow();
+        assert!(first > 0 && first <= 30 && last >= 30, "{first} to {last}");
     }
 }

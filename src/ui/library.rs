@@ -1,19 +1,24 @@
 use super::{
-    Controller, SettingsWindow, Tile, add, adjust, create, path_key, same_path, with_active_ctrl,
+    Controller, Page, SettingsWindow, Tile, add, adjust, create, on_ui, path_key, same_path,
 };
 use crate::background::Remote;
-use crate::dialogs::{self, Owner};
-use crate::probe::{self, Thumb, Verdict};
+use crate::dialogs;
+use crate::library::{self, Trouble};
+use crate::probe::{self, Thumb};
+use crate::source::{self, Kind, Problem, Source};
 use crate::state::Status;
-use crate::text;
-use slint::winit_030::WinitWindowAccessor;
-use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::{ComponentHandle, Image, Model, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer};
+use crate::text::{self, Lang};
+use slint::{Image, Model, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
+
+/// Files that are unpacked into Naptop's own folder. Everything else plays from where it is.
+const PACKAGES: &str = "*.zip;*.naptop";
+/// What stands for a whole folder.
+const MANIFESTS: &str = "*.html;*.json";
 
 pub const PLAY: char = '\u{E768}';
 pub const PAUSE: char = '\u{E769}';
@@ -26,56 +31,104 @@ pub struct Badge {
     pub selected: bool,
 }
 
+/// Why a wallpaper was not added.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ImportFail {
-    NeedsCodec(String),
-    Unreadable,
+pub(super) enum Why {
+    Wallpaper(Problem),
+    Package(Trouble),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Banner {
     None,
-    Import {
-        first_file: String,
+    /// The first wallpaper that could not be used, and how many more there are.
+    Unusable {
+        first: String,
         more: usize,
-        reason: ImportFail,
+        why: Why,
     },
     NotSaved(i32),
     Unsupported(String),
 }
 
+/// What the banner says: its title, more words, and a button that opens a page.
+pub(super) type Words = (String, String, Option<(&'static str, String)>);
+
 impl Banner {
-    pub(super) fn format(&self, t: &text::Strings) -> (String, String) {
+    pub(super) fn words(&self, lang: Lang) -> Words {
+        let t = text::strings(lang);
         match self {
-            Banner::None => (String::new(), String::new()),
-            Banner::Import {
-                first_file,
-                more,
-                reason,
-            } => {
-                let title = if *more == 0 {
-                    t.not_added.replace("{file}", first_file)
-                } else {
-                    t.not_added_more
-                        .replace("{file}", first_file)
-                        .replace("{n}", &more.to_string())
+            Banner::None => Words::default(),
+            Banner::Unusable { first, more, why } => {
+                let title = match more {
+                    0 => t.not_added.to_string(),
+                    n => t.not_added_more.replace("{n}", &n.to_string()),
                 };
-                let text = match reason {
-                    ImportFail::NeedsCodec(codec) => t.needs_codec.replace("{codec}", codec),
-                    ImportFail::Unreadable => t.unreadable.to_string(),
-                };
-                (title, text)
+                let title = title.replace("{file}", first);
+                match why {
+                    Why::Wallpaper(problem) => {
+                        let reason = text::reason(problem, lang);
+                        (title, reason.long, reason.link)
+                    }
+                    Why::Package(trouble) => (title, text::package(trouble, lang).into(), None),
+                }
             }
-            Banner::NotSaved(code) => (
-                t.not_saved
-                    .replace("{code}", &format!("0x{:08X}", *code as u32)),
-                String::new(),
-            ),
+            Banner::NotSaved(code) => {
+                let code = format!("0x{:08X}", *code as u32);
+                (t.not_saved.replace("{code}", &code), String::new(), None)
+            }
             Banner::Unsupported(build) => (
                 t.unsupported.to_string(),
                 t.report.replace("{build}", build),
+                None,
             ),
         }
+    }
+}
+
+/// What the window knows about a wallpaper after its files were read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Known {
+    pub title: String,
+    /// The file that its picture is made of.
+    pub picture: Option<PathBuf>,
+    pub problem: Option<Problem>,
+}
+
+impl Known {
+    fn of(source: &Source) -> Known {
+        let video = (source.kind == Kind::Video).then(|| source.main_file());
+        Known {
+            title: source.title.clone(),
+            picture: source.preview.clone().or(video),
+            problem: None,
+        }
+    }
+
+    fn bad(path: &Path, problem: Problem) -> Known {
+        Known {
+            title: title_of(path),
+            picture: None,
+            problem: Some(problem),
+        }
+    }
+
+    pub(super) fn read(path: &Path, lang: Lang) -> Known {
+        match source::open(path, lang) {
+            Ok(source) => Known::of(&source),
+            Err(problem) => Known::bad(path, problem),
+        }
+    }
+}
+
+/// How to call a wallpaper that cannot be opened.
+fn title_of(path: &Path) -> String {
+    if path.is_dir() {
+        return source::label(path).0;
+    }
+    match path.parent() {
+        Some(folder) if dialogs::is_one_of(path, MANIFESTS) => source::label(folder).0,
+        _ => tile_stem(&path.to_string_lossy()),
     }
 }
 
@@ -96,9 +149,13 @@ pub(super) struct LibraryState {
     pub banner: Banner,
     pub unsupported_dismissed: bool,
     pub pending_remove: Option<PendingRemove>,
-    pub video_thumbs: HashMap<String, Image>,
+    pub known: HashMap<String, Known>,
+    pub pictures: HashMap<String, Image>,
+    /// The wallpapers whose picture was read or is being read.
+    pub asked: HashSet<String>,
+    /// The first and the last tile on the screen.
+    pub seen: (usize, usize),
     pub wallpaper_thumbs: HashMap<String, Image>,
-    pub missing_paths: HashSet<String>,
     pub tiles_model: Rc<slint::VecModel<Tile>>,
     pub pending_drops: Vec<String>,
     pub drop_flush_queued: bool,
@@ -116,9 +173,11 @@ impl LibraryState {
             banner: Banner::None,
             unsupported_dismissed: false,
             pending_remove: None,
-            video_thumbs: HashMap::new(),
+            known: HashMap::new(),
+            pictures: HashMap::new(),
+            asked: HashSet::new(),
+            seen: (0, 0),
             wallpaper_thumbs: HashMap::new(),
-            missing_paths: HashSet::new(),
             tiles_model: Rc::new(slint::VecModel::default()),
             pending_drops: Vec::new(),
             drop_flush_queued: false,
@@ -130,13 +189,6 @@ fn tile_stem(path: &str) -> String {
     let p = Path::new(path);
     p.file_stem()
         .or_else(|| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string())
-}
-
-fn file_label(path: &str) -> String {
-    Path::new(path)
-        .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string())
 }
@@ -319,12 +371,72 @@ impl Controller {
             return;
         }
         self.lib.banner = banner;
+        self.show_banner();
+    }
+
+    pub(super) fn show_banner(&self) {
         if let Some(win) = self.weak.upgrade() {
-            let t = text::strings(self.lang);
-            let (title, body) = self.lib.banner.format(&t);
+            let (title, body, link) = self.lib.banner.words(self.lang);
             win.set_error_title(title.into());
             win.set_error_text(body.into());
+            win.set_error_link(link.map_or("", |l| l.0).into());
         }
+    }
+
+    pub(super) fn set_busy(&mut self, busy: bool) {
+        self.lib.busy = busy;
+        if let Some(win) = self.weak.upgrade() {
+            win.set_busy(busy);
+            win.set_to_try(0);
+        }
+    }
+
+    pub(super) fn title(&self, path: &str) -> String {
+        let known = self.lib.known.get(&path_key(path));
+        known.map_or_else(|| title_of(Path::new(path)), |k| k.title.clone())
+    }
+
+    /// The wallpapers of the chosen display, or of all of them.
+    pub(super) fn used(&self) -> Vec<String> {
+        let slots = self.targeted_monitor_indices().into_iter();
+        slots
+            .filter_map(|i| self.lib.slots.get(i)?.0.clone())
+            .collect()
+    }
+
+    /// The tile of a wallpaper. Tile 0 is Windows' own.
+    pub(super) fn tile_of(&self, path: &str) -> Option<usize> {
+        let at = self.lib.items.iter().position(|p| same_path(p, path));
+        at.map(|i| i + 1)
+    }
+
+    pub(super) fn learn(&mut self, path: &str, known: Known) {
+        self.lib.known.insert(path_key(path), known);
+        self.sync_tiles();
+    }
+
+    pub(super) fn forget(&mut self, path: &str) {
+        let key = path_key(path);
+        self.lib.known.remove(&key);
+        self.lib.pictures.remove(&key);
+        self.lib.asked.remove(&key);
+    }
+
+    /// The tiles on the screen that need a picture, and the files to read it from.
+    fn pictures_to_read(&mut self) -> Vec<(String, PathBuf)> {
+        let (first, last) = self.lib.seen;
+        let mut wanted = Vec::new();
+        let on_screen = self.lib.items.iter().skip(first.saturating_sub(1));
+        for path in on_screen.take(last + 1 - first) {
+            let key = path_key(path);
+            let known = self.lib.known.get(&key);
+            if let Some(file) = known.and_then(|k| k.picture.clone())
+                && self.lib.asked.insert(key.clone())
+            {
+                wanted.push((key, file));
+            }
+        }
+        wanted
     }
 
     pub(super) fn record_save_error(&mut self, err: windows_core::Error) {
@@ -356,7 +468,7 @@ impl Controller {
             && let Some(folder) = managed_wallpaper_folder(Path::new(&path), &data_dir)
         {
             self.lib.pending_remove = Some(PendingRemove {
-                name: tile_stem(&path),
+                name: self.title(&path),
                 path,
                 folder,
             });
@@ -386,9 +498,7 @@ impl Controller {
             self.record_save_error(err);
             return false;
         }
-        let key = path_key(path);
-        self.lib.video_thumbs.remove(&key);
-        self.lib.missing_paths.remove(&key);
+        self.forget(path);
         self.lib.items = self.settings.library();
         for slot in &mut self.lib.slots {
             if slot.0.as_deref().is_some_and(|p| same_path(p, path)) {
@@ -426,22 +536,32 @@ impl Controller {
 
         for path in &self.lib.items {
             let key = path_key(path);
-            let mut failed_code: Option<i32> = None;
-            let mut status_missing = false;
-            for (assigned, status) in &self.lib.slots {
-                if assigned.as_deref().is_some_and(|p| same_path(p, path)) {
-                    match *status {
-                        Status::Failed(code) => failed_code = Some(code),
-                        Status::Missing => status_missing = true,
-                        _ => {}
-                    }
-                }
-            }
-            let problem = if let Some(code) = failed_code {
+            let known = self.lib.known.get(&key);
+            let states = self.lib.slots.iter().filter_map(|(assigned, status)| {
+                let same = assigned.as_deref().is_some_and(|p| same_path(p, path));
+                same.then_some(*status)
+            });
+            let states: Vec<Status> = states.collect();
+            let plays = states
+                .iter()
+                .any(|s| matches!(s, Status::Playing | Status::Resting | Status::UserPaused));
+            let failed = states.iter().find_map(|s| match s {
+                Status::Failed(code) => Some(*code),
+                _ => None,
+            });
+            let why = known.and_then(|k| k.problem.clone());
+            let missing = states
+                .contains(&Status::Missing)
+                .then_some(Problem::Missing);
+            let problem = if plays {
+                String::new()
+            } else if let Some(why) = why {
+                text::reason(&why, self.lang).short
+            } else if let Some(code) = failed {
                 t.failed
                     .replace("{code}", &format!("0x{:08X}", code as u32))
-            } else if status_missing || self.lib.missing_paths.contains(&key) {
-                t.missing.to_string()
+            } else if let Some(why) = missing {
+                text::reason(&why, self.lang).short
             } else {
                 String::new()
             };
@@ -467,10 +587,15 @@ impl Controller {
                 (String::new(), String::new(), assigned_to_target)
             };
 
-            let picture = self.lib.video_thumbs.get(&key).cloned().unwrap_or_default();
+            // Until its files are read, the name of a folder's main file says nothing.
+            let name = match known {
+                Some(known) => known.title.clone(),
+                None if dialogs::is_one_of(Path::new(path), MANIFESTS) => String::new(),
+                None => tile_stem(path),
+            };
             tiles.push(Tile {
-                name: tile_stem(path).into(),
-                picture,
+                name: name.into(),
+                picture: self.lib.pictures.get(&key).cloned().unwrap_or_default(),
                 badge: badge_text.into(),
                 badge_icon: badge_icon.into(),
                 selected,
@@ -501,7 +626,7 @@ impl Controller {
         }
     }
 
-    pub(super) fn apply_video_to_target(&mut self, path: Option<&str>) {
+    pub(super) fn apply_to_target(&mut self, path: Option<&str>) {
         let indices = self.targeted_monitor_indices();
         for idx in indices {
             let id = self.monitors[idx].id.clone();
@@ -546,257 +671,245 @@ pub(super) fn spawn_wallpaper_thumbs(monitor_ids: Vec<String>) {
         for id in monitor_ids {
             if let Some(thumb) = probe::windows_wallpaper(&id).and_then(|wp| probe::thumbnail(&wp))
             {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_active_ctrl(|ctrl| {
-                        let mut c = ctrl.borrow_mut();
-                        c.lib.wallpaper_thumbs.insert(id, thumb_to_image(&thumb));
-                        c.sync_tiles();
-                    });
+                on_ui(move |ctrl| {
+                    let mut c = ctrl.borrow_mut();
+                    c.lib.wallpaper_thumbs.insert(id, thumb_to_image(&thumb));
+                    c.sync_tiles();
                 });
             }
         }
     });
 }
 
-pub(super) fn spawn_initial_thumbs(ctrl: &Rc<RefCell<Controller>>) {
-    let monitor_ids: Vec<String> = ctrl
-        .borrow()
-        .monitors
-        .iter()
-        .map(|m| m.id.clone())
-        .collect();
-    let library: Vec<String> = ctrl.borrow().lib.items.clone();
-
-    spawn_wallpaper_thumbs(monitor_ids);
-
-    if library.is_empty() {
-        return;
-    }
+/// Reads the files of the whole library, for their names, pictures and problems.
+pub(super) fn read_library(ctrl: &Rc<RefCell<Controller>>) {
+    let (ids, paths, lang) = {
+        let c = ctrl.borrow();
+        let ids = c.monitors.iter().map(|m| m.id.clone()).collect();
+        (ids, c.lib.items.clone(), c.lang)
+    };
+    spawn_wallpaper_thumbs(ids);
     std::thread::spawn(move || {
-        for path in library {
-            let exists = Path::new(&path).exists();
-            let thumb = if exists {
-                probe::thumbnail(&path)
-            } else {
-                None
-            };
-            let _ = slint::invoke_from_event_loop(move || {
-                with_active_ctrl(|ctrl| {
-                    let mut c = ctrl.borrow_mut();
-                    let key = path_key(&path);
-                    if exists {
-                        c.lib.missing_paths.remove(&key);
-                        if let Some(t) = thumb {
-                            c.lib.video_thumbs.insert(key, thumb_to_image(&t));
-                        }
-                    } else {
-                        c.lib.missing_paths.insert(key);
-                    }
-                    c.sync_tiles();
-                });
+        for path in paths {
+            let known = Known::read(Path::new(&path), lang);
+            on_ui(move |ctrl| {
+                ctrl.borrow_mut().learn(&path, known);
+                load_pictures(&ctrl);
             });
         }
     });
 }
 
-pub(super) fn start_import_paths(ctrl: &Rc<RefCell<Controller>>, paths: Vec<String>) {
-    if paths.is_empty() {
+/// Reads the pictures that the tiles on the screen still need.
+pub(super) fn load_pictures(ctrl: &Rc<RefCell<Controller>>) {
+    let wanted = ctrl.borrow_mut().pictures_to_read();
+    if wanted.is_empty() {
         return;
     }
-    {
-        let mut c = ctrl.borrow_mut();
-        if c.lib.busy {
-            return;
+    std::thread::spawn(move || {
+        for (key, file) in wanted {
+            let Some(thumb) = probe::thumbnail(&file.to_string_lossy()) else {
+                continue;
+            };
+            on_ui(move |ctrl| {
+                let mut c = ctrl.borrow_mut();
+                // It may have been removed in the meantime.
+                if c.lib.asked.contains(&key) {
+                    c.lib.pictures.insert(key, thumb_to_image(&thumb));
+                    c.sync_tiles();
+                }
+            });
         }
-        c.lib.busy = true;
-        if matches!(c.lib.banner, Banner::Import { .. } | Banner::NotSaved(_)) {
+    });
+}
+
+/// The wallpapers that a file or folder stands for. A folder that is none itself stands for those
+/// directly in it.
+fn wallpapers_in(path: &Path) -> Vec<PathBuf> {
+    if !path.is_dir() || source::is_wallpaper(path) {
+        return vec![path.to_path_buf()];
+    }
+    let usable = |p: &PathBuf| {
+        let ends = |endings| dialogs::is_one_of(p, endings);
+        if p.is_dir() {
+            source::is_wallpaper(p)
+        } else {
+            ends(dialogs::VIDEOS) || ends(PACKAGES) || ends("*.html")
+        }
+    };
+    let inside = std::fs::read_dir(path).into_iter().flatten().flatten();
+    let mut found: Vec<PathBuf> = inside.map(|e| e.path()).filter(usable).collect();
+    found.sort();
+    found
+}
+
+/// Opens and tries out a wallpaper. Files that hold a whole folder are unpacked into `wallpapers`.
+fn try_one(
+    path: &Path,
+    lang: Lang,
+    wallpapers: Option<&Path>,
+    plays: &dyn Fn(&Source, Lang) -> Result<(), Problem>,
+) -> Result<Source, Why> {
+    let open = |path: &Path| {
+        let source = source::open(path, lang)?;
+        plays(&source, lang).map(|()| source)
+    };
+    if !dialogs::is_one_of(path, PACKAGES) {
+        return open(path).map_err(Why::Wallpaper);
+    }
+    let nowhere = || Why::Package(Trouble::Tool(String::new()));
+    let folder = library::unpack(path, wallpapers.ok_or_else(nowhere)?).map_err(Why::Package)?;
+    open(&folder).map_err(|problem| {
+        let _ = std::fs::remove_dir_all(&folder); // `unpack` made it just now.
+        match problem {
+            Problem::Missing => Why::Package(Trouble::Empty),
+            other => Why::Wallpaper(other),
+        }
+    })
+}
+
+/// Tries out each wallpaper, adds the good ones and uses the first of them at once.
+pub(super) fn import(ctrl: &Rc<RefCell<Controller>>, paths: Vec<String>) {
+    if paths.is_empty() || ctrl.borrow().lib.busy {
+        return;
+    }
+    let (lang, services) = {
+        let mut c = ctrl.borrow_mut();
+        c.set_busy(true);
+        if matches!(c.lib.banner, Banner::Unusable { .. } | Banner::NotSaved(_)) {
             c.set_banner(Banner::None);
         }
-        if let Some(win) = c.weak.upgrade() {
-            win.set_busy(true);
-        }
-    }
+        (c.lang, c.services.clone())
+    };
 
     std::thread::spawn(move || {
-        let mut results = Vec::with_capacity(paths.len());
+        let wallpapers = (services.data_dir)().map(|d| d.join("Wallpapers"));
+        let mut all = Vec::new();
+        let mut bad = Vec::new();
         for path in paths {
-            let verdict = probe::check(&path);
-            let thumb = if verdict == Verdict::Playable {
-                probe::thumbnail(&path)
-            } else {
-                None
-            };
-            results.push((path, verdict, thumb));
+            let path = PathBuf::from(path);
+            let found = wallpapers_in(&path);
+            if found.is_empty() {
+                bad.push((title_of(&path), Why::Package(Trouble::Empty)));
+            }
+            all.extend(found);
         }
-        let _ = slint::invoke_from_event_loop(move || {
-            with_active_ctrl(|ctrl| {
-                let mut first_playable: Option<String> = None;
-                let mut failures: Vec<(String, ImportFail)> = Vec::new();
-                let mut had_save_err = false;
-                {
-                    let mut c = ctrl.borrow_mut();
-                    c.lib.busy = false;
-                    if let Some(win) = c.weak.upgrade() {
-                        win.set_busy(false);
-                    }
-
-                    for (path, verdict, thumb) in results {
-                        match verdict {
-                            Verdict::Playable => {
-                                if let Err(err) = c.settings.add(&path) {
-                                    c.record_save_error(err);
-                                    had_save_err = true;
-                                } else {
-                                    let key = path_key(&path);
-                                    c.lib.missing_paths.remove(&key);
-                                    if let Some(t) = thumb {
-                                        c.lib.video_thumbs.insert(key, thumb_to_image(&t));
-                                    }
-                                    if first_playable.is_none() {
-                                        first_playable = Some(path);
-                                    }
-                                }
-                            }
-                            Verdict::NeedsCodec(codec) => {
-                                failures.push((path, ImportFail::NeedsCodec(codec)));
-                            }
-                            Verdict::Unreadable => {
-                                failures.push((path, ImportFail::Unreadable));
-                            }
-                        }
-                    }
-
-                    c.lib.items = c.settings.library();
-                    if let Some(play_path) = first_playable.as_deref() {
-                        c.apply_video_to_target(Some(play_path));
-                    } else {
-                        c.sync_tiles();
-                    }
-
-                    if !had_save_err && !failures.is_empty() {
-                        let more = failures.len() - 1;
-                        let (first_path, reason) = failures.remove(0);
-                        c.set_banner(Banner::Import {
-                            first_file: file_label(&first_path),
-                            more,
-                            reason,
-                        });
-                    }
-                }
-                if first_playable.is_some() {
-                    schedule_quick_poll(&ctrl);
+        let count = all.len() as i32;
+        let mut used = false;
+        for (i, path) in all.into_iter().enumerate() {
+            on_ui(move |ctrl| {
+                if let Some(win) = ctrl.borrow().weak.upgrade() {
+                    win.set_trying(i as i32 + 1);
+                    win.set_to_try(count);
                 }
             });
+            match try_one(&path, lang, wallpapers.as_deref(), &*services.plays) {
+                Ok(source) => {
+                    let first = !std::mem::replace(&mut used, true);
+                    on_ui(move |ctrl| {
+                        ctrl.borrow_mut().take(&source, first);
+                        load_pictures(&ctrl);
+                        if first {
+                            adjust::follow(&ctrl);
+                            schedule_quick_poll(&ctrl);
+                        }
+                    });
+                }
+                Err(why) => {
+                    let name = match path.file_name() {
+                        Some(n) if path.is_file() && !dialogs::is_one_of(&path, MANIFESTS) => {
+                            n.to_string_lossy().into_owned()
+                        }
+                        _ => title_of(&path),
+                    };
+                    if let Why::Wallpaper(problem) = &why {
+                        let known = Known::bad(&path, problem.clone());
+                        on_ui(move |ctrl| ctrl.borrow_mut().refuse(&path, known));
+                    }
+                    bad.push((name, why));
+                }
+            }
+        }
+        on_ui(move |ctrl| {
+            let mut c = ctrl.borrow_mut();
+            c.set_busy(false);
+            // That the library could not be saved is the worse news.
+            if !matches!(c.lib.banner, Banner::NotSaved(_)) && !bad.is_empty() {
+                let more = bad.len() - 1;
+                let (first, why) = bad.swap_remove(0);
+                c.set_banner(Banner::Unusable { first, more, why });
+                if used {
+                    c.show_used(); // The banner took some of the room.
+                }
+            }
         });
     });
 }
 
-fn recheck_missing_and_choose(ctrl: &Rc<RefCell<Controller>>, path: String) {
-    {
-        let mut c = ctrl.borrow_mut();
-        if c.lib.busy {
+impl Controller {
+    /// Adds a wallpaper that plays.
+    fn take(&mut self, source: &Source, apply: bool) {
+        let path = source.path.to_string_lossy().into_owned();
+        if let Err(err) = self.settings.add(&path) {
+            self.record_save_error(err);
             return;
         }
-        c.lib.busy = true;
-        if let Some(win) = c.weak.upgrade() {
-            win.set_busy(true);
+        self.lib.items = self.settings.library();
+        self.forget(&path); // Its files may have changed since they were read.
+        self.learn(&path, Known::of(source));
+        if apply {
+            self.apply_to_target(Some(&path));
+            self.show_used();
         }
     }
 
-    std::thread::spawn(move || {
-        let exists = Path::new(&path).exists();
-        let (verdict, thumb) = if exists {
-            let v = probe::check(&path);
-            let th = if v == Verdict::Playable {
-                probe::thumbnail(&path)
-            } else {
-                None
-            };
-            (v, th)
-        } else {
-            (Verdict::Unreadable, None)
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            with_active_ctrl(|ctrl| {
-                let mut applied = false;
-                {
-                    let mut c = ctrl.borrow_mut();
-                    c.lib.busy = false;
-                    if let Some(win) = c.weak.upgrade() {
-                        win.set_busy(false);
-                    }
-                    let key = path_key(&path);
-                    if !exists {
-                        c.lib.missing_paths.insert(key);
-                        c.sync_tiles();
-                    } else {
-                        match verdict {
-                            Verdict::Playable => {
-                                c.lib.missing_paths.remove(&key);
-                                if let Some(t) = thumb {
-                                    c.lib.video_thumbs.insert(key, thumb_to_image(&t));
-                                }
-                                c.apply_video_to_target(Some(&path));
-                                applied = true;
-                            }
-                            Verdict::NeedsCodec(codec) => {
-                                c.set_banner(Banner::Import {
-                                    first_file: file_label(&path),
-                                    more: 0,
-                                    reason: ImportFail::NeedsCodec(codec),
-                                });
-                            }
-                            Verdict::Unreadable => {
-                                c.set_banner(Banner::Import {
-                                    first_file: file_label(&path),
-                                    more: 0,
-                                    reason: ImportFail::Unreadable,
-                                });
-                            }
-                        }
-                    }
-                }
-                if applied {
-                    schedule_quick_poll(&ctrl);
-                }
-            });
-        });
-    });
+    /// Scrolls to the wallpaper that is used now.
+    fn show_used(&self) {
+        let tile = self.used().iter().find_map(|p| self.tile_of(p));
+        if let (Some(win), Some(tile)) = (self.weak.upgrade(), tile) {
+            win.set_show_tile(tile as i32);
+        }
+    }
+
+    /// A wallpaper cannot be used. If it is in the library already, its tile says why.
+    fn refuse(&mut self, path: &Path, known: Known) {
+        let path = path.to_string_lossy();
+        if self.tile_of(&path).is_some() {
+            self.learn(&path, known);
+        }
+    }
 }
 
 pub(super) fn pick_files(ctrl: &Rc<RefCell<Controller>>) {
-    let (owner_raw, filter_name) = {
+    let (owner, name) = {
         let mut c = ctrl.borrow_mut();
         if c.lib.busy || c.lib.picking {
             return;
         }
         c.lib.picking = true;
-        let mut raw = 0isize;
-        if let Some(win) = c.weak.upgrade() {
-            win.window().with_winit_window(|w| {
-                if let Ok(h) = w.window_handle()
-                    && let RawWindowHandle::Win32(win32) = h.as_raw()
-                {
-                    raw = win32.hwnd.get();
-                }
-            });
-        }
-        (raw, text::strings(c.lang).videos.to_string())
+        (c.owner(), text::strings(c.lang).wallpapers)
     };
-
-    // IFileOpenDialog requires its own STA thread, owned by the settings window.
     std::thread::spawn(move || {
-        let filters = [(&*filter_name, dialogs::VIDEOS)];
-        let paths = dialogs::open(Owner(owner_raw), &filters, true);
-        let _ = slint::invoke_from_event_loop(move || {
-            with_active_ctrl(|ctrl| {
-                ctrl.borrow_mut().lib.picking = false;
-                if !paths.is_empty() {
-                    start_import_paths(&ctrl, paths);
-                }
-            });
+        let endings = [dialogs::VIDEOS, MANIFESTS, PACKAGES].join(";");
+        let paths = dialogs::open(owner, &[(name, &endings)], true);
+        on_ui(move |ctrl| {
+            ctrl.borrow_mut().lib.picking = false;
+            take_files(&ctrl, paths);
         });
     });
+}
+
+/// The person chose or dropped these files and folders.
+pub(super) fn take_files(ctrl: &Rc<RefCell<Controller>>, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(win) = ctrl.borrow().weak.upgrade()
+        && !matches!(win.get_page(), Page::Library | Page::Adjust)
+    {
+        win.set_page(Page::Library);
+    }
+    import(ctrl, paths);
 }
 
 pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
@@ -829,27 +942,23 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
             }
             let idx = idx as usize;
             if idx == 0 {
-                c.borrow_mut().apply_video_to_target(None);
+                c.borrow_mut().apply_to_target(None);
+                adjust::follow(&c);
                 schedule_quick_poll(&c);
                 return;
             }
-            let (path, is_missing) = {
-                let borrow = c.borrow();
-                let Some(path) = borrow.lib.items.get(idx - 1).cloned() else {
+            let (path, tile) = {
+                let c = c.borrow();
+                let Some(path) = c.lib.items.get(idx - 1).cloned() else {
                     return;
                 };
-                let key = path_key(&path);
-                let missing_from_status = borrow.lib.slots.iter().any(|(assigned, st)| {
-                    *st == Status::Missing
-                        && assigned.as_deref().is_some_and(|p| same_path(p, &path))
-                });
-                let missing = borrow.lib.missing_paths.contains(&key) || missing_from_status;
-                (path, missing)
+                (path, c.lib.tiles_model.row_data(idx))
             };
-            if is_missing {
-                recheck_missing_and_choose(&c, path);
+            if tile.is_some_and(|t| !t.problem.is_empty()) {
+                import(&c, vec![path]); // Whatever was wrong may be fixed by now.
             } else {
-                c.borrow_mut().apply_video_to_target(Some(&path));
+                c.borrow_mut().apply_to_target(Some(&path));
+                adjust::follow(&c);
                 schedule_quick_poll(&c);
             }
         });
@@ -863,6 +972,7 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
             }
             let removed = c.borrow_mut().request_remove(idx as usize);
             if removed {
+                adjust::follow(&c);
                 schedule_quick_poll(&c);
             }
         });
@@ -872,6 +982,7 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
         let c = ctrl.clone();
         window.on_confirm_remove_keep(move || {
             if c.borrow_mut().confirm_remove(false) {
+                adjust::follow(&c);
                 schedule_quick_poll(&c);
             }
         });
@@ -881,6 +992,7 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
         let c = ctrl.clone();
         window.on_confirm_remove_recycle(move || {
             if c.borrow_mut().confirm_remove(true) {
+                adjust::follow(&c);
                 schedule_quick_poll(&c);
             }
         });
@@ -899,15 +1011,18 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
             if idx < 0 {
                 return;
             }
-            let mut borrow = c.borrow_mut();
-            let max_idx = if borrow.monitors.len() <= 1 {
-                0
-            } else {
-                borrow.monitors.len()
-            };
-            borrow.lib.target_idx = (idx as usize).min(max_idx);
-            borrow.apply_header_and_banner();
-            borrow.sync_tiles();
+            {
+                let mut borrow = c.borrow_mut();
+                let max_idx = if borrow.monitors.len() <= 1 {
+                    0
+                } else {
+                    borrow.monitors.len()
+                };
+                borrow.lib.target_idx = (idx as usize).min(max_idx);
+                borrow.apply_header_and_banner();
+                borrow.sync_tiles();
+            }
+            adjust::follow(&c);
         });
     }
 
@@ -939,6 +1054,25 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
             borrow.set_banner(Banner::None);
         });
     }
+
+    {
+        let c = ctrl.clone();
+        window.on_open_error_link(move || {
+            let c = c.borrow();
+            if let (_, _, Some((_, page))) = c.lib.banner.words(c.lang) {
+                super::settings::open_external(&page);
+            }
+        });
+    }
+
+    {
+        let c = ctrl.clone();
+        window.on_seen(move |first, last| {
+            let at = |n: i32| usize::try_from(n).unwrap_or(0);
+            c.borrow_mut().lib.seen = (at(first), at(last).max(at(first)));
+            load_pictures(&c);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -946,6 +1080,7 @@ mod tests {
     use super::*;
     use crate::settings::Settings;
     use crate::ui::tests::{Scratch, test_services};
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -982,6 +1117,151 @@ mod tests {
                 "{outside}"
             );
         }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-ui");
+        let dir = dir.join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn design(folder: &Path, title: &str) {
+        std::fs::create_dir_all(folder).unwrap();
+        let text = json!({"naptop": 1, "title": title, "layers": []}).to_string();
+        std::fs::write(folder.join("naptop.json"), text).unwrap();
+    }
+
+    const PLAYS: fn(&Source, Lang) -> Result<(), Problem> = |_, _| Ok(());
+
+    #[test]
+    fn a_folder_stands_for_the_wallpapers_in_it() {
+        let dir = folder("found");
+        design(&dir.join("Nền #1 100% đẹp"), "một");
+        std::fs::create_dir_all(dir.join("ảnh")).unwrap();
+        for name in [
+            "biển.MP4",
+            "trang.html",
+            "gói.naptop",
+            "ghi chú.txt",
+            "a.json",
+        ] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let names = |path: &Path| -> Vec<String> {
+            let found = wallpapers_in(path).into_iter();
+            found
+                .map(|p| p.file_name().unwrap().to_string_lossy().into())
+                .collect()
+        };
+        assert_eq!(
+            names(&dir),
+            ["Nền #1 100% đẹp", "biển.MP4", "gói.naptop", "trang.html"]
+        );
+        assert_eq!(names(&dir.join("Nền #1 100% đẹp")), ["Nền #1 100% đẹp"]);
+        assert_eq!(names(&dir.join("ghi chú.txt")), ["ghi chú.txt"]);
+        assert!(names(&dir.join("ảnh")).is_empty());
+    }
+
+    #[test]
+    fn packages_are_unpacked_and_leave_nothing_behind_when_they_do_not_play() {
+        let dir = folder("package");
+        let wallpapers = dir.join("Wallpapers");
+        design(&dir.join("đồng hồ"), "Đồng hồ");
+        let package = dir.join("đồng hồ.naptop");
+        library::pack(&dir.join("đồng hồ"), &package).unwrap();
+        let try_it = |plays| try_one(&package, Lang::Vi, Some(&wallpapers), plays);
+        let left = || std::fs::read_dir(&wallpapers).unwrap().count();
+
+        let source = try_it(&PLAYS).unwrap();
+        assert_eq!(source.title, "Đồng hồ");
+        assert_eq!(source.path, wallpapers.join("đồng hồ").join("naptop.json"));
+        assert_eq!(left(), 1);
+
+        let why = try_it(&|_, _| Err(Problem::Broken("script.js:3".into()))).unwrap_err();
+        assert_eq!(why, Why::Wallpaper(Problem::Broken("script.js:3".into())));
+        assert_eq!(left(), 1, "only the good one is left");
+
+        std::fs::write(dir.join("rác.zip"), "PK rác").unwrap();
+        let why = try_one(&dir.join("rác.zip"), Lang::Vi, Some(&wallpapers), &PLAYS);
+        assert!(matches!(why, Err(Why::Package(_))), "{why:?}");
+        assert_eq!(left(), 1);
+    }
+
+    #[test]
+    fn many_new_wallpapers_do_not_hold_up_the_window() {
+        let scratch = Scratch::new("ui_many");
+        let dir = folder("many");
+        for i in 0..40 {
+            design(&dir.join(format!("nền {i:02}")), &format!("Nền {i:02}"));
+        }
+        let settings = Settings::open(scratch.key()).unwrap();
+        let mut c = Controller::for_test(settings, test_services());
+        c.lib.seen = (0, 14);
+        let found = wallpapers_in(&dir);
+        assert_eq!(found.len(), 40);
+        for path in found {
+            let source = try_one(&path, Lang::Vi, None, &PLAYS).unwrap();
+            // Only this runs on the window's thread.
+            let start = std::time::Instant::now();
+            c.take(&source, false);
+            c.pictures_to_read();
+            let held = start.elapsed();
+            assert!(held < Duration::from_millis(100), "{held:?}");
+        }
+        assert_eq!(c.lib.tiles_model.row_count(), 41);
+        assert_eq!(c.lib.tiles_model.row_data(40).unwrap().name, "Nền 39");
+        // Adding one again changes nothing.
+        let source = try_one(&dir.join("nền 07"), Lang::Vi, None, &PLAYS).unwrap();
+        c.take(&source, false);
+        assert_eq!(c.lib.tiles_model.row_count(), 41);
+    }
+
+    #[test]
+    fn tiles_say_what_is_wrong_and_read_pictures_only_once() {
+        let scratch = Scratch::new("ui_tiles");
+        let settings = Settings::open(scratch.key()).unwrap();
+        for path in [r"D:\w\1\project.json", r"D:\video\sea.mp4"] {
+            settings.add(path).unwrap();
+        }
+        let mut c = Controller::for_test(settings, test_services());
+        c.lib.slots = vec![(Some(r"d:\W\1\project.json".into()), Status::Off)];
+        let tile = |c: &Controller, i| c.lib.tiles_model.row_data(i).unwrap();
+        c.sync_tiles();
+        assert_eq!(
+            tile(&c, 1).name,
+            "",
+            "the name of the main file says nothing"
+        );
+        assert_eq!(tile(&c, 2).name, "sea");
+
+        let known = |problem| Known {
+            title: "Thành phố".into(),
+            picture: Some(r"D:\w\1\preview.jpg".into()),
+            problem,
+        };
+        c.learn(
+            r"D:\W\1\project.json",
+            known(Some(Problem::NeedsBase("1".into()))),
+        );
+        assert_eq!(tile(&c, 1).name, "Thành phố");
+        assert_eq!(tile(&c, 1).problem, "Thiếu nền gốc");
+        // The base arrived in the meantime, and the wallpaper plays.
+        c.lib.slots[0].1 = Status::Playing;
+        c.sync_tiles();
+        assert_eq!(tile(&c, 1).problem, "");
+        c.lib.slots[0].1 = Status::Failed(-2147467259);
+        c.learn(r"D:\w\1\project.json", known(None));
+        assert_eq!(tile(&c, 1).problem, "Không phát được (0x80004005)");
+
+        c.lib.seen = (1, 1);
+        assert_eq!(c.pictures_to_read().len(), 1);
+        assert!(c.pictures_to_read().is_empty());
+        c.lib.seen = (0, 9);
+        assert!(c.pictures_to_read().is_empty(), "sea.mp4 was not read yet");
+        c.forget(r"D:\w\1\project.json");
+        assert_eq!(c.tile_of(r"D:\VIDEO\sea.mp4"), Some(2));
     }
 
     #[test]

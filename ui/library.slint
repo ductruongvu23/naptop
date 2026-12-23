@@ -82,6 +82,9 @@ component WallpaperTile inherits FocusScope {
     in property <int> index;
     in property <int> focus-target;
     in property <int> focus-seq;
+    // Tab goes past the other tiles, the arrow keys go to them.
+    in property <bool> tab-stop;
+    focus-on-tab-navigation: root.tab-stop;
 
     callback choose();
     callback remove();
@@ -334,12 +337,20 @@ export component LibraryPage inherits Rectangle {
     in-out property <int> target;
     in property <string> error-title;
     in property <string> error-text;
+    in property <string> error-link;
     in property <bool> paused;
     in property <bool> busy;
+    // While several wallpapers are tried out: which one it is, and how many there are.
+    in property <int> trying;
+    in property <int> to-try;
     in property <bool> dragging;
     in property <bool> is-dark;
     in property <bool> can-create;
     in property <bool> can-adjust;
+    // While the panel that changes a wallpaper is open, only the wallpapers are left.
+    in property <bool> beside-panel;
+    // The tile to scroll to, -1 once that is done.
+    in-out property <int> show-tile: -1;
 
     // Update bar state
     in property <bool> update-bar-visible;
@@ -359,6 +370,9 @@ export component LibraryPage inherits Rectangle {
     callback retarget(int);
     callback toggle-pause();
     callback dismiss-error();
+    callback open-error-link();
+    // The first and the last tile on the screen, which need their pictures now.
+    callback seen(int, int);
     callback open-release-notes();
     callback install-update();
     callback cancel-update();
@@ -368,6 +382,7 @@ export component LibraryPage inherits Rectangle {
     callback cancel-remove();
 
     private property <bool> has-wallpapers: root.tiles.length > 1;
+    private property <string> busy-text: root.to-try > 1 ? @tr("Checking {}/{}…", root.trying, root.to-try) : @tr("Checking…");
     private property <int> seg-count: root.monitor-count > 1 ? root.monitor-count + 1 : 0;
     private property <string> drop-hint: root.monitor-count <= 1 ? @tr("It becomes your wallpaper right away.") : (root.target < root.monitor-count ? @tr("It becomes the wallpaper on display {} right away.", root.target + 1) : @tr("It becomes the wallpaper on every display right away."));
     private property <int> focus-tile: -1;
@@ -444,7 +459,7 @@ export component LibraryPage inherits Rectangle {
                 horizontal-stretch: 1;
             }
 
-            if root.can-create: IconTextButton {
+            if root.can-create && !root.beside-panel: IconTextButton {
                 icon: "\u{E70F}";
                 label: @tr("Create");
                 is-dark: root.is-dark;
@@ -453,8 +468,8 @@ export component LibraryPage inherits Rectangle {
                 }
             }
 
-            if root.has-wallpapers: Button {
-                text: root.busy ? @tr("Checking…") : @tr("Add wallpaper");
+            if root.has-wallpapers && !root.beside-panel: Button {
+                text: root.busy ? root.busy-text : @tr("Add wallpaper");
                 primary: true;
                 enabled: !root.busy;
                 clicked => {
@@ -653,6 +668,18 @@ export component LibraryPage inherits Rectangle {
                         color: Palette.foreground;
                         wrap: word-wrap;
                     }
+
+                    if root.error-link != "": HorizontalLayout {
+                        alignment: start;
+                        padding-top: 6px;
+
+                        Button {
+                            text: root.error-link;
+                            clicked => {
+                                root.open-error-link();
+                            }
+                        }
+                    }
                 }
 
                 VerticalLayout {
@@ -678,7 +705,7 @@ export component LibraryPage inherits Rectangle {
                 height: 100%;
                 heading: @tr("Drop a wallpaper here");
                 hint: root.drop-hint;
-                button-text: root.busy ? @tr("Checking…") : @tr("Choose wallpaper");
+                button-text: root.busy ? root.busy-text : @tr("Choose wallpaper");
                 show-button: true;
                 busy: root.busy;
                 highlighted: root.dragging;
@@ -695,11 +722,43 @@ export component LibraryPage inherits Rectangle {
                 private property <length> thumb-h: round((tile-w / 1px) * 9 / 16) * 1px;
                 private property <length> tile-h: thumb-h + 26px;
                 private property <int> rows: ceil(root.tiles.length / cols);
+                private property <int> first: max(0, floor(-self.content-y / (tile-h + 14px))) * cols;
+                private property <int> last: first + (ceil(self.visible-height / (tile-h + 14px)) + 1) * cols - 1;
 
                 width: 100%;
                 height: 100%;
                 content-width: self.visible-width;
                 content-height: rows * tile-h + max(0, rows - 1) * 14px + 6px;
+
+                private property <bool> has-to-show: root.show-tile >= 0 && self.visible-height > 0px;
+
+                function show(y: length) {
+                    if (y < -self.content-y) {
+                        self.content-y = -(y - 2px);
+                    } else if (y + self.tile-h > -self.content-y + self.visible-height) {
+                        self.content-y = -(y + self.tile-h - self.visible-height + 4px);
+                    }
+                }
+                function show-wanted() {
+                    if (self.has-to-show) {
+                        self.show(2px + floor(root.show-tile / self.cols) * (self.tile-h + 14px));
+                        root.show-tile = -1;
+                    }
+                }
+
+                init => {
+                    root.seen(self.first, self.last);
+                    self.show-wanted();
+                }
+                changed has-to-show => {
+                    self.show-wanted();
+                }
+                changed first => {
+                    root.seen(self.first, self.last);
+                }
+                changed last => {
+                    root.seen(self.first, self.last);
+                }
 
                 for tile[idx] in root.tiles: WallpaperTile {
                     x: 2px + mod(idx, scroll.cols) * (scroll.tile-w + 14px);
@@ -715,6 +774,7 @@ export component LibraryPage inherits Rectangle {
                     index: idx;
                     focus-target: root.focus-tile;
                     focus-seq: root.focus-seq;
+                    tab-stop: idx == clamp(root.focus-tile, 0, root.tiles.length - 1);
                     choose => {
                         root.choose(idx);
                     }
@@ -728,11 +788,8 @@ export component LibraryPage inherits Rectangle {
                         root.move-tile-focus(idx, dir, scroll.cols);
                     }
                     got-focus => {
-                        if (self.y < -scroll.content-y) {
-                            scroll.content-y = -(self.y - 2px);
-                        } else if (self.y + self.height > -scroll.content-y + scroll.visible-height) {
-                            scroll.content-y = -(self.y + self.height - scroll.visible-height + 4px);
-                        }
+                        root.focus-tile = idx;
+                        scroll.show(self.y);
                     }
                 }
             }
@@ -751,7 +808,7 @@ export component LibraryPage inherits Rectangle {
         }
 
         // Bottom bar
-        VerticalLayout {
+        if !root.beside-panel: VerticalLayout {
             vertical-stretch: 0;
             spacing: 14px;
 

@@ -233,3 +233,81 @@ msgstr "Giấy phép MIT"
 
 msgid "Third-party licenses"
 msgstr "Giấy phép của các thư viện"
+
+msgid "Checking {}/{}…"
+msgstr "Đang kiểm tra {}/{}…"
+
+msgid "Remove"
+msgstr "Bỏ"
+
+msgid "Choose"
+msgstr "Chọn"
+
+msgid "Change"
+msgstr "Đổi"
+
+msgid "Video behind it"
+msgstr "Nền động phía sau"
+
+msgid "None"
+msgstr "Chưa có"
+
+msgid "File not found"
+msgstr "Không tìm thấy file"
+
+msgid "Remove video"
+msgstr "Bỏ video"
+
+msgid "This wallpaper"
+msgstr "Của nền này"
+
+msgid "Edit layers"
+msgstr "Sửa các lớp"
+
+msgid "Edit code"
+msgstr "Sửa bằng mã"
+
+msgid "Display"
+msgstr "Hiển thị"
+
+msgid "Fit"
+msgstr "Kiểu phủ"
+
+msgid "Fill the display"
+msgstr "Phủ kín"
+
+msgid "Show all of it"
+msgstr "Hiện trọn"
+
+msgid "Stretch"
+msgstr "Kéo giãn"
+
+msgid "Same as in Settings"
+msgstr "Theo cài đặt chung"
+
+msgid "Let this wallpaper use the internet"
+msgstr "Cho nền này dùng mạng"
+
+msgid "Back to defaults"
+msgstr "Về mặc định"
+
+msgid "In your library"
+msgstr "Đã có trong thư viện"
+
+msgid "Add from Wallpaper Engine"
+msgstr "Thêm từ Wallpaper Engine"
+
+msgid "Wallpapers on this PC: {}"
+msgstr "Tìm thấy {} nền trên máy này"
+
+msgid "Chosen: {}"
+msgstr "Đã chọn {} nền"
+
+msgid "Choose another file"
+msgstr "Chọn file khác"
+
+msgid "Add {}"
+msgstr "Thêm {} nền"
+
+msgid "Graphics level"
+msgstr "Mức đồ họa"

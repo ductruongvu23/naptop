@@ -1,9 +1,346 @@
-// What Rust and the page that shows the wallpapers of Wallpaper Engine tell each other.
-export global AddState {
-    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
-    callback back();
+import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { BackButton } from "parts.slint";
+
+export struct FoundTile {
+    name: string,
+    picture: image,
+    // Why it cannot be used.
+    problem: string,
+    added: bool,
+    chosen: bool,
 }
 
-export component AddPage inherits Rectangle {
+// What Rust and the page that shows the wallpapers of Wallpaper Engine tell each other.
+export global AddState {
+    in property <[FoundTile]> tiles;
+    in property <int> chosen;
+
+    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
+    callback back();
+    callback toggle(int);
+    callback add();
+    callback pick-files();
+    // The first and the last tile on the screen, which need their pictures now.
+    callback seen(int, int);
+}
+
+component PickTile inherits FocusScope {
+    in property <FoundTile> tile;
+    in property <length> thumb-height;
     in property <bool> is-dark;
+    in property <int> index;
+    in property <int> focus-target;
+    in property <int> focus-seq;
+
+    callback toggle();
+    callback move-focus(int);
+    callback got-focus();
+
+    private property <bool> free: root.tile.problem == "" && !root.tile.added;
+    private property <string> note: root.tile.problem != "" ? root.tile.problem : (root.tile.added ? @tr("In your library") : "");
+
+    // Tab goes past the other tiles, the arrow keys go to them.
+    in property <bool> tab-stop;
+    focus-on-tab-navigation: root.tab-stop;
+
+    accessible-role: checkbox;
+    accessible-label: root.note != "" ? root.tile.name + ", " + root.note : root.tile.name;
+    accessible-enabled: root.free;
+    accessible-checkable: true;
+    accessible-checked: root.tile.chosen;
+    accessible-action-default => {
+        root.toggle();
+    }
+
+    changed focus-seq => {
+        if (root.focus-target == root.index) {
+            root.focus();
+        }
+    }
+
+    changed has-focus => {
+        if (root.has-focus) {
+            root.got-focus();
+        }
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == Key.Space) {
+            root.toggle();
+            return accept;
+        }
+        if (event.text == Key.LeftArrow) {
+            root.move-focus(-1);
+            return accept;
+        }
+        if (event.text == Key.RightArrow) {
+            root.move-focus(1);
+            return accept;
+        }
+        if (event.text == Key.UpArrow) {
+            root.move-focus(-2);
+            return accept;
+        }
+        if (event.text == Key.DownArrow) {
+            root.move-focus(2);
+            return accept;
+        }
+        return reject;
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+
+        Rectangle {
+            height: root.thumb-height;
+            border-radius: 6px;
+            clip: true;
+            background: Palette.alternate-background;
+
+            if root.tile.picture.width > 0: Image {
+                width: 100%;
+                height: 100%;
+                source: root.tile.picture;
+                image-fit: cover;
+                accessible-role: none;
+            }
+
+            if root.tile.picture.width <= 0 && root.free: Text {
+                text: "\u{E8B9}";
+                font-family: "Segoe MDL2 Assets";
+                font-size: 28px;
+                color: root.is-dark ? #FFFFFF66 : #00000059;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            if !root.free: Rectangle {
+                background: #000000A0;
+
+                Text {
+                    width: parent.width - 24px;
+                    text: root.note;
+                    font-size: 12px;
+                    color: #FFFFFF;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
+            }
+
+            if root.free && touch.has-hover: Rectangle {
+                background: root.is-dark ? #FFFFFF10 : #0000000A;
+            }
+
+            touch := TouchArea {
+                enabled: root.free;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggle();
+                }
+            }
+
+            if root.free: Rectangle {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                width: 20px;
+                height: 20px;
+                border-radius: 4px;
+                border-width: root.tile.chosen ? 0px : 1px;
+                border-color: #FFFFFFB0;
+                background: root.tile.chosen ? Palette.accent-background : #00000090;
+
+                if root.tile.chosen: Text {
+                    text: "\u{E73E}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 12px;
+                    color: Palette.accent-foreground;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            Rectangle {
+                border-radius: 6px;
+                border-width: root.tile.chosen ? 2px : 1px;
+                border-color: root.tile.chosen ? Palette.accent-background : (root.is-dark ? #FFFFFF1A : #00000018);
+            }
+        }
+
+        Text {
+            text: root.tile.name;
+            font-size: 13px;
+            color: root.free ? Palette.foreground : (root.is-dark ? #FFFFFF7A : #00000073);
+            overflow: elide;
+            vertical-alignment: center;
+            height: 20px;
+            accessible-role: none;
+        }
+    }
+
+    if root.has-focus: Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: root.thumb-height + 4px;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: Palette.foreground;
+    }
+}
+
+export component AddPage inherits FocusScope {
+    in property <bool> is-dark;
+
+    private property <int> focus-tile: -1;
+    private property <int> focus-seq: 0;
+
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+
+    init => {
+        self.focus();
+    }
+
+    function move-tile-focus(from: int, dir: int, cols: int) {
+        let step = dir == -2 ? -cols : (dir == 2 ? cols : dir);
+        let next = from + step;
+        if (next >= 0 && next < AddState.tiles.length) {
+            root.focus-tile = next;
+            root.focus-seq += 1;
+        }
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            AddState.back();
+            return accept;
+        }
+        return reject;
+    }
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+
+            BackButton {
+                label: @tr("Back");
+                is-dark: root.is-dark;
+                clicked => {
+                    AddState.back();
+                }
+            }
+
+            Text {
+                text: @tr("Add from Wallpaper Engine");
+                font-size: 20px;
+                font-weight: 600;
+                color: Palette.foreground;
+                vertical-alignment: center;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: @tr("Wallpapers on this PC: {}", AddState.tiles.length);
+                font-size: 13px;
+                color: root.is-dark ? #FFFFFFA0 : #00000099;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        scroll := ScrollView {
+            private property <length> grid-w: max(414px, self.visible-width - 14px);
+            private property <int> cols: max(2, floor((grid-w + 14px) / 214px));
+            private property <length> tile-w: (grid-w - (cols - 1) * 14px) / cols;
+            private property <length> thumb-h: round((tile-w / 1px) * 9 / 16) * 1px;
+            private property <length> tile-h: thumb-h + 26px;
+            private property <int> rows: ceil(AddState.tiles.length / cols);
+            private property <int> first: max(0, floor(-self.content-y / (tile-h + 14px))) * cols;
+            private property <int> last: first + (ceil(self.visible-height / (tile-h + 14px)) + 1) * cols - 1;
+
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: rows * tile-h + max(0, rows - 1) * 14px + 6px;
+
+            init => {
+                AddState.seen(self.first, self.last);
+            }
+            changed first => {
+                AddState.seen(self.first, self.last);
+            }
+            changed last => {
+                AddState.seen(self.first, self.last);
+            }
+
+            for tile[idx] in AddState.tiles: PickTile {
+                x: 2px + mod(idx, scroll.cols) * (scroll.tile-w + 14px);
+                y: 2px + floor(idx / scroll.cols) * (scroll.tile-h + 14px);
+                width: scroll.tile-w;
+                height: scroll.tile-h;
+                thumb-height: scroll.thumb-h;
+                tile: tile;
+                is-dark: root.is-dark;
+                index: idx;
+                focus-target: root.focus-tile;
+                focus-seq: root.focus-seq;
+                tab-stop: idx == clamp(root.focus-tile, 0, AddState.tiles.length - 1);
+                got-focus => {
+                    root.focus-tile = idx;
+                }
+                toggle => {
+                    AddState.toggle(idx);
+                }
+                move-focus(dir) => {
+                    root.move-tile-focus(idx, dir, scroll.cols);
+                }
+            }
+        }
+
+        VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 14px;
+
+            Rectangle {
+                height: 1px;
+                background: root.is-dark ? #FFFFFF14 : #00000014;
+            }
+
+            HorizontalLayout {
+                min-height: 32px;
+                spacing: 10px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: @tr("Chosen: {}", AddState.chosen);
+                    font-size: 13px;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    text: @tr("Choose another file");
+                    clicked => {
+                        AddState.pick-files();
+                    }
+                }
+
+                Button {
+                    text: @tr("Add {}", AddState.chosen);
+                    primary: true;
+                    enabled: AddState.chosen > 0;
+                    clicked => {
+                        AddState.add();
+                    }
+                }
+            }
+        }
+    }
 }

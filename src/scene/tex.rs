@@ -430,13 +430,28 @@ pub fn decode(
     limit: u32,
     multiplied: bool,
 ) -> Result<Image> {
+    decode_one(wic, bytes, limit, multiplied, |_| 0)
+}
+
+/// The picture in the middle of an animated one.
+pub fn decode_middle(wic: &IWICImagingFactory, bytes: &[u8], limit: u32) -> Result<Image> {
+    decode_one(wic, bytes, limit, false, |count| count / 2)
+}
+
+fn decode_one(
+    wic: &IWICImagingFactory,
+    bytes: &[u8],
+    limit: u32,
+    multiplied: bool,
+    which: impl Fn(u32) -> u32,
+) -> Result<Image> {
     // SAFETY: The stream reads from `bytes`, which outlives everything made from it here.
     unsafe {
         let stream = wic.CreateStream()?;
         stream.InitializeFromMemory(bytes)?;
-        let frame = wic
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
-            .GetFrame(0)?;
+        let decoder =
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(which(decoder.GetFrameCount()?))?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
         let full = (w, h);
@@ -587,6 +602,25 @@ mod tests {
         );
         let p = load(&gpu, &wic, &file, 4, false).unwrap();
         assert_eq!((color(&gpu, &p), p.stored), (red, [8., 8.]));
+    }
+
+    #[test]
+    fn an_animated_picture_shows_its_middle() {
+        // SAFETY: COM is not used on this thread yet.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
+        // One pixel, three pictures: black, white, black.
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF".to_vec();
+        for codes in [0x44, 0x4C, 0x44] {
+            gif.extend([0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, codes, 1, 0]);
+        }
+        gif.push(0x3B);
+        let wic = factory().unwrap();
+        assert_eq!(
+            decode(&wic, &gif, 9, false).unwrap().rgba,
+            [0, 0, 0, 255],
+            "the first"
+        );
+        assert_eq!(decode_middle(&wic, &gif, 9).unwrap().rgba, [255; 4]);
     }
 
     #[test]

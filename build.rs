@@ -1,12 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=naptop.manifest");
     println!("cargo:rerun-if-changed=assets/naptop.ico");
-    println!("cargo:rerun-if-changed=ui/app.slint");
-    println!("cargo:rerun-if-changed=ui/parts.slint");
-    println!("cargo:rerun-if-changed=ui/library.slint");
-    println!("cargo:rerun-if-changed=ui/settings.slint");
+    println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=lang");
-    println!("cargo:rerun-if-changed=lang/vi/LC_MESSAGES/naptop.po");
     // Windows loads the DLLs in the import table before main() can restrict where they come from.
     // It protects its best-known ones itself. These others bring along DLLs which it would look for
     // next to naptop.exe first, so they load at their first use. tools/dll-check.ps1 checks this.

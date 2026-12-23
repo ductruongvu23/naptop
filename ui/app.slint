@@ -1,12 +1,13 @@
 import { Palette } from "std-widgets.slint";
-import { AddPage, AddState } from "add.slint";
+import { AddPage, AddState, FoundTile } from "add.slint";
 import { AdjustPage, AdjustState } from "adjust.slint";
 import { CreatePage, CreateState } from "create.slint";
 import { LibraryPage } from "library.slint";
+import { OptionKind, OptionRow } from "options.slint";
 import { Page, Tile, UpdateStatus } from "parts.slint";
 import { SettingsPage } from "settings.slint";
 
-export { AddState, AdjustState, CreateState, Page, Palette, Tile, UpdateStatus }
+export { AddState, AdjustState, CreateState, FoundTile, OptionKind, OptionRow, Page, Palette, Tile, UpdateStatus }
 
 export component SettingsWindow inherits Window {
     title: "Naptop";
@@ -25,12 +26,16 @@ export component SettingsWindow inherits Window {
     in-out property <int> target;
     in property <string> error-title;
     in property <string> error-text;
+    in property <string> error-link;
     in property <bool> paused;
     in property <bool> busy;
+    in property <int> trying;
+    in property <int> to-try;
     in property <bool> dragging;
     in property <bool> can-create: false;
     in property <bool> can-adjust: false;
     in property <string> remove-confirm-name;
+    in-out property <int> show-tile: -1;
 
     // Settings state
     in-out property <bool> autostart;
@@ -62,6 +67,8 @@ export component SettingsWindow inherits Window {
     callback retarget(int);
     callback toggle-pause();
     callback dismiss-error();
+    callback open-error-link();
+    callback seen(int, int);
     callback confirm-remove-keep();
     callback confirm-remove-recycle();
     callback cancel-remove();
@@ -87,19 +94,34 @@ export component SettingsWindow inherits Window {
     callback open-mit-license();
     callback open-third-party-licenses();
 
-    private property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
+    // However the person leaves a page, what is not stored yet is stored then.
+    callback left(Page);
 
-    if root.page == Page.library || root.page == Page.adjust: LibraryPage {
+    private property <Page> last-page: Page.library;
+    changed page => {
+        root.left(root.last-page);
+        root.last-page = root.page;
+    }
+
+    private property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
+    // Of the panel. It takes the whole window when the wallpapers do not fit next to it.
+    private property <length> panel-width: root.width >= 784px ? 322px : root.width;
+
+    if root.page == Page.library || (root.page == Page.adjust && root.panel-width < root.width): LibraryPage {
         x: 0px;
-        width: root.page == Page.adjust ? max(0px, root.width - 322px) : root.width;
+        width: root.page == Page.adjust ? root.width - root.panel-width : root.width;
+        beside-panel: root.page == Page.adjust;
         height: 100%;
         tiles: root.tiles;
         monitor-count: root.monitor-count;
         target <=> root.target;
         error-title: root.error-title;
         error-text: root.error-text;
+        error-link: root.error-link;
         paused: root.paused;
         busy: root.busy;
+        trying: root.trying;
+        to-try: root.to-try;
         dragging: root.dragging;
         is-dark: root.is-dark;
         can-create: root.can-create;
@@ -109,6 +131,7 @@ export component SettingsWindow inherits Window {
         update-version: root.update-version;
         download-percent: root.download-percent;
         remove-confirm-name: root.remove-confirm-name;
+        show-tile <=> root.show-tile;
         add => {
             root.add();
         }
@@ -136,6 +159,12 @@ export component SettingsWindow inherits Window {
         }
         dismiss-error => {
             root.dismiss-error();
+        }
+        open-error-link => {
+            root.open-error-link();
+        }
+        seen(first, last) => {
+            root.seen(first, last);
         }
         open-release-notes => {
             root.open-release-notes();
@@ -244,7 +273,7 @@ export component SettingsWindow inherits Window {
 
     if root.page == Page.adjust: AdjustPage {
         x: root.width - self.width;
-        width: 322px;
+        width: root.panel-width;
         height: 100%;
         is-dark: root.is-dark;
     }
