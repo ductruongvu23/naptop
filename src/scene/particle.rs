@@ -1,10 +1,11 @@
 //! Particles: where each one is, how large and in which colour. Worked out on the processor.
 
 use super::gpu::Vertex;
+use super::math::{IDENTITY, Matrix, back, land, moved, multiply, placed, turn};
 use super::value::{few, list, number, three};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::{LN_2, PI, TAU};
 use std::rc::Rc;
 
 type V3 = [f32; 3];
@@ -29,8 +30,6 @@ pub struct Particle {
     spin: V3,
     /// Before the changes of this moment.
     first: (f32, V3, f32),
-    /// Without the swinging.
-    base: V3,
     /// Where it was, newest first, with the time since then.
     past: VecDeque<(V3, f32)>,
     number: u32,
@@ -64,10 +63,13 @@ impl Default for Tuning {
     }
 }
 
-/// What happens around the particles at this moment. The mouse in their own coordinates.
+/// What happens around the particles at this moment.
 pub struct Now<'a> {
-    pub mouse: V3,
+    /// In the units of the scene.
+    pub mouse: [f32; 2],
     pub levels: &'a [f32; 128],
+    /// From the units of the layer to those of the scene.
+    pub frame: Matrix,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,10 +101,27 @@ struct Emitter {
     directions: V3,
     sign: V3,
     speed: [f32; 2],
+    delay: f32,
     duration: f32,
     point: usize,
     one_per_picture: bool,
+    bursts: Option<Bursts>,
     sound: Option<Sound>,
+}
+
+/// Makes an emitter send for a while, wait for a while and so on.
+struct Bursts {
+    length: [f32; 2],
+    pause: [f32; 2],
+    most: f32,
+}
+
+/// Where an emitter is in that. One without bursts sends for ever once it has begun.
+#[derive(Clone, Default)]
+struct Burst {
+    waits: bool,
+    until: f32,
+    sent: f32,
 }
 
 /// Makes an emitter follow the music.
@@ -127,6 +146,7 @@ enum Start {
     Speed(V3, V3),
     Drift {
         speed: [f32; 2],
+        phase: [f32; 2],
         scale: f32,
         offset: f32,
         pace: f32,
@@ -136,19 +156,28 @@ enum Start {
     Offset(f32),
     Between {
         points: [usize; 2],
-        count: f32,
+        row: Row,
         bend: f32,
-        back: bool,
+        /// Both ends lie exactly on the points, or get no size.
+        exact: bool,
+        thin: bool,
     },
     Ring {
         point: usize,
-        count: f32,
+        row: Row,
+        bounds: [f32; 2],
         axis: V3,
-        speed: V3,
+        speed: [V3; 2],
     },
 }
 
 struct Range(f32, f32, f32);
+
+/// Puts one particle after the other.
+struct Row {
+    count: f32,
+    back: bool,
+}
 
 /// Changes a particle at every step.
 enum Change {
@@ -186,6 +215,7 @@ enum Change {
     },
     Blow {
         speed: [f32; 2],
+        phase: [f32; 2],
         scale: f32,
         pace: f32,
         mask: V3,
@@ -207,6 +237,9 @@ struct Ramp {
     to: f32,
 }
 
+/// The part of a life in which a change counts: from where to where it comes, and goes.
+struct Blend([f32; 4]);
+
 struct Swing {
     speed: [f32; 2],
     scale: [f32; 2],
@@ -216,6 +249,8 @@ struct Swing {
 /// Turns something about a particle into something else.
 struct Remap {
     of_life: bool,
+    /// Never beyond the ends of its range.
+    ends: bool,
     input: [f32; 2],
     wave: Wave,
     scale: f32,
@@ -228,6 +263,9 @@ struct Remap {
 enum Wave {
     None,
     Sine,
+    Saw,
+    Triangle,
+    Square,
     Noise,
     /// Several layers of noise.
     Rough,
@@ -258,8 +296,8 @@ enum When {
 struct Child {
     kind: Rc<Kind>,
     when: When,
-    origin: V3,
-    scale: V3,
+    /// Where it stands in its parent.
+    place: Matrix,
     most: usize,
     chance: f32,
 }
@@ -273,11 +311,15 @@ pub struct Kind {
     pub rounds: f32,
     /// Its place in the list that `read` fills.
     pub number: usize,
+    /// Its particles live in the scene. They do not move, turn or grow with their layer.
+    pub world: bool,
+    /// What is nearer looks larger.
+    pub deep: bool,
     most: usize,
     start: f32,
     emitters: Vec<Emitter>,
     starts: Vec<Start>,
-    changes: Vec<Change>,
+    changes: Vec<(Change, Blend)>,
     points: Vec<(V3, bool)>,
     children: Vec<Child>,
 }
@@ -300,6 +342,7 @@ impl Emitter {
             "sphererandom" => false,
             _ => return None,
         };
+        let flags = v["flags"].as_u64().unwrap_or(0);
         let mode = v["audioprocessingmode"].as_u64().unwrap_or(0);
         let band = |k: &str, usual| (number(&v[k], usual) as usize).min(15);
         let limits = few(&v["audioprocessingbounds"]);
@@ -313,9 +356,15 @@ impl Emitter {
             directions: three(&v["directions"], [1., 1., 0.]),
             sign: three(&v["sign"], [0.; 3]),
             speed: pair(v, ["speedmin", "speedmax"], [0., 0.]),
+            delay: number(&v["delay"], 0.),
             duration: number(&v["duration"], 0.),
             point: index(&v["controlpoint"]),
-            one_per_picture: v["flags"].as_u64().unwrap_or(0) & 2 != 0,
+            one_per_picture: flags & 2 != 0,
+            bursts: (flags & 4 != 0).then(|| Bursts {
+                length: pair(v, ["minperiodicduration", "maxperiodicduration"], [1.; 2]),
+                pause: pair(v, ["minperiodicdelay", "maxperiodicdelay"], [1.; 2]),
+                most: number(&v["maxtoemitperperiod"], f32::INFINITY),
+            }),
             sound: (mode > 0).then(|| Sound {
                 sides: [mode != 2, mode != 1],
                 bands: [
@@ -348,6 +397,28 @@ impl Sound {
     }
 }
 
+impl Row {
+    fn read(v: &Value) -> Row {
+        Row {
+            count: number(&v["count"], 32.).max(1.),
+            back: v["limitbehavior"] == "mirror",
+        }
+    }
+
+    /// The place of a particle, from 0 to 1. The last one in a ring stands before the end.
+    fn at(&self, number: u32, ring: bool) -> f32 {
+        let number = number as f32;
+        let t = match ring {
+            true => number / self.count % 1.,
+            false => number % self.count / (self.count - 1.).max(1.),
+        };
+        match self.back && (number / self.count) as u32 % 2 == 1 {
+            true => 1. - t,
+            false => t,
+        }
+    }
+}
+
 impl Start {
     fn read(v: &Value) -> Option<Start> {
         let range = |a, b| {
@@ -358,6 +429,7 @@ impl Start {
             )
         };
         let both = |a, b| (three(&v["min"], a), three(&v["max"], b));
+        let flags = v["flags"].as_u64().unwrap_or(0);
         Some(match v["name"].as_str()? {
             "lifetimerandom" => Start::Life(range(0., 1.)),
             "sizerandom" => Start::Size(range(0., 20.)),
@@ -389,6 +461,7 @@ impl Start {
             }
             "turbulentvelocityrandom" => Start::Drift {
                 speed: pair(v, ["speedmin", "speedmax"], [100., 250.]),
+                phase: pair(v, ["phasemin", "phasemax"], [0., 0.1]),
                 scale: number(&v["scale"], 1.),
                 offset: number(&v["offset"], 0.),
                 pace: number(&v["timescale"], 1.),
@@ -407,22 +480,47 @@ impl Start {
                     index(&v["controlpointstart"]),
                     v["controlpointend"].as_u64().unwrap_or(1).min(7) as usize,
                 ],
-                count: number(&v["count"], 32.).max(1.),
-                bend: number(&v["arcamount"], 0.),
-                back: v["limitbehavior"] == "mirror",
+                row: Row::read(v),
+                bend: match flags & 8 {
+                    0 => 0.,
+                    _ => number(&v["arcamount"], 0.3),
+                },
+                exact: flags & 1 != 0,
+                thin: flags & 4 != 0,
             },
             "mapsequencearoundcontrolpoint" => Start::Ring {
                 point: index(&v["controlpoint"]),
-                count: number(&v["count"], 32.).max(1.),
+                row: Row::read(v),
+                bounds: match few(&v["bounds"]) {
+                    b if b.n == 2 => [b.x[0], b.x[1]],
+                    _ => [0., 1.],
+                },
                 axis: three(&v["axis"], [0., 0., 1.]),
-                speed: three(&v["speedmin"], [0.; 3]),
+                speed: [&v["speedmin"], &v["speedmax"]].map(|v| three(v, [0.; 3])),
             },
             _ => return None,
         })
     }
 }
 
+impl Blend {
+    fn at(&self, t: f32) -> f32 {
+        let [a, b, c, d] = self.0;
+        let part = |from: f32, to: f32| match to > from {
+            true => ((t - from) / (to - from)).clamp(0., 1.),
+            false => f32::from(u8::from(t >= from)),
+        };
+        part(a, b) * (1. - part(c, d))
+    }
+}
+
 impl Change {
+    fn blended(v: &Value) -> Option<(Change, Blend)> {
+        let [a, b] = pair(v, ["blendinstart", "blendinend"], [0.; 2]);
+        let [c, d] = pair(v, ["blendoutstart", "blendoutend"], [1.; 2]);
+        Some((Change::read(v)?, Blend([a, b, c, d])))
+    }
+
     fn read(v: &Value) -> Option<Change> {
         let point = index(&v["controlpoint"]);
         let ramp = || Ramp {
@@ -480,6 +578,7 @@ impl Change {
             },
             "turbulence" => Change::Blow {
                 speed: pair(v, ["speedmin", "speedmax"], [500., 1000.]),
+                phase: pair(v, ["phasemin", "phasemax"], [0.; 2]),
                 scale: number(&v["scale"], 0.01),
                 pace: number(&v["timescale"], 1.),
                 mask: three(&v["mask"], [1., 1., 0.]),
@@ -508,15 +607,19 @@ impl Remap {
         };
         let input = v["input"].as_str().unwrap_or("");
         Some(Remap {
-            of_life: !matches!(input, "runtime" | "time"),
+            of_life: !matches!(input, "particlesystemtime" | "runtime" | "time"),
+            ends: v["flags"].as_u64().unwrap_or(1) & 1 != 0,
             input: pair(v, ["inputrangemin", "inputrangemax"], [0., 1.]),
             wave: match v["transformfunction"].as_str().unwrap_or("") {
-                "sine" | "cosine" => Wave::Sine,
+                "sine" => Wave::Sine,
+                "saw" => Wave::Saw,
+                "triangle" => Wave::Triangle,
+                "square" => Wave::Square,
                 "simplexnoise" | "noise" => Wave::Noise,
                 "fbmnoise" => Wave::Rough,
                 _ => Wave::None,
             },
-            scale: number(&v["transforminputscale"], 1.),
+            scale: number(&v["transforminputscale"], 2.),
             from: three(&v["outputrangemin"], [0.; 3]),
             to: three(&v["outputrangemax"], [1.; 3]),
             output,
@@ -528,25 +631,31 @@ impl Remap {
         })
     }
 
-    fn apply(&self, p: &mut Particle, pace: &mut f32, time: f32) {
+    fn apply(&self, p: &mut Particle, pace: &mut f32, time: f32, part: f32) {
         let x = if self.of_life { p.age / p.life } else { time };
         let [a, b] = self.input;
         let x = (x - a) / (b - a).max(1e-6);
-        let seed = p.luck[3] * 1000.;
+        let x = if self.ends { x.clamp(0., 1.) } else { x };
+        let turns = x * self.scale;
+        let layer = |k: f32| noise([turns * k, p.luck[3] * 1000., k]) / k;
+        let wide = |x: f32| (x * 1.6).clamp(-1., 1.) * 0.5 + 0.5;
         let t = match self.wave {
-            Wave::None => x.clamp(0., 1.),
-            Wave::Sine => (x * self.scale * TAU).sin() * 0.5 + 0.5,
-            Wave::Noise => noise([x * self.scale, seed, 0.]) * 0.5 + 0.5,
-            Wave::Rough => {
-                let layer = |k: f32| noise([x * self.scale * k, seed, k]) / k;
-                (layer(1.) + layer(2.) + layer(4.)) / 1.75 * 0.5 + 0.5
-            }
+            Wave::None => x,
+            Wave::Sine => 0.5 - 0.5 * (turns * PI).cos(),
+            Wave::Saw => turns.rem_euclid(1.),
+            Wave::Triangle => 1. - (turns.rem_euclid(1.) * 2. - 1.).abs(),
+            Wave::Square => turns.rem_euclid(1.).round(),
+            Wave::Noise => wide(layer(1.)),
+            Wave::Rough => wide((layer(1.) + layer(2.) + layer(4.)) / 1.75),
         };
         let new = between(self.from, self.to, t);
-        let put = |old: f32, new: f32| match self.how {
-            How::Set => new,
-            How::Times => old * new,
-            How::Plus => old + new,
+        let put = |old: f32, new: f32| {
+            let new = match self.how {
+                How::Set => new,
+                How::Times => old * new,
+                How::Plus => old + new,
+            };
+            mix(old, new, part)
         };
         match self.output {
             Output::Speed => p.speed = [0, 1, 2].map(|i| put(p.speed[i], new[i])),
@@ -567,16 +676,25 @@ impl Ramp {
 }
 
 impl Swing {
-    /// Where it swings at this age, -1 to 1, and how far this particle swings.
-    fn at(&self, p: &Particle) -> (f32, f32) {
-        let speed = mix(self.speed[0], self.speed[1], p.luck[0]);
-        let phase = mix(self.phase[0], self.phase[1], p.luck[2]);
-        let far = mix(self.scale[0], self.scale[1], p.luck[1]);
-        ((p.age * speed + phase).cos(), far)
+    fn speed(&self, p: &Particle) -> f32 {
+        mix(self.speed[0], self.speed[1], p.luck[0])
     }
 
+    fn far(&self, p: &Particle) -> f32 {
+        mix(self.scale[0], self.scale[1], p.luck[1])
+    }
+
+    /// Swings between the least there is and the most that this particle reaches.
     fn factor(&self, p: &Particle) -> f32 {
-        mix(self.scale[0], self.scale[1], self.at(p).0 * 0.5 + 0.5)
+        let phase = mix(self.phase[0], self.phase[1], p.luck[2]);
+        let x = ((p.age + phase) * self.speed(p)).sin();
+        mix(self.scale[0], self.far(p), x * 0.5 + 0.5)
+    }
+
+    /// How far it goes in the last `step` of a swing that began anywhere.
+    fn way(&self, p: &Particle, step: f32) -> f32 {
+        let at = |age: f32| (p.luck[2] * TAU + age * self.speed(p)).sin();
+        self.far(p) * (at(p.age) - at(p.age - step))
     }
 }
 
@@ -632,8 +750,11 @@ impl Kind {
                 Some(kind) => children.push(Child {
                     kind,
                     when,
-                    origin: three(&c["origin"], [0.; 3]),
-                    scale: three(&c["scale"], [1.; 3]),
+                    place: placed(
+                        three(&c["origin"], [0.; 3]),
+                        three(&c["angles"], [0.; 3]),
+                        three(&c["scale"], [1.; 3]),
+                    ),
                     most: number(&c["maxcount"], 20.).clamp(1., 256.) as usize,
                     chance: number(&c["probability"], 1.),
                 }),
@@ -645,22 +766,40 @@ impl Kind {
             let follows = p["flags"].as_u64().unwrap_or(0) & 1 != 0 || p["locktopointer"] == true;
             points[index(&p["id"])] = (three(&p["offset"], [0.; 3]), follows);
         }
+        let flags = v["flags"].as_u64().unwrap_or(0);
         let kind = Rc::new(Kind {
             material: v["material"].as_str().unwrap_or("").into(),
             look,
             random_frame: v["animationmode"] == "randomframe",
             rounds: number(&v["sequencemultiplier"], 1.),
             number: all.len(),
+            world: flags & 1 != 0,
+            deep: flags & 4 != 0,
             most: (number(&v["maxcount"], 100.).max(1.) as usize).min(MOST),
             start: number(&v["starttime"], 0.).clamp(0., 20.),
             emitters: read(&v["emitter"], Emitter::read, unknown),
             starts: read(&v["initializer"], Start::read, unknown),
-            changes: read(&v["operator"], Change::read, unknown),
+            changes: read(&v["operator"], Change::blended, unknown),
             points,
             children,
         });
         all.push(kind.clone());
         Some(kind)
+    }
+
+    /// The children that run all the time.
+    fn always(&self) -> impl Iterator<Item = &Child> {
+        self.children.iter().filter(|c| c.when == When::Always)
+    }
+
+    /// From the units of a child at one of these particles to those of the scene.
+    fn around(&self, c: &Child, at: V3, frame: &Matrix) -> Matrix {
+        let there = multiply(&c.place, &moved(at[0], at[1], at[2]));
+        if self.world {
+            there
+        } else {
+            multiply(&there, frame)
+        }
     }
 
     /// Whether a control point follows the mouse here or in a child.
@@ -692,6 +831,23 @@ fn minus(a: V3, b: V3) -> V3 {
 
 fn times(a: V3, b: V3) -> V3 {
     [0, 1, 2].map(|i| a[i] * b[i])
+}
+
+fn dot(a: V3, b: V3) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// Makes a way 1 long, or takes the other one if it leads nowhere.
+fn unit(a: V3, or: V3) -> V3 {
+    match length(a) {
+        long if long > 1e-3 => a.map(|x| x / long),
+        _ => or,
+    }
+}
+
+/// Where the middle of a frame lies in the scene.
+fn middle(frame: &Matrix) -> V3 {
+    [frame[3][0], frame[3][1], frame[3][2]]
 }
 
 fn length(a: V3) -> f32 {
@@ -761,6 +917,8 @@ impl Dice {
 struct Event {
     child: usize,
     of: u32,
+    /// Where that one is, or was at its end.
+    at: V3,
     system: System,
 }
 
@@ -773,14 +931,15 @@ pub struct System {
     pub shown: f32,
     pub pace: f32,
     owed: Vec<f32>,
+    bursts: Vec<Burst>,
     dice: Dice,
+    /// Lets every system drift another way.
+    seed: f32,
     time: f32,
     begun: bool,
     /// Children stop sending particles when the one they follow is gone.
     ended: bool,
     born: u32,
-    origin: V3,
-    scale: V3,
     always: Vec<System>,
     events: Vec<Event>,
 }
@@ -788,16 +947,13 @@ pub struct System {
 impl System {
     pub fn new(kind: &Rc<Kind>, seed: u32) -> System {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9) | 1);
-        let always = kind.children.iter().filter(|c| c.when == When::Always);
-        let always = always
-            .map(|c| System {
-                origin: c.origin,
-                scale: c.scale,
-                ..System::new(&c.kind, (dice.roll() * 1e6) as u32)
-            })
+        let always = (kind.always())
+            .map(|c| System::new(&c.kind, (dice.roll() * 1e6) as u32))
             .collect();
         System {
             owed: vec![0.; kind.emitters.len()],
+            bursts: vec![Burst::default(); kind.emitters.len()],
+            seed: dice.roll() * 1000.,
             kind: kind.clone(),
             list: Vec::new(),
             shown: 1.,
@@ -807,32 +963,46 @@ impl System {
             begun: false,
             ended: false,
             born: 0,
-            origin: [0.; 3],
-            scale: [1.; 3],
             always,
             events: Vec::new(),
         }
     }
 
-    fn point(&self, i: usize, tuning: &Tuning, now: &Now) -> V3 {
-        let (offset, follows) = self.kind.points[i];
-        let set = tuning.points.iter().find(|p| p.0 == i);
-        let offset = set.map_or(offset, |p| p.1);
-        if follows {
-            plus(offset, now.mouse)
+    /// The control points, in the units of the particles.
+    fn points(&self, tuning: &Tuning, now: &Now, frame: &Matrix) -> [V3; 8] {
+        let world = self.kind.world;
+        let mouse = if world {
+            IDENTITY
         } else {
-            offset
+            back(frame).unwrap_or(IDENTITY)
+        };
+        let mouse = land(&mouse, [now.mouse[0], now.mouse[1], 0.]);
+        std::array::from_fn(|i| {
+            let (offset, follows) = self.kind.points[i];
+            let set = tuning.points.iter().find(|p| p.0 == i);
+            let offset = set.map_or(offset, |p| p.1);
+            match (follows, world) {
+                (true, _) => plus(offset, [mouse[0], mouse[1], 0.]),
+                (false, true) => plus(turn(frame, offset), middle(frame)),
+                (false, false) => offset,
+            }
+        })
+    }
+
+    fn send(&mut self, i: usize, count: usize, tuning: &Tuning, points: &[V3; 8], frame: &Matrix) {
+        for _ in 0..count.min(self.kind.most.saturating_sub(self.list.len())) {
+            self.give_birth(i, tuning, points, frame);
         }
     }
 
-    fn give_birth(&mut self, emitter: usize, tuning: &Tuning, now: &Now) {
+    fn give_birth(&mut self, emitter: usize, tuning: &Tuning, points: &[V3; 8], frame: &Matrix) {
         let kind = self.kind.clone();
         let e = &kind.emitters[emitter];
         let dice = &mut self.dice;
         let mut p = Particle {
             luck: [0; 4].map(|_| dice.roll()),
             color: [1.; 3],
-            size: 20.,
+            size: 10.,
             alpha: 1.,
             life: 1.,
             number: self.born,
@@ -843,8 +1013,9 @@ impl System {
             let far = dice.within(e.near, e.far);
             p.at = far.map(|x| if dice.roll() < 0.5 { -x } else { x });
         } else {
+            // Anywhere in a ball. How far out of its middle also says how far away.
             let mut way = [0.; 3];
-            for _ in 0..8 {
+            for _ in 0..20 {
                 way = dice.within([-1.; 3], [1.; 3]);
                 if (1e-2..=1.).contains(&length(way)) {
                     break;
@@ -858,17 +1029,28 @@ impl System {
                     *x = x.abs() * s.signum();
                 }
             }
-            let far = dice.within(e.near, e.far)[0];
+            let far = mix(e.near[0], e.far[0], long);
             let speed = dice.between(e.speed[0], e.speed[1]);
             p.at = way.map(|x| x * far);
             p.speed = way.map(|x| x * speed);
         }
+        if kind.world {
+            p.at = turn(frame, p.at);
+        }
         p.at = plus(p.at, e.origin);
+        let mut from = if e.point != 0 || kind.points[0].1 || !tuning.points.is_empty() {
+            points[e.point]
+        } else if kind.world {
+            middle(frame)
+        } else {
+            [0.; 3]
+        };
         for start in &kind.starts {
             let dice = &mut self.dice;
             match start {
                 Start::Life(r) => p.life = dice.range(r),
-                Start::Size(r) => p.size = dice.range(r),
+                // Wallpaper Engine means half of it.
+                Start::Size(r) => p.size = dice.range(r) / 2.,
                 Start::Alpha(r) => p.alpha = dice.range(r),
                 Start::Color(a, b, power) => {
                     p.color = between(*a, *b, dice.roll().powf(*power)).map(|x| x / 255.);
@@ -876,14 +1058,17 @@ impl System {
                 Start::Hue { from, to } => p.color = rgb(dice.within(*from, *to)),
                 Start::Colors(c) => p.color = c[(dice.roll() * c.len() as f32) as usize % c.len()],
                 Start::Speed(a, b) => p.speed = plus(p.speed, dice.within(*a, *b)),
+                // Those that start one after the other fly almost the same way.
                 Start::Drift {
                     speed,
+                    phase,
                     scale,
                     offset,
                     pace,
                 } => {
-                    let wind = noise([self.time * pace * 0.5, p.luck[3] * 2., 7.5]);
-                    let (sin, cos) = (offset + wind * scale * FRAC_PI_2).sin_cos();
+                    let when = self.time * pace + dice.between(phase[0], phase[1]);
+                    let wind = noise([when * 1.2, self.seed, 7.5]) * 2.;
+                    let (sin, cos) = (offset + wind.clamp(-1., 1.) * scale * 2.3).sin_cos();
                     let speed = dice.between(speed[0], speed[1]);
                     p.speed = plus(p.speed, [-sin * speed, cos * speed, 0.]);
                 }
@@ -893,51 +1078,63 @@ impl System {
                     p.at = plus(p.at, dice.within([-d, -d, 0.], [*d, *d, 0.]));
                 }
                 Start::Between {
-                    points,
-                    count,
+                    points: ends,
+                    row,
                     bend,
-                    back,
+                    exact,
+                    thin,
                 } => {
-                    let n = p.number as f32;
-                    let mut t = (n % count) / (count - 1.).max(1.);
-                    if *back && (n / count) as u32 % 2 == 1 {
-                        t = 1. - t;
-                    }
-                    let [a, b] = points.map(|i| self.point(i, tuning, now));
+                    let t = row.at(p.number, false);
+                    let bow = (t - t * t) * 4.;
+                    from = [0.; 3];
+                    let [a, b] = ends.map(|i| points[i]);
                     let way = minus(b, a);
-                    let up = [-way[1], way[0], 0.].map(|x| x * bend * (t - t * t) * 4.);
-                    p.at = plus(p.at, plus(between(a, b, t), up));
+                    let along = dot(p.at, way) / dot(way, way).max(1e-6);
+                    let mut beside = minus(p.at, way.map(|x| x * along));
+                    if *exact {
+                        beside = beside.map(|x| x * bow);
+                    }
+                    if *thin {
+                        p.size *= bow;
+                    }
+                    let up = [-way[1], way[0], 0.].map(|x| x * bend * bow);
+                    p.at = plus(between(a, b, t), plus(beside, up));
                 }
                 Start::Ring {
                     point,
-                    count,
+                    row,
+                    bounds,
                     axis,
                     speed,
                 } => {
-                    let (sin, cos) = (p.number as f32 / count * TAU).sin_cos();
-                    let far = length(p.at);
-                    // Around the given axis; most are flat on the screen.
-                    let way = if axis[2].abs() >= 0.5 {
-                        [cos, sin, 0.]
-                    } else {
-                        [cos, sin * axis[1].abs(), 0.]
-                    };
-                    p.at = plus(self.point(*point, tuning, now), way.map(|x| x * far));
-                    p.speed = plus(p.speed, way.map(|x| x * speed[0]));
+                    let turns = mix(bounds[0], bounds[1], row.at(p.number, true));
+                    let (sin, cos) = (turns * TAU).sin_cos();
+                    let axis = unit(*axis, [0., 0., 1.]);
+                    let u = unit(cross(axis, [1., 0., 0.]), [0., 0., -1.]);
+                    let v = cross(u, axis);
+                    let out = [0, 1, 2].map(|i| u[i] * cos + v[i] * sin);
+                    let ahead = [0, 1, 2].map(|i| v[i] * cos - u[i] * sin);
+                    let along = dot(p.at, axis);
+                    let far = length(minus(p.at, axis.map(|x| x * along)));
+                    from = [0.; 3];
+                    let speed = dice.within(speed[0], speed[1]);
+                    for i in 0..3 {
+                        p.at[i] = points[*point][i] + axis[i] * along + out[i] * far;
+                        p.speed[i] += ahead[i] * speed[0] + out[i] * speed[1] + axis[i] * speed[2];
+                    }
                 }
             }
         }
-        p.at = plus(times(p.at, self.scale), self.origin);
-        if e.point != 0 || kind.points[0].1 || !tuning.points.is_empty() {
-            p.at = plus(p.at, self.point(e.point, tuning, now));
-        }
+        p.at = plus(p.at, from);
         p.life = (p.life * tuning.life).max(0.01);
-        p.size *= tuning.size * self.scale[0].abs().max(self.scale[1].abs());
+        p.size *= tuning.size;
         p.alpha *= tuning.alpha;
         p.color = times(p.color, tuning.color);
-        p.speed = times(p.speed, self.scale).map(|x| x * tuning.speed);
+        if kind.world {
+            p.speed = turn(frame, p.speed);
+        }
+        p.speed = p.speed.map(|x| x * tuning.speed);
         p.first = (p.size, p.color, p.alpha);
-        p.base = p.at;
         self.start_events(When::Birth, &p);
         self.start_events(When::Follow, &p);
         self.list.push(p);
@@ -948,12 +1145,11 @@ impl System {
         for (i, c) in kind.children.iter().enumerate() {
             let running = self.events.iter().filter(|e| e.child == i).count();
             if c.when == when && running < c.most && self.dice.roll() < c.chance {
-                let mut system = System::new(&c.kind, (self.dice.roll() * 1e6) as u32);
-                system.origin = plus(p.at, c.origin);
-                system.scale = c.scale;
+                let system = System::new(&c.kind, (self.dice.roll() * 1e6) as u32);
                 self.events.push(Event {
                     child: i,
                     of: p.number,
+                    at: p.at,
                     system,
                 });
             }
@@ -962,17 +1158,21 @@ impl System {
 
     /// Lets `step` seconds pass.
     pub fn step(&mut self, step: f32, tuning: &Tuning, now: &Now) {
-        if !self.begun {
-            self.begun = true;
-            let steps = (self.kind.start / 0.1) as usize;
-            for _ in 0..steps {
-                self.pass(0.1, tuning, now);
-            }
-            for i in 0..self.kind.emitters.len() {
-                self.owed[i] += self.kind.emitters[i].at_once;
+        // More of them at once also move faster: all of its time does.
+        let step = step * self.pace * tuning.rate.clamp(0., 100.);
+        let parts = (step / 0.1).ceil().clamp(1., 10.);
+        for _ in 0..parts as usize {
+            self.go_on(step / parts, tuning, now, &now.frame);
+        }
+    }
+
+    fn go_on(&mut self, step: f32, tuning: &Tuning, now: &Now, frame: &Matrix) {
+        if !std::mem::replace(&mut self.begun, true) {
+            for _ in 0..(self.kind.start / 0.1) as usize {
+                self.pass(0.1, tuning, now, frame);
             }
         }
-        self.pass(step * self.pace, tuning, now);
+        self.pass(step, tuning, now, frame);
     }
 
     /// Draws only this part of the particles, always the same ones.
@@ -986,25 +1186,47 @@ impl System {
         self.shown >= 1. || (f64::from(p.number) * 0.618_033_988_75).fract() < f64::from(self.shown)
     }
 
-    fn pass(&mut self, step: f32, tuning: &Tuning, now: &Now) {
+    fn pass(&mut self, step: f32, tuning: &Tuning, now: &Now, frame: &Matrix) {
         self.time += step;
         let kind = self.kind.clone();
-        let most = ((kind.most as f32 * tuning.count) as usize).clamp(1, MOST);
+        let points = self.points(tuning, now, frame);
+        let levels = now.levels;
         for (i, e) in kind.emitters.iter().enumerate() {
-            if !self.ended && (e.duration <= 0. || self.time <= e.duration) {
-                let loud = e.sound.as_ref().map_or(1., |s| s.strength(now.levels));
-                self.owed[i] += e.rate * tuning.rate * tuning.count * loud * step;
+            let time = self.time - e.delay;
+            if !self.ended && time > 0. && (e.duration <= 0. || time <= e.duration) {
+                let now = &mut self.bursts[i];
+                let turns = time >= now.until;
+                if turns {
+                    // It begins by sending.
+                    now.waits = now.until > 0. && !now.waits;
+                    now.until = e.bursts.as_ref().map_or(f32::INFINITY, |b| {
+                        let [least, most] = if now.waits { b.pause } else { b.length };
+                        time + self.dice.between(least, most).max(0.01)
+                    });
+                    now.sent = 0.;
+                }
+                if !now.waits {
+                    if turns {
+                        // The rate has to catch up with what comes at once, as in Wallpaper Engine.
+                        let count = e.at_once.max(0.) as usize;
+                        self.owed[i] = self.owed[i].max(0.) - count as f32;
+                        self.send(i, count, tuning, &points, frame);
+                    }
+                    let loud = e.sound.as_ref().map_or(1., |s| s.strength(levels));
+                    self.owed[i] += e.rate * tuning.count * loud * step;
+                }
             }
             let mut due = self.owed[i].floor().max(0.);
             self.owed[i] -= due;
             if e.one_per_picture {
                 due = due.min(1.);
             }
-            for _ in 0..(due as usize).min(most.saturating_sub(self.list.len())) {
-                self.give_birth(i, tuning, now);
+            if let Some(b) = &e.bursts {
+                due = due.min(b.most - self.bursts[i].sent);
+                self.bursts[i].sent += due;
             }
+            self.send(i, due as usize, tuning, &points, frame);
         }
-        let points: Vec<V3> = (0..8).map(|i| self.point(i, tuning, now)).collect();
         let time = self.time;
         for p in &mut self.list {
             change(p, &kind, step, time, &points, tuning.speed);
@@ -1020,14 +1242,14 @@ impl System {
         for p in &dead {
             self.start_events(When::Death, p);
         }
-        for s in &mut self.always {
-            s.step(step, tuning, now);
+        for (s, c) in self.always.iter_mut().zip(kind.always()) {
+            s.go_on(step, tuning, now, &multiply(&c.place, frame));
         }
         for e in &mut self.events {
             let c = &kind.children[e.child];
             if c.when == When::Follow {
                 match self.list.binary_search_by_key(&e.of, |p| p.number) {
-                    Ok(i) => e.system.origin = plus(self.list[i].at, c.origin),
+                    Ok(i) => e.at = self.list[i].at,
                     Err(_) => e.system.ended = true,
                 }
             } else {
@@ -1038,7 +1260,8 @@ impl System {
                 points: Vec::new(),
                 ..tuning.clone()
             };
-            e.system.step(step, &own, now);
+            e.system
+                .go_on(step, &own, now, &kind.around(c, e.at, frame));
         }
         self.events
             .retain(|e| !e.system.ended || !e.system.list.is_empty());
@@ -1051,14 +1274,16 @@ impl System {
         }
     }
 
-    /// Goes through this system and all that belong to it.
-    pub fn each(&self, visit: &mut dyn FnMut(&System)) {
-        visit(self);
-        for s in &self.always {
-            s.each(visit);
+    /// Goes through this system and all that belong to it, each with the way from its own units to
+    /// those of the scene.
+    pub fn each(&self, frame: &Matrix, visit: &mut dyn FnMut(&System, &Matrix)) {
+        visit(self, frame);
+        for (s, c) in self.always.iter().zip(self.kind.always()) {
+            s.each(&multiply(&c.place, frame), visit);
         }
         for e in &self.events {
-            e.system.each(visit);
+            let c = &self.kind.children[e.child];
+            e.system.each(&self.kind.around(c, e.at, frame), visit);
         }
     }
 
@@ -1088,22 +1313,26 @@ impl System {
 }
 
 fn change(p: &mut Particle, kind: &Kind, step: f32, time: f32, points: &[V3], fast: f32) {
+    let before = p.at;
     p.age += step;
     let t = (p.age / p.life).min(1.);
     (p.size, p.color, p.alpha) = p.first;
-    let mut swing = [0.; 3];
     let mut pace = 1.;
-    for c in &kind.changes {
+    for (c, blend) in &kind.changes {
+        let part = blend.at(t);
         match c {
+            // With a drag of 1 half of the speed is left after a second.
             Change::Move { gravity, drag } => {
+                let left = (-drag * step).exp2();
                 for i in 0..3 {
-                    p.speed[i] += (gravity[i] * fast - p.speed[i] * drag) * step;
-                    p.base[i] += p.speed[i] * pace * step;
+                    p.speed[i] = (p.speed[i] + gravity[i] * fast * step) * left;
+                    p.at[i] += p.speed[i] * pace * step;
                 }
             }
             Change::Turn { force, drag } => {
+                let left = (-drag * step).exp2();
                 for i in 0..3 {
-                    p.spin[i] += (force[i] - p.spin[i] * drag) * step;
+                    p.spin[i] = (p.spin[i] + force[i] * step) * left;
                     p.angle[i] += p.spin[i] * step;
                 }
             }
@@ -1120,11 +1349,11 @@ fn change(p: &mut Particle, kind: &Kind, step: f32, time: f32, points: &[V3], fa
             Change::Color { ramp, from, to } => {
                 p.color = times(p.color, between(*from, *to, ramp.at(t)));
             }
-            Change::SwingSize(s) => p.size *= s.factor(p),
-            Change::SwingAlpha(s) => p.alpha *= s.factor(p),
+            Change::SwingSize(s) => p.size *= mix(1., s.factor(p), part),
+            Change::SwingAlpha(s) => p.alpha *= mix(1., s.factor(p), part),
             Change::SwingPlace(s, mask) => {
-                let (at, far) = s.at(p);
-                swing = plus(swing, mask.map(|m| m * at * far));
+                let far = s.way(p, step) * part;
+                p.at = plus(p.at, mask.map(|m| m * far));
             }
             Change::Pull {
                 point,
@@ -1132,10 +1361,11 @@ fn change(p: &mut Particle, kind: &Kind, step: f32, time: f32, points: &[V3], fa
                 force,
                 reach,
             } => {
-                let way = minus(plus(points[*point], *origin), p.base);
+                let way = minus(plus(points[*point], *origin), p.at);
                 let far = length(way);
                 if far < *reach && far > 1e-3 {
-                    p.speed = plus(p.speed, way.map(|x| x / far * force * step));
+                    let force = force * LN_2 * (1. - far / reach) * part * step;
+                    p.speed = plus(p.speed, way.map(|x| x / far * force));
                 }
             }
             Change::Whirl {
@@ -1145,30 +1375,35 @@ fn change(p: &mut Particle, kind: &Kind, step: f32, time: f32, points: &[V3], fa
                 speed,
                 reach,
             } => {
-                let away = minus(p.base, plus(points[*point], *offset));
+                let away = minus(p.at, plus(points[*point], *offset));
                 let way = cross(*axis, away);
                 let (far, long) = (length(away), length(way));
                 if long > 1e-3 {
                     let x = (far - reach[0]) / (reach[1] - reach[0]).max(0.1);
-                    let force = mix(speed[0], speed[1], x.clamp(0., 1.));
+                    let force = mix(speed[0], speed[1], x.clamp(0., 1.)) * LN_2;
                     p.speed = minus(p.speed, way.map(|x| x / long * force * step));
                 }
             }
             Change::Blow {
                 speed,
+                phase,
                 scale,
                 pace,
                 mask,
             } => {
-                let place = p.base.map(|x| x * scale);
-                let wind = |k: f32| noise([place[0], place[1] + k, time * pace * 0.1 + k]);
-                let way = [wind(0.), wind(31.), wind(67.)];
-                let force = mix(speed[0], speed[1], p.luck[3]) * step;
-                let long = length(way).max(1e-3);
-                p.speed = plus(p.speed, times(way, *mask).map(|x| x / long * force));
+                let phase = mix(phase[0], phase[1], p.luck[2]) + time * pace;
+                let place = plus(p.at, [phase, 0., 0.]).map(|x| x * scale * 1.7);
+                let wind = |k: usize| {
+                    noise(plus(
+                        place,
+                        [[0., 32.7, 7.1], [13.3, 0., 57.9], [41.1, 97.3, 0.]][k],
+                    ))
+                };
+                let force = mix(speed[0], speed[1], p.luck[3]) * LN_2 * 1.5 * part * step;
+                p.speed = [0, 1, 2].map(|i| p.speed[i] + wind(i) * mask[i] * force);
             }
             Change::Slow { point, reach, by } => {
-                let far = length(minus(p.base, points[*point]));
+                let far = length(minus(p.at, points[*point]));
                 let x = (far - reach[0]) / (reach[1] - reach[0]).max(1e-3);
                 let less = mix(by[0], by[1], x.clamp(0., 1.));
                 p.speed = p.speed.map(|v| v * (1. - less * step).clamp(0., 1.));
@@ -1176,22 +1411,21 @@ fn change(p: &mut Particle, kind: &Kind, step: f32, time: f32, points: &[V3], fa
             Change::Limit(most) => {
                 let now = length(p.speed);
                 if now > *most {
-                    p.speed = p.speed.map(|x| x / now * most);
+                    p.speed = p.speed.map(|x| x * mix(1., most / now, part));
                 }
             }
-            Change::Remap(r) => r.apply(p, &mut pace, time),
+            Change::Remap(r) => r.apply(p, &mut pace, time, part),
         }
     }
     if let Look::Trail { length } = kind.look {
         for past in &mut p.past {
             past.1 += step;
         }
-        p.past.push_front((p.at, step));
+        p.past.push_front((before, step));
         while p.past.len() > TRAIL || p.past.back().is_some_and(|x| x.1 > length) {
             p.past.pop_back();
         }
     }
-    p.at = plus(p.base, swing);
 }
 
 /// Red, green and blue from hue, saturation and value, all from 0 to 1.
@@ -1273,8 +1507,9 @@ mod tests {
     use serde_json::json;
 
     const QUIET: Now = Now {
-        mouse: [0.; 3],
+        mouse: [0.; 2],
         levels: &[0.; 128],
+        frame: IDENTITY,
     };
 
     fn system(files: &[(&str, Value)]) -> (System, Vec<String>) {
@@ -1300,7 +1535,7 @@ mod tests {
                     "emitter": [{ "name": shape, "rate": 10, "instantaneous": 5, "distancemax": 100 }] }),
             )]);
             run(&mut s, 1., &Tuning::default(), &QUIET);
-            assert_eq!(s.list.len(), 15);
+            assert_eq!(s.list.len(), 10);
             assert!(
                 s.list
                     .iter()
@@ -1309,11 +1544,18 @@ mod tests {
             run(&mut s, 3., &Tuning::default(), &QUIET);
             assert!((19..=21).contains(&s.list.len()), "{}", s.list.len());
             let many = Tuning {
-                rate: 100.,
+                count: 100.,
                 ..Default::default()
             };
             run(&mut s, 2., &many, &QUIET);
             assert!((48..=50).contains(&s.list.len()));
+            // This one lets the time run faster: they come and go as fast as each other.
+            let fast = Tuning {
+                rate: 2.,
+                ..Default::default()
+            };
+            run(&mut s, 2., &fast, &QUIET);
+            assert!((19..=21).contains(&s.list.len()), "{}", s.list.len());
         }
     }
 
@@ -1331,7 +1573,7 @@ mod tests {
         assert_eq!(unknown, ["particle \"boids\""]);
         run(&mut s, 0.5, &Tuning::default(), &QUIET);
         let p = &s.list[0];
-        assert!((p.alpha - 0.5).abs() < 1e-3 && (p.size - 15.).abs() < 1e-2);
+        assert!((p.alpha - 0.5).abs() < 1e-3 && (p.size - 7.5).abs() < 1e-2);
         assert!(
             (p.at[1] + 1.25).abs() < 0.2 && p.speed[1] < -4.9,
             "{:?}",
@@ -1357,8 +1599,9 @@ mod tests {
         levels[5] = 1.;
         for x in [100., 200., 300.] {
             let now = Now {
-                mouse: [x, 50., 0.],
+                mouse: [x, 50.],
                 levels: &levels,
+                ..QUIET
             };
             s.step(0.05, &Tuning::default(), &now);
         }
@@ -1385,9 +1628,9 @@ mod tests {
         };
         let count = |s: &System| {
             let mut n = (0, 0.);
-            s.each(&mut |s| {
+            s.each(&IDENTITY, &mut |s, frame| {
                 if s.kind.material.is_empty() && s.list.len() == 3 {
-                    n = (n.0 + s.list.len(), s.list[0].at[0]);
+                    n = (n.0 + s.list.len(), land(frame, s.list[0].at)[0]);
                 }
             });
             n
@@ -1403,6 +1646,171 @@ mod tests {
         assert!(n == 3 && x > 90., "{n} {x}");
         run(&mut s, 2., &Tuning::default(), &QUIET);
         assert!(s.events.is_empty());
+    }
+
+    /// One system of particles that stay, with these keys on top.
+    fn still(more: Value) -> System {
+        let mut v = json!({ "initializer": [{ "name": "lifetimerandom", "min": 99, "max": 99 }],
+            "emitter": [{ "name": "sphererandom", "rate": 0, "instantaneous": 1, "distancemax": 0 }] });
+        for (k, new) in more.as_object().unwrap() {
+            match v[k].as_array_mut() {
+                Some(old) if k != "emitter" => old.extend(new.as_array().unwrap().clone()),
+                _ => v[k] = new.clone(),
+            }
+        }
+        let (s, unknown) = system(&[("a", v)]);
+        assert!(unknown.is_empty(), "{unknown:?}");
+        s
+    }
+
+    fn near(a: &[f32], b: &[f32]) {
+        let same = a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.6);
+        assert!(same, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn stays_in_the_scene_or_goes_with_its_layer() {
+        let frame = placed([100., 50., 0.], [0.; 3], [2., 2., 1.]);
+        for (flags, x, wide) in [(1, 110., 1.), (0, 120., 2.)] {
+            let mut s = still(json!({ "flags": flags,
+                "emitter": [{ "name": "sphererandom", "rate": 0, "instantaneous": 1, "origin": "10 0 0", "distancemax": 0 }] }));
+            s.step(0.05, &Tuning::default(), &Now { frame, ..QUIET });
+            let to = if s.kind.world { IDENTITY } else { frame };
+            let at = land(&to, s.list[0].at);
+            near(&[at[0], at[1], to[0][0]], &[x, 50., wide]);
+        }
+        // The distance follows the place in the ball, so none is nearer than it may be.
+        let mut s = still(
+            json!({ "maxcount": 200, "emitter": [{ "name": "sphererandom", "rate": 0,
+            "instantaneous": 200, "distancemin": 50, "distancemax": 100, "directions": "1 0.5 0" }] }),
+        );
+        s.step(0.05, &Tuning::default(), &QUIET);
+        let far = s.list.iter().map(|p| length(p.at));
+        let (least, most) = far.fold((99f32, 0f32), |a, x| (a.0.min(x), a.1.max(x)));
+        assert!(
+            least >= 49.9 && most > 85. && most <= 100.1,
+            "{least} {most}"
+        );
+    }
+
+    #[test]
+    fn slows_down_swings_and_is_pulled() {
+        let go = json!({ "name": "velocityrandom", "min": "100 0 0", "max": "100 0 0" });
+        let mut s =
+            still(json!({ "initializer": [go], "operator": [{ "name": "movement", "drag": 1 }] }));
+        run(&mut s, 1., &Tuning::default(), &QUIET);
+        assert!((s.list[0].speed[0] - 50.).abs() < 0.1);
+        let swing = json!({ "name": "oscillateposition", "frequencymin": 3, "frequencymax": 3, "scalemin": 10, "scalemax": 10, "mask": "1 0 0" });
+        let fade = json!({ "name": "oscillatealpha", "frequencymin": 1, "frequencymax": 1, "phasemin": 0, "phasemax": 0, "scalemin": 0.5, "scalemax": 0.5 });
+        let mut s = still(json!({ "operator": [swing, fade] }));
+        s.step(0.001, &Tuning::default(), &QUIET);
+        near(&s.list[0].at, &[0.; 3]);
+        let mut most = 0f32;
+        for _ in 0..50 {
+            s.step(0.05, &Tuning::default(), &QUIET);
+            most = most.max(s.list[0].at[0].abs());
+            assert_eq!(s.list[0].alpha, 0.5);
+        }
+        assert!((9.9..=20.1).contains(&most), "{most}");
+        // Halfway to the end of its reach the pull is half as strong.
+        let mut s = still(json!({ "controlpoint": [{ "id": 0, "offset": "50 0 0" }],
+            "operator": [{ "name": "movement" }, { "name": "controlpointattract", "controlpoint": 0, "scale": 20, "threshold": 100 }],
+            "emitter": [{ "name": "sphererandom", "rate": 0, "instantaneous": 1, "distancemax": 0, "controlpoint": 1 }] }));
+        run(&mut s, 0.5, &Tuning::default(), &QUIET);
+        assert!((s.list[0].speed[0] - 10. * LN_2 * 0.5).abs() < 0.2);
+    }
+
+    #[test]
+    fn stands_in_rows_and_rings_and_comes_in_bursts() {
+        let send = |n: u32, far: u32| {
+            json!([{ "name": "sphererandom", "rate": 0, "instantaneous": n,
+            "directions": "0 1 0", "sign": "0 1 0", "distancemin": far, "distancemax": far }])
+        };
+        let points = json!([{ "id": 1, "offset": "200 0 0" }]);
+        for (flags, ys, middle) in [
+            (0, [40., 40., 40.], 10.),
+            (5, [0., 40., 0.], 10.),
+            (8, [40., 100., 40.], 10.),
+        ] {
+            let mut s = still(json!({ "controlpoint": points, "emitter": send(3, 40),
+                "initializer": [{ "name": "mapsequencebetweencontrolpoints", "count": 3, "flags": flags }] }));
+            s.step(0.05, &Tuning::default(), &QUIET);
+            near(
+                &s.list.iter().map(|p| p.at[0]).collect::<Vec<_>>(),
+                &[0., 100., 200.],
+            );
+            near(&s.list.iter().map(|p| p.at[1]).collect::<Vec<_>>(), &ys);
+            near(
+                &[s.list[1].size, s.list[0].size],
+                &[middle, if flags == 5 { 0. } else { 10. }],
+            );
+        }
+        let mut s = still(json!({ "emitter": send(4, 60),
+            "initializer": [{ "name": "mapsequencearoundcontrolpoint", "count": 4, "speedmin": "5 7 0", "speedmax": "5 7 0" }] }));
+        s.step(0.05, &Tuning::default(), &QUIET);
+        let flat = |x: fn(&Particle) -> V3| -> Vec<f32> {
+            s.list.iter().flat_map(|p| [x(p)[0], x(p)[1]]).collect()
+        };
+        near(&flat(|p| p.at), &[0., 60., 60., 0., 0., -60., -60., 0.]);
+        near(&flat(|p| p.speed), &[5., 7., 7., -5., -5., -7., -7., 5.]);
+        let mut s = still(
+            json!({ "maxcount": 99, "emitter": [{ "name": "sphererandom", "rate": 100, "flags": 4, "delay": 0.5,
+            "maxtoemitperperiod": 8, "minperiodicduration": 1, "maxperiodicduration": 1, "minperiodicdelay": 1, "maxperiodicdelay": 1 }] }),
+        );
+        for (wait, count) in [(0.45, 0), (1.5, 8), (1.5, 16)] {
+            run(&mut s, wait, &Tuning::default(), &QUIET);
+            assert!(
+                (count..=count + 2).contains(&s.list.len()),
+                "{} {count}",
+                s.list.len()
+            );
+        }
+        // What comes at once comes again each time, and the rate has to catch up with it.
+        let mut s = still(
+            json!({ "maxcount": 99, "emitter": [{ "name": "sphererandom", "rate": 10, "instantaneous": 5, "flags": 4,
+            "maxtoemitperperiod": 6, "minperiodicduration": 1, "maxperiodicduration": 1, "minperiodicdelay": 1, "maxperiodicdelay": 1 }] }),
+        );
+        // Only what the rate sends counts for the limit.
+        for (wait, count) in [(0.4, 5), (1.4, 10), (0.6, 15), (1.4, 20)] {
+            run(&mut s, wait, &Tuning::default(), &QUIET);
+            assert!(
+                s.list.len().abs_diff(count) <= 1,
+                "{} {count}",
+                s.list.len()
+            );
+        }
+    }
+
+    #[test]
+    fn what_comes_at_once_waits_for_the_delay() {
+        let mut s = still(json!({ "maxcount": 99,
+            "emitter": [{ "name": "sphererandom", "rate": 0, "instantaneous": 4, "delay": 0.5 }] }));
+        for (wait, count) in [(0.4, 0), (0.2, 4), (2., 4)] {
+            run(&mut s, wait, &Tuning::default(), &QUIET);
+            assert_eq!(s.list.len(), count);
+        }
+    }
+
+    #[test]
+    fn some_changes_count_only_in_a_part_of_a_life() {
+        let swing = json!({ "name": "oscillateposition", "frequencymin": 3, "frequencymax": 3,
+            "scalemin": 10, "scalemax": 10, "mask": "1 0 0", "blendoutstart": 0.5, "blendoutend": 0.5 });
+        let fade = json!({ "name": "oscillatealpha", "frequencymin": 0, "frequencymax": 0,
+            "scalemin": 0.5, "scalemax": 0.5, "blendinstart": 0.2, "blendinend": 0.6, "blendoutstart": 0.8 });
+        let mut s = still(json!({ "operator": [swing, fade],
+            "initializer": [{ "name": "lifetimerandom", "min": 10, "max": 10 }] }));
+        let mut at = Vec::new();
+        for (wait, alpha) in [(1., 1.), (3., 0.75), (3., 0.5), (2., 0.75)] {
+            run(&mut s, wait, &Tuning::default(), &QUIET);
+            assert!(
+                (s.list[0].alpha - alpha).abs() < 0.02,
+                "{} {alpha}",
+                s.list[0].alpha
+            );
+            at.push(s.list[0].at[0]);
+        }
+        // What swings stays where it is when that ends.
+        assert!(at[0] != at[1] && at[2] == at[3], "{at:?}");
     }
 
     #[test]

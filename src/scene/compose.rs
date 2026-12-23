@@ -5,11 +5,11 @@ use super::gpu::{Blend, Draw, Input, Order, SLOTS, Target, Vertex, flat, hash};
 use super::layer::{Buffer, Effect, Layer, Material, Name, Particles, Pass, Size};
 use super::math::*;
 use super::native::spectrum as spread;
-use super::particle::{Look, System};
+use super::particle::{Look, Particle, System};
 use super::plan::{Plan, fresh};
 use super::shader::Program;
 use super::tex::Picture;
-use super::text::{Align, Text};
+use super::text::{Align, Room, Text};
 use crate::look::cover_crop;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -62,13 +62,11 @@ pub enum Found {
 pub struct Tone {
     pub color: [f32; 3],
     pub alpha: f32,
-    pub light: f32,
 }
 
 pub const PLAIN: Tone = Tone {
     color: [1.; 3],
     alpha: 1.,
-    light: 1.,
 };
 
 /// A draw before its shader is known.
@@ -205,8 +203,7 @@ pub struct Shape {
     /// From the layer's own units to the screen.
     pub place: Matrix,
     pub size: [f32; 2],
-    /// A text without the empty room around it.
-    text: Option<(ID3D11ShaderResourceView, [f32; 2])>,
+    text: Option<(ID3D11ShaderResourceView, Room)>,
     /// Pixels for one unit, across and down.
     scale: [f32; 2],
 }
@@ -434,18 +431,14 @@ impl Scene {
             if let Some(v) = (w.more)(key) {
                 return Some(v);
             }
-            if let Some((name, usual)) = p.materials.get(key) {
+            if let Some((name, usual)) = p.materials.get(key).filter(|_| key != "g_Alpha") {
                 let set = m.numbers.get(name).map(|s| s.few(self.time));
                 let v = match set {
                     Some(f) if f.n > 0 => f.x[..f.n].to_vec(),
                     _ if usual.is_empty() => return self.input(key, &w, &sights),
                     _ => usual.clone(),
                 };
-                return Some(match key {
-                    "g_UserAlpha" | "g_Alpha" => vec![v[0] * w.tone.alpha],
-                    "g_Brightness" => vec![v[0] * w.tone.light],
-                    _ => v,
-                });
+                return Some(v);
             }
             self.input(key, &w, &sights)
         };
@@ -503,7 +496,6 @@ impl Scene {
             }
         }
         let t = &w.tone;
-        let color = t.color.map(|c| c * t.light);
         Some(match key {
             "g_ModelViewProjectionMatrix" => flat(&w.onto),
             "g_ModelViewProjectionMatrixInverse" => flat(&inverse(&w.onto)),
@@ -525,10 +517,11 @@ impl Scene {
             "g_TexelSize" => vec![1. / sw, 1. / sh],
             "g_TexelSizeHalf" => vec![0.5 / sw, 0.5 / sh],
             "g_TextureReductionScale" => vec![1.],
-            "g_Color" => color.to_vec(),
-            "g_Color4" => vec![color[0], color[1], color[2], t.alpha],
-            "g_Alpha" | "g_UserAlpha" => vec![t.alpha],
-            "g_Brightness" => vec![t.light],
+            "g_Color" => t.color.to_vec(),
+            "g_Color4" => vec![t.color[0], t.color[1], t.color[2], t.alpha],
+            "g_Alpha" => vec![t.alpha],
+            // These two belong to materials, not to layers.
+            "g_UserAlpha" | "g_Brightness" => vec![1.],
             "g_LightAmbientColor" => self.ambient.to_vec(),
             "g_LightSkylightColor" => self.skylight.to_vec(),
             "g_OrientationRight" | "g_ViewRight" => vec![1., 0., 0.],
@@ -540,15 +533,24 @@ impl Scene {
     }
 
     fn tone(&self, l: &Layer) -> Tone {
+        let light = self.light(l, "brightness");
         Tone {
-            color: l.three("color", self.time, 1.),
+            color: l.three("color", self.time, 1.).map(|c| c * light),
             alpha: l.number("alpha", self.time, 1.),
-            light: l.number("brightness", self.time, 1.),
+        }
+    }
+
+    /// How bright an author made something. As in Wallpaper Engine it only counts where colours can
+    /// be brighter than white.
+    fn light(&self, l: &Layer, key: &str) -> f32 {
+        match self.deep() {
+            true => l.number(key, self.time, 1.),
+            false => 1.,
         }
     }
 
     /// A text as a picture, drawn anew only when something about it changed.
-    fn writing(&self, l: &Layer, scale: f32) -> Option<(ID3D11ShaderResourceView, [f32; 2])> {
+    fn writing(&self, l: &Layer, scale: f32) -> Option<(ID3D11ShaderResourceView, Room)> {
         let text = l.text("text");
         if text.trim().is_empty() {
             return None;
@@ -576,10 +578,10 @@ impl Scene {
             dots: l.yes("limituseellipsis", self.time, false),
             scale: (scale * 8.).ceil().max(1.) / 8.,
         };
-        if let Some((text, view, size)) = &*l.written.borrow()
+        if let Some((text, view, room)) = &*l.written.borrow()
             && *text == wanted
         {
-            return Some((view.clone(), *size));
+            return Some((view.clone(), *room));
         }
         let made = self
             .fonts
@@ -589,14 +591,16 @@ impl Scene {
                 let view = self
                     .gpu
                     .picture(&d.alpha, size, DXGI_FORMAT_R8_UNORM, d.w)?;
-                Ok((view, d.size))
+                Ok((view, d.room))
             });
         match made {
-            Ok((view, size)) => {
+            Ok((view, room)) => {
                 self.plan().renew(&view);
-                self.sizes.borrow_mut().push((l.id, size));
-                *l.written.borrow_mut() = Some((wanted, view.clone(), size));
-                Some((view, size))
+                self.sizes
+                    .borrow_mut()
+                    .push((l.id, room.text.map(f32::round)));
+                *l.written.borrow_mut() = Some((wanted, view.clone(), room));
+                Some((view, room))
             }
             Err(e) => {
                 self.notes.add(&l.name, format!("text: {}", e.message()));
@@ -618,16 +622,20 @@ impl Scene {
             true => Some(self.writing(l, scale[0].max(scale[1]))?),
             false => None,
         };
-        let inner = text.as_ref().map_or_else(|| self.size(l), |t| t.1);
-        let room = match l.is_text {
-            true => l.two("padding", self.time).unwrap_or([0.; 2]),
-            false => [0.; 2],
+        let own = match &text {
+            Some(t) => t.1.text,
+            None if l.full => self.in_view(),
+            None => self.size(l),
         };
-        let outer = [inner[0] + room[0] * 2., inner[1] + room[1] * 2.];
-        // The room around a text is only drawn when something can be in it, but always counts for
-        // its place.
-        let needed = l.effects.iter().any(|e| e.on(self.time)) || self.background(l)[3] > 0.;
-        let size = if needed { outer } else { inner };
+        let size = match &text {
+            // The room around a text is only drawn when something can be in it.
+            Some(_) if l.effects.iter().any(|e| e.on(self.time)) || self.background(l)[3] > 0. => {
+                let padding = l.two("padding", self.time).unwrap_or([0.; 2]);
+                [own[0] + padding[0] * 2., own[1] + padding[1] * 2.]
+            }
+            Some(t) => t.1.picture,
+            None => own,
+        };
         if size[0] < 0.5 || size[1] < 0.5 {
             return None;
         }
@@ -645,7 +653,13 @@ impl Scene {
             }
         };
         let (x, y) = (side("left", "right"), side("bottom", "top"));
-        let own = moved(x * outer[0], y * outer[1], 0.);
+        // In a wallpaper made in Naptop a text is in the middle of the box that one moves around.
+        let lower = y == 0. && !self.made_here();
+        let low = text.as_ref().filter(|_| lower).map_or(0., |t| t.1.low);
+        // The middle of a shape is that of its square, whatever part of it there is.
+        let [x0, y0, x1, y1] = l.square.unwrap_or(ALL);
+        let off = [x0 + x1 - 1., 1. - y0 - y1].map(|x| x / 2. * self.canvas[1]);
+        let own = moved(x * own[0] + off[0], y * own[1] - low + off[1], 0.);
         Some(Shape {
             place: multiply(&multiply(&own, &world), &self.view.matrix),
             world,
@@ -660,7 +674,7 @@ impl Scene {
         if !l.is_text || !l.yes("opaquebackground", self.time, false) {
             return [0.; 4];
         }
-        let light = l.number("backgroundbrightness", self.time, 1.);
+        let light = self.light(l, "backgroundbrightness");
         let c = l.three("backgroundcolor", self.time, 0.).map(|c| c * light);
         [c[0], c[1], c[2], 1.]
     }
@@ -703,8 +717,12 @@ impl Scene {
         let mut uv = ALL;
         let mut extra: &[(&'static str, i64)] = &[];
         if let Some(t) = &sh.text {
-            let room = [sh.size[0] / t.1[0] - 1., sh.size[1] / t.1[1] - 1.].map(|r| r / 2.);
+            let [w, h] = t.1.picture;
+            let room = [sh.size[0] / w - 1., sh.size[1] / h - 1.].map(|r| r / 2.);
             uv = [-room[0], -room[1], 1. + room[0], 1. + room[1]];
+            if on_screen.is_none() {
+                extra = &[("BEHIND", 1)];
+            }
         } else if let Some(name) = m.pictures.first().and_then(Option::as_ref)
             && matches!(name, Name::File(_) | Name::Picked(..))
             && let Some(p) = self.picture(name)
@@ -753,13 +771,18 @@ impl Scene {
         };
         let background = self.background(l);
         let find = |i: usize, name: Option<&Name>| match (&sh.text, i) {
-            (Some((view, size)), 0) => Found::Is(Sight {
+            (Some((view, room)), 0) => Found::Is(Sight {
                 view: view.clone(),
-                size: [size[0], size[1], size[0], size[1]],
+                size: [0, 1, 0, 1].map(|i| room.picture[i]),
                 clamp: true,
                 sharp: false,
                 format: -1,
             }),
+            (Some(_), 1) if on_screen.is_none() => {
+                // With several samples per pixel it is a copy, and that of all the screen is slow.
+                let part = (self.smooth > 1).then(|| self.covered(sh));
+                self.behind(part).map_or(Found::Nothing, Found::Is)
+            }
             _ => self.find(name),
         };
         self.draw(Wish {
@@ -1080,7 +1103,7 @@ impl Scene {
     }
 
     /// Makes the picture of a layer for others, once in a frame.
-    fn finish(&self, id: i64) {
+    pub fn finish(&self, id: i64) {
         // Also stops two layers that need each other.
         if self.studio.finished.borrow().contains_key(&id) {
             return;
@@ -1153,12 +1176,14 @@ impl Scene {
 
     fn show_particles(&self, l: &Layer, p: &Particles) {
         let Some(screen) = self.screen() else { return };
-        let world = self.world(l);
-        p.system.each(&mut |s| {
+        let [x, y] = self.lean(self.top(l));
+        let scene = moved(x, y, 0.);
+        p.system.each(&self.world(l), &mut |s, frame| {
             let Some(m) = p.materials.get(s.kind.number).and_then(Option::as_ref) else {
                 return;
             };
-            if let Some(d) = self.swarm(l, m, s, &world) {
+            let world = if s.kind.world { &scene } else { frame };
+            if let Some(d) = self.swarm(l, m, s, world) {
                 self.plan().paint(d, &screen, None);
             }
         });
@@ -1166,7 +1191,13 @@ impl Scene {
 
     /// All particles of one system in one draw.
     fn swarm(&self, l: &Layer, m: &Material, s: &System, world: &Matrix) -> Option<Draw> {
-        let onto = multiply(world, &self.view.matrix);
+        // Without depth the eye is so far away that all ways to it are the same.
+        let (view, far) = if s.kind.deep {
+            self.view.deep(self.about("perspectiveoverridefov", 95.))
+        } else {
+            (self.view.matrix, 1e6)
+        };
+        let onto = multiply(world, &view);
         // Wallpaper Engine's shaders for particles have no use for the colours of the layer.
         let own = &*m.shader[1] == "naptop_flake";
         let larger = m.numbers.get("size").filter(|_| own);
@@ -1175,6 +1206,16 @@ impl Scene {
         let picture = picture.and_then(|n| self.picture(n));
         let frames = picture.as_ref().map_or(0, |p| p.frames.len());
         let sheet = i64::from(frames > 1);
+        let frame = picture.as_ref().and_then(|p| {
+            let f = p.frames.first()?;
+            let (w, h) = (f.w / p.stored[0], f.h / p.stored[1]);
+            Some([w, h, frames as f32, f.h / f.w.max(1.)])
+        });
+        let tall = match (&frame, &picture) {
+            (Some(f), _) => f[3],
+            (None, Some(p)) => p.size[1] / p.size[0].max(1.),
+            _ => 1.,
+        };
         let mut extra = vec![("FOG", 0)];
         let mut numbers = [0.; 4];
         let vertices = match s.kind.look {
@@ -1190,21 +1231,25 @@ impl Scene {
                     ("SPRITESHEET", sheet),
                 ]);
                 numbers = [length, most, least, 0.];
-                self.sprites(s, &onto, world, frames, 1.2, larger)
+                let long = |p: &Particle| {
+                    let speed = p.speed.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    let long = (speed * length).min(most).max(least);
+                    if own {
+                        p.size + long
+                    } else {
+                        p.size * long * tall
+                    }
+                };
+                self.sprites(s, &onto, world, frames, larger, &long)
             }
             Look::Sprite => {
                 extra.extend([("THICKFORMAT", sheet), ("SPRITESHEET", sheet)]);
-                self.sprites(s, &onto, world, frames, 0., larger)
+                self.sprites(s, &onto, world, frames, larger, &|p| p.size * tall)
             }
         };
         if vertices.is_empty() {
             return None;
         }
-        let frame = picture.as_ref().and_then(|p| {
-            let f = p.frames.first()?;
-            let (w, h) = (f.w / p.stored[0], f.h / p.stored[1]);
-            Some(vec![w, h, frames as f32, f.h / f.w.max(1.)])
-        });
         self.draw(Wish {
             extra: &extra,
             blend: m.blend,
@@ -1215,7 +1260,8 @@ impl Scene {
             screen: onto,
             more: &|key| match key {
                 "g_RenderVar0" => Some(numbers.to_vec()),
-                "g_RenderVar1" => Some(frame.clone().unwrap_or(vec![1.; 4])),
+                "g_RenderVar1" => Some(frame.unwrap_or([1.; 4]).to_vec()),
+                "g_EyePosition" => Some(vec![self.canvas[0] / 2., self.canvas[1] / 2., far]),
                 "naptop_Pixel" => Some(vec![1. / (stretch(world)[1] * self.view.scale[1])]),
                 _ => None,
             },
@@ -1225,26 +1271,31 @@ impl Scene {
         })
     }
 
-    /// Four points for each particle that can be seen. `along`: how far it may reach along its way.
+    /// Four points for each particle that can be seen. `long`: how long the side along its way is.
     fn sprites(
         &self,
         s: &System,
         onto: &Matrix,
         world: &Matrix,
         frames: usize,
-        along: f32,
         larger: f32,
+        long: &dyn Fn(&Particle) -> f32,
     ) -> Vec<Vertex> {
         let (w, h) = (self.view.size.0 as f32, self.view.size.1 as f32);
         let grown = stretch(world);
         let grown = grown[0].max(grown[1]) * self.view.scale[0].max(self.view.scale[1]);
         let mut out = Vec::with_capacity(s.list.len() * 4);
         for p in &s.list {
-            let at = apply(onto, p.at[0], p.at[1]);
-            let (x, y) = ((at[0] + 1.) / 2. * w, (1. - at[1]) / 2. * h);
-            let r = (p.size + along * p.speed[0].hypot(p.speed[1])) * grown * larger;
-            let away = x + r < 0. || y + r < 0. || x - r > w || y - r > h;
-            if away || p.alpha <= 0.002 || !s.shows(p) {
+            let at = land(onto, p.at);
+            // What comes close to the eye fades, or a single one would cover the screen.
+            let alpha = p.alpha * ((at[3] - 0.05) / 0.25).clamp(0., 1.);
+            if alpha <= 0.002 || !s.shows(p) {
+                continue;
+            }
+            let (x, y) = (at[0] / at[3], at[1] / at[3]);
+            let (x, y) = ((x + 1.) / 2. * w, (1. - y) / 2. * h);
+            let r = p.size.hypot(long(p)) / 2. * grown * larger / at[3];
+            if x + r < 0. || y + r < 0. || x - r > w || y - r > h {
                 continue;
             }
             let life = if s.kind.random_frame {
@@ -1257,7 +1308,7 @@ impl Scene {
                 out.push(Vertex {
                     at: [p.at[0], p.at[1], p.at[2], 1.],
                     uv: [u, v, p.angle[2], p.size],
-                    color: [p.color[0], p.color[1], p.color[2], p.alpha],
+                    color: [p.color[0], p.color[1], p.color[2], alpha],
                     extra: [p.speed[0], p.speed[1], p.speed[2], life],
                     extra2: [p.angle[0], p.angle[1], 0., 0.],
                     ..Default::default()

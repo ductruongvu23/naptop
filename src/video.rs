@@ -37,6 +37,8 @@ pub(crate) const CMD_STOP: u8 = 3;
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const QUEUE_DEPTH: usize = 3;
 const MAX_SEEK_FORWARD: Duration = Duration::from_millis(400);
+/// Frames that are asked for sooner than this after one another are a burst.
+const BURST: Duration = Duration::from_millis(5);
 
 #[cfg(test)]
 pub(crate) static LIVE_WORKERS: std::sync::atomic::AtomicUsize =
@@ -222,7 +224,7 @@ pub(crate) fn post(notify: usize, token: usize, event: u32, code: i32) {
     };
 }
 
-struct ComMf;
+pub(crate) struct ComMf;
 impl Drop for ComMf {
     fn drop(&mut self) {
         // SAFETY: Matches successful MFStartup and CoInitializeEx on this thread.
@@ -233,7 +235,7 @@ impl Drop for ComMf {
     }
 }
 impl ComMf {
-    fn init() -> Result<Self> {
+    pub(crate) fn init() -> Result<Self> {
         // SAFETY: Initializing MTA COM and Media Foundation for this worker thread.
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -286,7 +288,7 @@ fn worker_main(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct VideoFormat {
+pub(crate) struct VideoFormat {
     dxgi: DXGI_FORMAT,
     coded: (u32, u32),
     aperture: Rect,
@@ -299,7 +301,17 @@ struct VideoFormat {
 }
 
 impl VideoFormat {
-    fn frame_hns(self) -> i64 {
+    /// Width and height as they are seen.
+    pub(crate) fn size(self) -> (u32, u32) {
+        let (w, h) = self.aperture.size();
+        if self.rotation % 180 == 90 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    pub(crate) fn frame_hns(self) -> i64 {
         if self.fps_num > 0 && self.fps_den > 0 {
             ((10_000_000u128 * u128::from(self.fps_den)) / u128::from(self.fps_num)) as i64
         } else {
@@ -337,9 +349,9 @@ pub(crate) struct Frame {
     _sample: Option<IMFSample>,
     tex: ID3D11Texture2D,
     sub: u32,
-    timeline_hns: i64,
-    file_hns: i64,
-    fmt: VideoFormat,
+    pub(crate) timeline_hns: i64,
+    pub(crate) file_hns: i64,
+    pub(crate) fmt: VideoFormat,
 }
 
 fn tex_desc(
@@ -486,7 +498,7 @@ fn read_format(reader: &IMFSourceReader) -> Result<VideoFormat> {
     }
 }
 
-struct Processor {
+pub(crate) struct Processor {
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     vctx1: ID3D11VideoContext1,
@@ -499,7 +511,7 @@ struct Processor {
 }
 
 impl Processor {
-    fn new(
+    pub(crate) fn new(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         fmt: VideoFormat,
@@ -550,7 +562,10 @@ impl Processor {
         })
     }
 
-    fn output_view(&self, target: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorOutputView> {
+    pub(crate) fn output_view(
+        &self,
+        target: &ID3D11Texture2D,
+    ) -> Result<ID3D11VideoProcessorOutputView> {
         let d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -566,7 +581,11 @@ impl Processor {
         out.ok_or_else(windows_core::Error::from_thread)
     }
 
-    fn blt(&mut self, f: &Frame, out_view: &ID3D11VideoProcessorOutputView) -> Result<()> {
+    pub(crate) fn blt(
+        &mut self,
+        f: &Frame,
+        out_view: &ID3D11VideoProcessorOutputView,
+    ) -> Result<()> {
         if self.coded != f.fmt.coded {
             *self = Self::build(
                 self.vdev.clone(),
@@ -680,29 +699,45 @@ pub(crate) struct Decoder {
     loop_base: i64,
     round_start: Option<i64>,
     last_end: i64,
+    asked: Instant,
+    /// Where the card is decoding, a small picture that waits for it, and the event after that.
+    last: Option<(ID3D11Texture2D, u32)>,
+    corner: Option<ID3D11Texture2D>,
+    done: OwnedHandle,
 }
 
 impl Decoder {
     pub(crate) fn open(monitor: HMONITOR, path: &str) -> Result<Self> {
         let (dev, ctx) = create_d3d11(monitor)?;
+        // SAFETY: Opening an existing file for reading.
+        let stream = unsafe {
+            MFCreateFile(
+                MF_ACCESSMODE_READ,
+                MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                MF_FILEFLAGS_NONE,
+                &HSTRING::from(path),
+            )?
+        };
+        Self::read(dev, ctx, &stream)
+    }
+
+    /// Decodes on a card that is open already and lets several threads use it.
+    pub(crate) fn read(
+        dev: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+        stream: &IMFByteStream,
+    ) -> Result<Self> {
         let (mut tok, mut mgr, mut attrs) = (0u32, None, None);
-        let wide = HSTRING::from(path);
-        // SAFETY: Opening file via MFCreateFile, binding DXGI manager, selecting only the first video stream, and negotiating YUV output.
+        // SAFETY: Binding the DXGI manager, selecting only the first video stream, and negotiating YUV output.
         let (mgr, reader) = unsafe {
             MFCreateDXGIDeviceManager(&mut tok, &mut mgr)?;
             let mgr = mgr.ok_or_else(windows_core::Error::from_thread)?;
             mgr.ResetDevice(&dev, tok)?;
-            let stream = MFCreateFile(
-                MF_ACCESSMODE_READ,
-                MF_OPENMODE_FAIL_IF_NOT_EXIST,
-                MF_FILEFLAGS_NONE,
-                &wide,
-            )?;
             MFCreateAttributes(&mut attrs, 4)?;
             let attrs = attrs.ok_or_else(windows_core::Error::from_thread)?;
             attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &mgr)?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            let reader = MFCreateSourceReaderFromByteStream(&stream, Some(&attrs))?;
+            let reader = MFCreateSourceReaderFromByteStream(stream, Some(&attrs))?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(VIDEO_STREAM, true)?;
             let mut ok = Err(windows_core::Error::empty());
@@ -716,6 +751,12 @@ impl Decoder {
                 }
             }
             ok?;
+            // A decoder that holds nothing back needs up to 50 MB less for a 4K video.
+            // shortcut: only H.264, whose pictures were compared, add the others when their decoders are at hand
+            let lean = reader
+                .GetNativeMediaType(VIDEO_STREAM, 0)
+                .and_then(|t| t.GetGUID(&MF_MT_SUBTYPE))
+                .is_ok_and(|codec| codec == MFVideoFormat_H264);
             // Raise decoder surface pool so 3 queued frames + 1 last_shown never stall it.
             if let Ok(ex) = reader.cast::<IMFSourceReaderEx>() {
                 for i in 0u32.. {
@@ -726,9 +767,11 @@ impl Decoder {
                     {
                         break;
                     }
-                    if let Some(t) = mft
-                        && let Ok(a) = t.GetOutputStreamAttributes(0)
-                    {
+                    let Some(t) = mft else { continue };
+                    if lean && let Ok(a) = t.GetAttributes() {
+                        let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
+                    }
+                    if let Ok(a) = t.GetOutputStreamAttributes(0) {
                         let _ = a.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, 8);
                     }
                 }
@@ -745,7 +788,43 @@ impl Decoder {
             loop_base: 0,
             round_start: None,
             last_end: 0,
+            asked: Instant::now(),
+            last: None,
+            corner: None,
+            // SAFETY: Creating an unnamed auto-reset event.
+            done: OwnedHandle(unsafe { CreateEventW(None, false, false, None)? }),
         })
+    }
+
+    /// Waits until the card is done with the last frame. Every frame on its way holds a buffer of the
+    /// driver, 12 MB for a 4K video, and the driver keeps as many as there ever were at the same time.
+    fn settle(&mut self) -> Result<()> {
+        let Some((tex, sub)) = self.last.take() else {
+            return Ok(());
+        };
+        // SAFETY: Copying a corner that lies inside both pictures, and waiting for our own event.
+        unsafe {
+            if self.corner.is_none() {
+                let desc = tex_desc(2, 2, self.fmt.dxgi, D3D11_USAGE_DEFAULT, 0, 0);
+                self.dev
+                    .CreateTexture2D(&desc, None, Some(&mut self.corner))?;
+            }
+            let to = self.corner.as_ref();
+            let to = to.ok_or_else(windows_core::Error::from_thread)?;
+            let part = D3D11_BOX {
+                right: 2,
+                bottom: 2,
+                back: 1,
+                ..Default::default()
+            };
+            self.ctx
+                .CopySubresourceRegion(to, 0, 0, 0, 0, &tex, sub, Some(&part));
+            self.dev
+                .cast::<IDXGIDevice2>()?
+                .EnqueueSetEvent(self.done.0)?;
+            let _ = WaitForSingleObject(self.done.0, 1000);
+        }
+        Ok(())
     }
 
     fn seek(&mut self, hns: i64) -> Result<()> {
@@ -756,6 +835,11 @@ impl Decoder {
 
     pub(crate) fn read_frame(&mut self, allow_loop: bool) -> Result<Option<Frame>> {
         let mut eofs = 0u32;
+        if self.asked.elapsed() < BURST {
+            // It only saves memory, so a card that cannot do it plays all the same.
+            let _ = self.settle();
+        }
+        self.asked = Instant::now();
         loop {
             let (mut flags, mut pts, mut sample) = (0u32, 0i64, None);
             // SAFETY: Synchronous video sample read from IMFSourceReader.
@@ -797,12 +881,10 @@ impl Decoder {
                 if let Ok(dxgi) = buf.cast::<IMFDXGIBuffer>() {
                     let mut raw: *mut c_void = null_mut();
                     dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
-                    (
-                        dur,
-                        ID3D11Texture2D::from_raw(raw),
-                        dxgi.GetSubresourceIndex()?,
-                        Some(sample),
-                    )
+                    let tex = ID3D11Texture2D::from_raw(raw);
+                    let sub = dxgi.GetSubresourceIndex()?;
+                    self.last = Some((tex.clone(), sub));
+                    (dur, tex, sub, Some(sample))
                 } else {
                     let (w, h) = (self.fmt.coded.0.max(1), self.fmt.coded.1.max(1));
                     let desc = tex_desc(w, h, self.fmt.dxgi, D3D11_USAGE_DEFAULT, 0, 0);
@@ -1220,6 +1302,31 @@ mod tests {
             assert!(Instant::now() < end, "no last frame handed over");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card and target/samples"]
+    fn a_burst_of_frames_leaves_no_buffers_behind() {
+        use windows::Win32::System::ProcessStatus::*;
+        let memory = || {
+            let mut m = PROCESS_MEMORY_COUNTERS::default();
+            let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            // SAFETY: Reading the memory use of this process into a local value.
+            unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size) }.unwrap();
+            m.PagefileUsage >> 20
+        };
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/60.mp4");
+        let _g = ComMf::init().unwrap();
+        let mut dec = Decoder::open(HMONITOR::default(), path.to_str().unwrap()).unwrap();
+        dec.read_frame(true).unwrap();
+        let before = memory();
+        for _ in 0..100 {
+            dec.read_frame(true).unwrap();
+        }
+        let more = memory().saturating_sub(before);
+        eprintln!("{more} MB more after a burst");
+        // It was 62 MB without waiting for the card.
+        assert!(more < 30, "{more} MB");
     }
 
     #[test]

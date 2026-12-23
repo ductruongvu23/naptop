@@ -69,6 +69,16 @@ pub fn apply(m: &Matrix, x: f32, y: f32) -> [f32; 2] {
     ]
 }
 
+/// Where any point lands, not yet divided by the last number.
+pub fn land(m: &Matrix, at: [f32; 3]) -> [f32; 4] {
+    [0, 1, 2, 3].map(|j| (0..3).map(|k| at[k] * m[k][j]).sum::<f32>() + m[3][j])
+}
+
+/// Turns and stretches a way without moving it.
+pub fn turn(m: &Matrix, way: [f32; 3]) -> [f32; 3] {
+    [0, 1, 2].map(|j| (0..3).map(|k| way[k] * m[k][j]).sum())
+}
+
 /// How much a matrix stretches the x and the y axis.
 pub fn stretch(m: &Matrix) -> [f32; 2] {
     [m[0][0].hypot(m[0][1]), m[1][0].hypot(m[1][1])]

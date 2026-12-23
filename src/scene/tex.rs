@@ -209,13 +209,19 @@ pub fn video(bytes: &[u8]) -> Option<Place> {
     })
 }
 
-/// Reads a texture file. No side is larger than `limit` on the card, except on sheets of frames,
-/// where it counts for one frame. `guard`: the picture says where an effect works.
+/// How much larger than the display a picture may be, for one that is cut off at its edges.
+pub fn spare(side: u32) -> u32 {
+    side / 4 * 5
+}
+
+/// Reads a texture file, in the smallest size that is not smaller than `side`, the larger side of the
+/// display. On sheets of frames that counts for one frame. `guard`: the picture says where an effect
+/// works.
 pub fn load(
     gpu: &Gpu,
     wic: &IWICImagingFactory,
     bytes: &[u8],
-    limit: u32,
+    side: u32,
     guard: bool,
 ) -> std::result::Result<Picture, String> {
     let short = || "the picture is cut short".to_string();
@@ -243,19 +249,21 @@ pub fn load(
         mask: None,
         flow: None,
     };
-    let mut limit = limit;
+    let mut side = side;
     if head.flags & MOVING != 0 {
         picture.frames = frames(&mut r).unwrap_or_default();
         picture.frames.retain(|f| f.sheet < sheets.len());
         let largest = picture.frames.iter().map(|f| f.w.abs().max(f.h.abs()));
         let largest = largest.fold(1., f32::max);
         let sheet = picture.stored[0].max(picture.stored[1]);
-        limit = (limit as f32 * (sheet / largest).max(1.)) as u32;
+        side = (side as f32 * (sheet / largest).max(1.)) as u32;
     }
     let guard = guard && sheets.len() == 1;
     for levels in &sheets {
-        let fits = |l: &&Level| l.w.max(l.h) <= limit;
-        let level = levels.iter().find(fits).or(levels.last());
+        // The card takes a picture made of blocks only when all of them are whole.
+        let whole = |l: &Level| !matches!(head.format, 4 | 6 | 7) || (l.w | l.h).is_multiple_of(4);
+        let enough = |l: &&Level| l.w.max(l.h) >= side && whole(l);
+        let level = levels.iter().rev().find(enough).or(levels.first());
         let level = level.ok_or_else(short)?;
         // The part of the stored picture that is in use.
         let used = [0, 1].map(|i| head.size[i] as f32 / head.stored[i].max(1) as f32);
@@ -264,7 +272,7 @@ pub fn load(
             wic,
             &head,
             level,
-            limit,
+            spare(side),
             used,
             guard.then_some(&mut picture),
         )?;
@@ -422,7 +430,7 @@ fn turn(i: Image, how: u16) -> Image {
     Image { rgba, w, h, full }
 }
 
-/// Opens a PNG, JPEG or another picture file, halved until no side is larger than `limit`.
+/// Opens a PNG, JPEG or another picture file, smaller when a side is larger than `limit`.
 /// `multiplied`: with its colours multiplied by its alpha.
 pub fn decode(
     wic: &IWICImagingFactory,
@@ -456,8 +464,10 @@ fn decode_one(
         frame.GetSize(&mut w, &mut h)?;
         let full = (w, h);
         let how = upright(&frame);
-        while w.max(h) > limit.clamp(1, MAX_SIDE) {
-            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        let most = limit.clamp(1, MAX_SIDE);
+        if w.max(h) > most {
+            let part = f64::from(most) / f64::from(w.max(h));
+            [w, h] = [w, h].map(|x| (f64::from(x) * part).round().max(1.) as u32);
         }
         let mut source: IWICBitmapSource = frame.into();
         if (w, h) != full {
@@ -602,6 +612,15 @@ mod tests {
         );
         let p = load(&gpu, &wic, &file, 4, false).unwrap();
         assert_eq!((color(&gpu, &p), p.stored), (red, [8., 8.]));
+        // One between the two would look blurred with the small size.
+        let p = load(&gpu, &wic, &file, 5, false).unwrap();
+        assert_eq!(color(&gpu, &p), [0, 255, 0]);
+        // Six pixels are one and a half blocks.
+        let green = [0xe0, 0x07, 0xe0, 0x07, 0, 0, 0, 0].repeat(4);
+        let small = block.repeat(4);
+        let file = texture(7, 8, 8, &[(8, 8, &green), (6, 6, &small)], false);
+        let p = load(&gpu, &wic, &file, 5, false).unwrap();
+        assert_eq!(color(&gpu, &p), [0, 255, 0]);
     }
 
     #[test]

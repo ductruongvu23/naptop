@@ -3,13 +3,13 @@
 use super::Trouble;
 use super::files::Files;
 use super::gpu::{Blend, Order, SLOTS};
-use super::math::Matrix;
+use super::math::{ALL, Matrix, Part};
 use super::particle::{Kind, Look, System, Tuning};
 use super::puppet::Puppet;
 use super::setting::{Clock, Clocks, Setting, User, follows, settle, timeline};
 use super::shader::{Program, Switches};
-use super::text::Text;
-use super::value::{list, number as number_of};
+use super::text::{Room, Text};
+use super::value::{list, number as number_of, numbers};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -215,7 +215,7 @@ pub struct Particles {
     pub materials: Vec<Option<Material>>,
 }
 
-type Written = (Text, ID3D11ShaderResourceView, [f32; 2]);
+type Written = (Text, ID3D11ShaderResourceView, Room);
 
 #[derive(Default)]
 pub struct Layer {
@@ -229,6 +229,9 @@ pub struct Layer {
     pub particles: Option<Particles>,
     /// Covers the whole scene.
     pub full: bool,
+    /// For a shape: the part it fills of a square that is as high as the scene. That is more than all
+    /// of it where its light shafts reach out of it.
+    pub square: Option<Part>,
     /// Its picture is what lies behind it.
     pub behind: bool,
     pub is_text: bool,
@@ -437,8 +440,8 @@ impl Layer {
             .chain(of_particles.flatten())
     }
 
-    /// The person's changes to a particle system.
-    pub fn tuning(&self, time: f64) -> Tuning {
+    /// The person's changes to a particle system. `deep`: colours can be brighter than white.
+    pub fn tuning(&self, time: f64, deep: bool) -> Tuning {
         let get = |key: &str| self.instance.get(key).map(|s| s.few(time));
         let one = |key| get(key).and_then(|f| f.one()).unwrap_or(1.);
         let color = match (get("colorn"), get("color")) {
@@ -446,7 +449,7 @@ impl Layer {
             (_, Some(c)) if c.n > 0 => c.three([255.; 3]).map(|x| x / 255.),
             _ => [1.; 3],
         };
-        let light = one("brightness");
+        let light = if deep { one("brightness") } else { 1. };
         Tuning {
             alpha: one("alpha"),
             size: one("size"),
@@ -475,6 +478,51 @@ impl Layer {
         let first = self.material.as_ref().and_then(|m| m.pictures.first());
         !self.full && !self.behind && matches!(first, Some(Some(Name::File(_) | Name::Picked(..))))
     }
+}
+
+fn parts<'a>(v: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+    let all = v.get_mut(key).and_then(Value::as_array_mut);
+    all.into_iter().flatten()
+}
+
+/// The part of its square that a shape needs, so that all corners of its light shafts are in it. The
+/// corners are told as parts of that from then on.
+fn widen(o: &mut Value) -> Part {
+    let mut corners = |visit: &mut dyn FnMut(&mut Value)| {
+        let shafts = |e: &&mut Value| {
+            e["file"]
+                .as_str()
+                .is_some_and(|f| f.contains("lightshafts"))
+        };
+        for e in parts(o, "effects").filter(shafts) {
+            for p in parts(e, "passes") {
+                let all = p.get_mut("constantshadervalues");
+                let all = all.and_then(Value::as_object_mut).into_iter().flatten();
+                let all = all.filter(|(k, v)| k.starts_with("point") && v.is_string());
+                all.for_each(|(_, v)| visit(v));
+            }
+        }
+    };
+    let mut part = ALL;
+    corners(&mut |v| {
+        if let [x, y] = numbers(v)[..] {
+            let [x, y] = [x, y].map(|x| x.clamp(-4., 5.));
+            part = [
+                part[0].min(x),
+                part[1].min(y),
+                part[2].max(x),
+                part[3].max(y),
+            ];
+        }
+    });
+    corners(&mut |v| {
+        if let [x, y] = numbers(v)[..] {
+            let (x, y) = (x - part[0], y - part[1]);
+            let (w, h) = (part[2] - part[0], part[3] - part[1]);
+            *v = json!(format!("{} {}", x / w, y / h));
+        }
+    });
+    part
 }
 
 fn put(to: &mut HashMap<String, Setting>, key: &str, value: Value) {
@@ -663,7 +711,8 @@ impl Reading<'_> {
         if let Some(model) = o["image"].as_str().map(String::from) {
             self.image(&mut l, &mut o, &model);
         } else if o["shape"].is_string() {
-            l.material = Some(Material::new("naptop_clear", Blend::Alpha));
+            l.material = Some(Material::new("naptop_clear", Blend::Add));
+            l.square = Some(widen(&mut o));
         } else if let Some(file) = o["particle"].as_str() {
             l.particles = self.particles(file, id);
         } else if !o["text"].is_null() {

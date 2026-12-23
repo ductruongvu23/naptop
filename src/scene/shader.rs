@@ -207,7 +207,8 @@ impl Parts {
             }
         }
         let code = DECLARED.replace_all(&code, "");
-        p.code = MAIN.replace_all(&code, "void shader_main()").into_owned();
+        let code = MAIN.replace_all(&code, "void shader_main()");
+        p.code = with_static(&code);
         Ok(p)
     }
 
@@ -291,6 +292,44 @@ impl Parts {
         }
         s + "shader_main(); return gl_FragColor; }\n"
     }
+}
+
+/// Marks the variables outside of functions as the shader's own. HLSL takes them for inputs that
+/// somebody has to fill, and nobody does: `const float PI = 3.14;` would be 0.
+fn with_static(code: &str) -> String {
+    let mut out = String::with_capacity(code.len() + 64);
+    let (mut start, mut depth, mut value, mut call) = (0, 0i32, false, false);
+    for (i, c) in code.char_indices() {
+        match c {
+            '(' | '[' | '{' => {
+                call |= c == '(' && depth == 0 && !value;
+                depth += 1;
+            }
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 => value = true,
+            _ => {}
+        }
+        // Where a variable ends, or a function.
+        if depth != 0 || !(c == ';' || c == '}' && !value) {
+            continue;
+        }
+        let part = &code[start..=i];
+        let text = part.trim_start();
+        let first = text.split(|c: char| !c.is_alphanumeric()).next();
+        let other = matches!(
+            first,
+            None | Some("" | "static" | "struct" | "typedef" | "cbuffer")
+        );
+        if c == ';' && !call && !other {
+            out += &part[..part.len() - text.len()];
+            out += "static ";
+            out += text;
+        } else {
+            out += part;
+        }
+        (start, value, call) = (i + 1, false, false);
+    }
+    out + &code[start..]
 }
 
 fn blob_bytes(b: &ID3DBlob) -> &[u8] {
@@ -679,6 +718,26 @@ mod tests {
         let yes = |i: usize| i == 1;
         let p = Program::translated(&gpu.device, &f, ["a", "a"], &given, &yes).unwrap();
         assert!(p.reads(0) && p.reads(1));
+    }
+
+    #[test]
+    fn keeps_the_values_of_global_variables() {
+        let code = "\nconst float A = 1.;\nfloat2 b[2] = { float2(1, 2), float2(3, 4) }, c;\n\
+            struct S { float x; };\nstatic const int D = 2;\nfloat f(float x);\n\
+            float f(float x) { const float y = x; return y; }\nfloat e;\n";
+        let wanted = code
+            .replace("const float A", "static const float A")
+            .replace("float2 b", "static float2 b")
+            .replace("float e;", "static float e;");
+        assert_eq!(with_static(code), wanted);
+        // The compiler sees no input but the one that is there.
+        let code = format!(
+            "cbuffer Numbers : register(b0) {{ float u; }}\n{}\n\
+             float4 entry() : SV_TARGET {{ return u + A + b[1].x + f(D); }}",
+            with_static(code)
+        );
+        let stage = Stage::read(&compile(&code, "a", "entry", "ps_5_0").unwrap()).unwrap();
+        assert_eq!(stage.places.len(), 1);
     }
 
     #[test]

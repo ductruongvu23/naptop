@@ -2,12 +2,15 @@
 //! card, with only the picture of this moment kept.
 #![allow(unsafe_code)]
 
-use super::gpu::{Gpu, made, picture_desc};
+use super::gpu::{Gpu, picture_desc};
+use crate::look::Fit;
+use crate::video::{ComMf, Decoder, Frame, Processor};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -106,28 +109,40 @@ impl IStream_Impl for Part_Impl {
     }
 }
 
-/// The engine insists on someone to tell its news to. `step` asks it instead.
-#[implement(IMFMediaEngineNotify)]
-struct Nobody;
+/// How many pictures wait for their moment, besides the next one and one that is just being made.
+// shortcut: a video with more than four pictures in the time of one of the wallpaper plays too slowly
+// (120 and 24 a second), let the decoder leave some out when somebody has one
+const AHEAD: usize = 2;
 
-impl IMFMediaEngineNotify_Impl for Nobody_Impl {
-    fn EventNotify(&self, _: u32, _: usize, _: u32) -> Result<()> {
-        Ok(())
+/// Something that goes to another thread.
+struct Sent<T>(T);
+
+// SAFETY: `Film::open` tells the card to expect several threads, and the pictures of Media Foundation
+// belong to no thread.
+unsafe impl<T> Send for Sent<T> {}
+
+impl<T> Sent<T> {
+    fn take(self) -> T {
+        self.0
     }
 }
 
 pub struct Film {
-    engine: IMFMediaEngine,
-    texture: ID3D11Texture2D,
+    pictures: Receiver<Sent<Result<Frame>>>,
+    next: Option<Frame>,
+    /// Brings the pictures to the colours and the size of `view`.
+    out: Option<(Processor, ID3D11VideoProcessorOutputView)>,
     pub view: ID3D11ShaderResourceView,
     /// It has shown a picture.
-    pub started: Cell<bool>,
-    w: u32,
-    h: u32,
-    /// Its own width and height, and whether they are known yet.
+    pub started: bool,
+    pub playing: Cell<bool>,
+    /// Its own width and height. Those of the display as long as they are not known.
     pub full: [f32; 2],
     known: bool,
     display: (u32, u32),
+    /// How far it has played and how far it has been decoded, in steps of 100 ns.
+    at: i64,
+    end: i64,
 }
 
 /// As large as the display needs it to be covered, but no larger than it is.
@@ -136,6 +151,26 @@ fn covering([w, h]: [f32; 2], display: (u32, u32)) -> (u32, u32) {
     let part = (dw / w).max(dh / h).min(1.);
     let [w, h] = [w, h].map(|x| (x * part).round().max(2.) as u32);
     (w, h)
+}
+
+/// Decodes a file over and over, as long as somebody takes the pictures.
+fn decode(device: ID3D11Device, part: Part, to: &SyncSender<Sent<Result<Frame>>>) -> Result<()> {
+    let _com = ComMf::init()?;
+    // SAFETY: Plain calls on living objects.
+    let (context, stream) = unsafe {
+        let stream: IStream = part.into();
+        let stream = MFCreateMFByteStreamOnStreamEx(&stream)?;
+        (device.GetImmediateContext()?, stream)
+    };
+    let mut decoder = Decoder::read(device, context, &stream)?;
+    let mut last = None;
+    while let Some(f) = decoder.read_frame(true)? {
+        // A video of a single picture has nothing more to show.
+        if last.replace(f.file_hns) == Some(f.file_hns) || to.send(Sent(Ok(f))).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl Film {
@@ -147,132 +182,169 @@ impl Film {
         size: Option<[f32; 2]>,
         display: (u32, u32),
     ) -> Result<Film> {
-        let room = size.map_or((2, 2), |s| covering(s, display));
-        let desc = picture_desc(room, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
-        let (texture, view) = gpu.texture(&desc, None)?;
-        let stream: IStream = Part {
+        let part = Part {
             file,
             start,
             len,
             at: AtomicU64::new(0),
-        }
-        .into();
-        // SAFETY: The engine keeps what it needs of these objects, and all pointers are to locals.
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
-            let locked = gpu.device.cast::<ID3D11Multithread>()?;
-            let _ = locked.SetMultithreadProtected(true);
-            let (mut token, mut manager) = (0, None);
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager = made(manager)?;
-            manager.ResetDevice(&gpu.device, token)?;
-            let mut options = None;
-            MFCreateAttributes(&mut options, 3)?;
-            let options = made(options)?;
-            let nobody: IMFMediaEngineNotify = Nobody.into();
-            options.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &nobody)?;
-            options.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
-            options.SetUINT32(
-                &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
-                DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
-            )?;
-            let factory: IMFMediaEngineClassFactory =
-                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-            let film = Film {
-                engine: factory.CreateInstance(0, &options)?,
-                texture,
-                view,
-                started: Cell::new(false),
-                w: desc.Width,
-                h: desc.Height,
-                full: size.unwrap_or([display.0 as f32, display.1 as f32]),
-                known: size.is_some(),
-                display,
-            };
-            film.engine.SetMuted(true)?;
-            film.engine.SetLoop(true)?;
-            // The name only tells the engine what kind of file to expect.
-            film.engine
-                .cast::<IMFMediaEngineEx>()?
-                .SetSourceFromByteStream(
-                    &MFCreateMFByteStreamOnStreamEx(&stream)?,
-                    &BSTR::from("video.mp4"),
-                )?;
-            film.engine.Play()?;
-            Ok(film)
-        }
-    }
-
-    pub fn play(&self, on: bool) -> Result<()> {
-        // SAFETY: A plain call on a living object.
-        unsafe {
-            if on {
-                self.engine.Play()
-            } else {
-                self.engine.Pause()
-            }
-        }
-    }
-
-    /// Makes room for its pictures as soon as it knows how large they are.
-    fn measure(&mut self, gpu: &Gpu) -> Result<()> {
-        let (mut w, mut h) = (0, 0);
-        // SAFETY: Plain calls with pointers to locals.
-        unsafe {
-            if self.engine.GetReadyState() < 1 {
-                return Ok(());
-            }
-            self.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h))?;
-        }
-        if w == 0 || h == 0 {
-            return Err(MF_E_INVALIDMEDIATYPE.into());
-        }
-        self.full = [w as f32, h as f32];
-        let room = covering(self.full, self.display);
-        let desc = picture_desc(room, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
-        (self.texture, self.view) = gpu.texture(&desc, None)?;
-        (self.w, self.h) = (desc.Width, desc.Height);
-        self.known = true;
-        Ok(())
-    }
-
-    /// Takes over the picture of this moment. False when it is still the last one.
-    pub fn step(&mut self, gpu: &Gpu) -> Result<bool> {
-        if !self.known {
-            self.measure(gpu)?;
-        }
-        let all = RECT {
-            left: 0,
-            top: 0,
-            right: self.w as i32,
-            bottom: self.h as i32,
         };
-        let mut time = 0;
-        // SAFETY: The texture belongs to the device that the engine draws with. "No new picture" is
-        // not an error for `ok()`, so the raw code is compared.
+        // SAFETY: Plain calls on living objects. Media Foundation stays open for as long as the
+        // process runs, because the pictures can outlive the thread that made them.
         unsafe {
-            if let Ok(e) = self.engine.GetError() {
-                let why = e.GetExtendedErrorCode().err();
-                return Err(why.unwrap_or(E_FAIL.into()));
-            }
-            let tick = Interface::vtable(&self.engine).OnVideoStreamTick;
-            let new = tick(self.engine.as_raw(), &mut time) == S_OK;
-            if !new || !self.known || self.engine.GetReadyState() < 2 {
-                return Ok(false);
-            }
-            self.engine
-                .TransferVideoFrame(&self.texture, None, &all, None)?;
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+            let shared = gpu.device.cast::<ID3D11Multithread>()?;
+            let _ = shared.SetMultithreadProtected(true);
         }
-        self.started.set(true);
+        let (to, pictures) = sync_channel(AHEAD);
+        let device = Sent(gpu.device.clone());
+        let work = move || {
+            if let Err(e) = decode(device.take(), part, &to) {
+                let _ = to.send(Sent(Err(e)));
+            }
+        };
+        let thread = std::thread::Builder::new().name("naptop-film".into());
+        thread.spawn(work).map_err(|_| Error::from_thread())?;
+        let empty = picture_desc((1, 1), DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+        Ok(Film {
+            pictures,
+            next: None,
+            out: None,
+            view: gpu.texture(&empty, None)?.1,
+            started: false,
+            playing: Cell::new(true),
+            full: size.unwrap_or([display.0 as f32, display.1 as f32]),
+            known: size.is_some(),
+            display,
+            at: 0,
+            end: 0,
+        })
+    }
+
+    /// Lets `step` seconds pass. False when the picture is still the last one.
+    pub fn step(&mut self, gpu: &Gpu, step: f32) -> Result<bool> {
+        if self.started && self.playing.get() {
+            self.at += (f64::from(step) * 1e7) as i64;
+        }
+        let mut new = None;
+        loop {
+            let f = match self.next.take() {
+                Some(f) => f,
+                None => match self.pictures.try_recv() {
+                    Ok(f) => f.take()?,
+                    Err(_) => {
+                        // It waits for a slow decoder, or it would have to catch up in leaps.
+                        self.at = self.at.min(self.end);
+                        break;
+                    }
+                },
+            };
+            if self.started && f.timeline_hns > self.at {
+                self.next = Some(f);
+                break;
+            }
+            self.started = true;
+            self.end = f.timeline_hns + f.fmt.frame_hns();
+            new = Some(f);
+        }
+        let Some(f) = new else { return Ok(false) };
+        let (processor, view) = match &mut self.out {
+            Some(out) => out,
+            None => {
+                if !self.known {
+                    let (w, h) = f.fmt.size();
+                    self.full = [w as f32, h as f32];
+                }
+                let room = covering(self.full, self.display);
+                let desc = picture_desc(room, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+                let (texture, view) = gpu.texture(&desc, None)?;
+                self.view = view;
+                let size = (desc.Width, desc.Height);
+                let (device, context) = (&gpu.device, &gpu.context);
+                let p = Processor::new(device, context, f.fmt, size, Fit::Stretch)?;
+                let view = p.output_view(&texture)?;
+                self.out.insert((p, view))
+            }
+        };
+        processor.blt(&f, view)?;
         Ok(true)
     }
 }
 
-impl Drop for Film {
-    fn drop(&mut self) {
-        // SAFETY: The engine was made in `open` and is not used afterwards.
-        unsafe {
-            let _ = self.engine.Shutdown();
+#[cfg(test)]
+mod tests {
+    use super::super::gpu::Card;
+    use super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn open(gpu: &Gpu, name: &str, start: u64) -> Film {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let mut path = root.join("samples").join(name);
+        if start > 0 {
+            // As in the files of a wallpaper, where a video lies between other things.
+            let mut all = vec![7; start as usize];
+            all.extend(std::fs::read(&path).unwrap());
+            all.extend([7; 100]);
+            path = root.join("test-files").join("inside.bin");
+            std::fs::create_dir_all(root.join("test-files")).unwrap();
+            std::fs::write(&path, all).unwrap();
         }
+        let file = File::open(path).unwrap();
+        let len = file.metadata().unwrap().len() - start - if start > 0 { 100 } else { 0 };
+        Film::open(gpu, (file, start, len), None, (640, 360)).unwrap()
+    }
+
+    /// Lets time pass until there is a new picture.
+    fn wait(film: &mut Film, gpu: &Gpu, step: f32) -> Result<()> {
+        let begun = Instant::now();
+        while !film.step(gpu, step)? {
+            assert!(begun.elapsed() < Duration::from_secs(10), "no picture");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card and target/samples"]
+    fn a_video_follows_the_time_of_its_wallpaper() {
+        let gpu = Gpu::new(Card::Usual).unwrap();
+        let mut film = open(&gpu, "60.mp4", 1000);
+        assert_eq!(film.full, [640., 360.]);
+        wait(&mut film, &gpu, 0.).unwrap();
+        assert!(film.started && film.full[0] > 640., "{:?}", film.full);
+        // It is longer than the file, so it also begins again.
+        let begun = film.at;
+        for _ in 0..400 {
+            film.step(&gpu, 1. / 30.).unwrap();
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let played = (film.at - begun) as f64 / 1e7;
+        assert!((12.0..13.4).contains(&played), "{played}");
+        assert!((film.at - film.end).abs() < 400_000);
+        // Paused it keeps its picture and its place.
+        film.playing.set(false);
+        let at = film.at;
+        for _ in 0..20 {
+            assert!(!film.step(&gpu, 0.1).unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        film.playing.set(true);
+        assert!(film.at == at && film.step(&gpu, 0.05).unwrap());
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card and target/samples"]
+    fn a_video_can_be_turned_or_still_or_broken() {
+        let gpu = Gpu::new(Card::Usual).unwrap();
+        let mut film = open(&gpu, "xoay.mp4", 0);
+        wait(&mut film, &gpu, 0.).unwrap();
+        assert!(film.full[1] > film.full[0], "{:?}", film.full);
+        let mut film = open(&gpu, "still.mp4", 0);
+        wait(&mut film, &gpu, 0.).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!film.step(&gpu, 0.1).unwrap() && !film.step(&gpu, 0.1).unwrap());
+        let mut film = open(&gpu, "hỏng.mp4", 0);
+        assert!(wait(&mut film, &gpu, 0.).is_err());
+        assert!(!film.step(&gpu, 0.1).unwrap() && !film.started);
     }
 }

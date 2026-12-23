@@ -450,6 +450,8 @@ const { thisScene, engine } = (() => {
     createLayer(o, index) {
       if (typeof o === 'string') o = { image: o };
       o = JSON.parse(JSON.stringify(o ?? {}, (_, v) => v instanceof Vec2 || v instanceof Vec3 || v instanceof Vec4 ? v.toString() : v));
+      const from = running?.e?.__workshopId;
+      if (from) o.workshop = String(from);
       const values = {};
       for (const k in o) if (k in Layer.prototype && typeof o[k] !== 'object') values[k] = o[k];
       const like = find(o.like), id = 1e9 + thisScene.made++;

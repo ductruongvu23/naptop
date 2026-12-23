@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_INVALID_DATA, HANDLE, LUID, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN};
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::*;
@@ -423,10 +422,6 @@ impl Show {
         match what {
             "play" => {
                 self.playing = v == true;
-                // The first picture comes even when it is paused, also from the videos inside.
-                if self.shown {
-                    self.scene.play(self.playing);
-                }
                 self.last = Instant::now();
                 self.next = self.last;
             }
@@ -551,9 +546,6 @@ impl Show {
         }
         if ready && !self.shown {
             self.shown = true;
-            if !self.playing {
-                self.scene.play(false);
-            }
             say("shown", json!(true));
         }
         let mut smaller = None;
@@ -626,11 +618,8 @@ impl Show {
 }
 
 fn play() -> Result<()> {
-    // SAFETY: Both are for as long as this thread and the process live.
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
-    }
+    // SAFETY: For as long as this thread lives.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let (orders, files) = listen()?;
     let first = loop {
         match orders.all.recv() {

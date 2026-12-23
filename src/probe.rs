@@ -342,7 +342,9 @@ fn middle_of(gif: &Path, first: &Thumb) -> Option<Thumb> {
     let bytes = small.then(|| std::fs::read(gif).ok())??;
     let all = tex::decode_middle(&tex::factory().ok()?, &bytes, THUMB_MAX as u32).ok()?;
     let pixels = all.rgba.as_chunks::<4>().0;
-    let whole = all.w * first.height == all.h * first.width && pixels.iter().all(|p| p[3] == 255);
+    // Both were made smaller, which can cost each of them a part of a pixel.
+    let apart = (all.w * first.height).abs_diff(all.h * first.width);
+    let whole = apart <= all.w.max(first.width) && pixels.iter().all(|p| p[3] == 255);
     whole.then(|| Thumb {
         width: all.w,
         height: all.h,

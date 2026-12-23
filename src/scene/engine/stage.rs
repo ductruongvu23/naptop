@@ -175,7 +175,7 @@ impl Part {
 type Told = Vec<(&'static str, Value)>;
 
 /// The files of a kind of particles, for a wallpaper that is this wide. They are for the most
-/// particles that there can be.
+/// particles that there can be. A size is twice as large as what one sees, as in Wallpaper Engine.
 fn swarm(kind: &str, wide: f32) -> Vec<(&'static str, Value)> {
     let (w, h) = (wide / 2., HIGH / 2.);
     let many = |count: f32, life: f32| count * wide / 1778. / life;
@@ -195,6 +195,7 @@ fn swarm(kind: &str, wide: f32) -> Vec<(&'static str, Value)> {
             "operator": [{ "name": "movement" }, more["swing"]] })
     };
     // Lives somewhere on the screen, comes and goes slowly.
+    // How far the light of one swings is a throw between the two, so 1 is about the middle of them.
     let floating = |count: f32, life: [f32; 2], starts: Value, changes: Value| {
         let mut all = vec![json!({ "name": "lifetimerandom", "min": life[0], "max": life[1] })];
         all.extend(list(&starts).iter().cloned());
@@ -211,7 +212,7 @@ fn swarm(kind: &str, wide: f32) -> Vec<(&'static str, Value)> {
                 0.8,
                 [1450., 2000.],
                 [-190., -140.],
-                json!({ "starts": [{ "name": "sizerandom", "min": 1.4, "max": 2.6 },
+                json!({ "starts": [{ "name": "sizerandom", "min": 2.8, "max": 5.2 },
                         { "name": "alpharandom", "min": 0.15, "max": 0.6 }],
                     "renderer": [{ "name": "spritetrail", "length": 0.03, "minlength": 10, "maxlength": 90 }] }),
             ),
@@ -221,11 +222,11 @@ fn swarm(kind: &str, wide: f32) -> Vec<(&'static str, Value)> {
             floating(
                 900.,
                 [8., 20.],
-                json!([{ "name": "sizerandom", "min": 4, "max": 15, "exponent": 2.5 },
+                json!([{ "name": "sizerandom", "min": 8, "max": 30, "exponent": 2.5 },
                     { "name": "alpharandom", "min": 0.4, "max": 1 }]),
                 json!([{ "name": "alphafade", "fadeintime": 0.3, "fadeouttime": 0.7 },
                     { "name": "oscillatealpha", "frequencymin": 0.5, "frequencymax": 3,
-                      "scalemin": 0.45, "scalemax": 1 }]),
+                      "scalemin": 0.45, "scalemax": 1.55 }]),
             ),
         )],
         "fireflies" => vec![(
@@ -233,13 +234,13 @@ fn swarm(kind: &str, wide: f32) -> Vec<(&'static str, Value)> {
             floating(
                 110.,
                 [6., 14.],
-                json!([{ "name": "sizerandom", "min": 14, "max": 44, "exponent": 1.5 },
+                json!([{ "name": "sizerandom", "min": 28, "max": 88, "exponent": 1.5 },
                     { "name": "velocityrandom", "min": "-25 -25 0", "max": "25 25 0" }]),
                 json!([{ "name": "movement", "drag": 0.5 },
                     { "name": "turbulence", "speedmin": 15, "speedmax": 60, "scale": 0.004 },
                     { "name": "alphafade", "fadeintime": 0.25, "fadeouttime": 0.75 },
                     { "name": "oscillatealpha", "frequencymin": 1, "frequencymax": 3.5,
-                      "scalemin": 0.15, "scalemax": 1 }]),
+                      "scalemin": 0.15, "scalemax": 1.85 }]),
             ),
         )],
         // Snow: small and slow far away, large and fast in front.
@@ -253,12 +254,12 @@ fn swarm(kind: &str, wide: f32) -> Vec<(&'static str, Value)> {
                 let life = (HIGH + 80.) / speed;
                 falling(count, life, [speed, speed * 1.3], [-12., 12.], more)
             };
-            let mut far = depth(420., 58., [4., 7.], [0.35, 0.7]);
+            let mut far = depth(420., 58., [8., 14.], [0.35, 0.7]);
             far["children"] = json!([{ "name": "middle" }, { "name": "near" }]);
             vec![
                 ("snow", far),
-                ("middle", depth(210., 85., [7., 12.], [0.5, 0.95])),
-                ("near", depth(50., 150., [15., 28.], [0.3, 0.6])),
+                ("middle", depth(210., 85., [14., 24.], [0.5, 0.95])),
+                ("near", depth(50., 150., [30., 56.], [0.3, 0.6])),
             ]
         }
     }
@@ -515,13 +516,13 @@ impl Scene {
         let name = format!("{OWN}{:x}:{file}", crate::scene::gpu::hash(&text));
         let mut m = Material::new(&name, Blend::Alpha);
         m.pictures = vec![Some(Name::Buffer("_rt_FullFrameBuffer".into()))];
-        let works = self.build(&m.shader, &m.switches, 1).is_some();
-        let Some(l) = self.layers.iter_mut().find(|l| l.id == p.id) else {
+        let Some(i) = self.layers.iter().position(|l| l.id == p.id) else {
             return;
         };
         let same = |old: &Material| old.shader == m.shader;
-        if works && !l.material.as_ref().is_some_and(same) {
-            l.material = Some(m);
+        let known = self.layers[i].material.as_ref().is_some_and(same);
+        if !known && self.build(&m.shader, &m.switches, 1).is_some() {
+            self.layers[i].material = Some(m);
         }
     }
 
@@ -1026,6 +1027,19 @@ mod tests {
         assert_eq!((s.troubles().len(), ids(&s)), (1, new));
         s.frame(&at(0.2), &to).unwrap();
         assert_eq!(pixel(&s, &to, 64, 90), [0, 255, 0]);
+    }
+
+    #[test]
+    fn a_text_is_in_the_middle_of_its_box() {
+        let layers = json!([{ "name": "a", "type": "text", "text": "H", "size": 50 }]);
+        let text = json!({ "naptop": 1, "layers": layers }).to_string();
+        let (mut s, to) = open(&folder("middle", &[(native::FILE, &text)]), None);
+        s.frame(&at(0.), &to).unwrap();
+        let all = gray(&s, &to);
+        let ink = |y: &usize| all[y * 320..][..320].iter().any(|&g| g > 128);
+        let rows: Vec<usize> = (0..180).filter(ink).collect();
+        let middle = (rows[0] + rows[rows.len() - 1]) as f32 / 2.;
+        assert!((middle - 90.).abs() < 9., "{middle}");
     }
 
     #[test]

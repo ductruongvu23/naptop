@@ -104,6 +104,16 @@ impl View {
             scale,
         }
     }
+
+    /// The same for particles with depth, seen from in front of the middle of the screen, where the
+    /// plane at 0 looks as large as without. The other number says how far in front.
+    pub fn deep(&self, degrees: f32) -> (Matrix, f32) {
+        let half = self.size.1 as f32 / self.scale[1] / 2.;
+        let far = half / (degrees.clamp(1., 179.) / 2.).to_radians().tan();
+        let mut lens = IDENTITY;
+        lens[2] = [0., 0., 0., -1. / far];
+        (multiply(&self.matrix, &lens), far)
+    }
 }
 
 pub struct Scene {
@@ -223,7 +233,7 @@ fn broken(why: &str) -> Error {
 }
 
 fn on_the_way(p: &Picture) -> bool {
-    p.film.as_ref().is_some_and(|f| !f.started.get())
+    p.film.as_ref().is_some_and(|f| !f.started)
 }
 
 impl Scene {
@@ -523,6 +533,17 @@ impl Scene {
         std::iter::successors(Some(l), up).take(DEPTH)
     }
 
+    /// The outermost layer that this one belongs to.
+    pub fn top<'a>(&'a self, l: &'a Layer) -> &'a Layer {
+        self.parents(l).last().unwrap_or(l)
+    }
+
+    /// Whether something that can be seen needs the picture of this layer.
+    fn lends(&self, id: i64, deep: u32) -> bool {
+        let mut users = self.layers.iter().filter(|l| l.uses.contains(&id));
+        deep < 4 && users.any(|l| self.visible_now(l) || self.lends(l.id, deep + 1))
+    }
+
     fn visible_now(&self, l: &Layer) -> bool {
         self.parents(l).all(|l| l.yes("visible", self.time, true))
     }
@@ -532,7 +553,7 @@ impl Scene {
         if let Some(m) = l.world.get() {
             return m;
         }
-        let (mut m, mut top) = (IDENTITY, l);
+        let mut m = IDENTITY;
         for l in self.parents(l) {
             let mut scale = l.three("scale", self.time, 1.);
             if scale[2] == 0. {
@@ -542,9 +563,8 @@ impl Scene {
             let at = l.three("origin", self.time, 0.);
             let own = placed(at, l.three("angles", self.time, 0.), scale);
             m = multiply(&m, &own);
-            top = l;
         }
-        let [x, y] = self.lean(top);
+        let [x, y] = self.lean(self.top(l));
         let [a, b] = if l.is_text { self.anchor(l) } else { [0.; 2] };
         let m = multiply(&m, &moved(x + a, y + b, 0.));
         l.world.set(Some(m));
@@ -552,7 +572,7 @@ impl Scene {
     }
 
     /// How far a layer moves because the camera follows the mouse.
-    fn lean(&self, l: &Layer) -> [f32; 2] {
+    pub fn lean(&self, l: &Layer) -> [f32; 2] {
         if !self.yes("cameraparallax") {
             return [0.; 2];
         }
@@ -571,15 +591,24 @@ impl Scene {
         let side = |less: &str, more: &str| {
             f32::from(u8::from(edge.contains(less))) - f32::from(u8::from(edge.contains(more)))
         };
-        let size = [self.view.size.0 as f32, self.view.size.1 as f32];
-        let cut = [0, 1].map(|i| (self.canvas[i] - size[i] / self.view.scale[i]) / 2.);
+        let seen = self.in_view();
+        let cut = [0, 1].map(|i| (self.canvas[i] - seen[i]) / 2.);
         [
             cut[0] * side("left", "right"),
             cut[1] * side("bottom", "top"),
         ]
     }
 
+    /// How much of the scene is on the screen, in its units.
+    pub fn in_view(&self) -> [f32; 2] {
+        let [x, y] = self.view.scale;
+        [self.view.size.0 as f32 / x, self.view.size.1 as f32 / y]
+    }
+
     pub fn size(&self, l: &Layer) -> [f32; 2] {
+        if let Some([x0, y0, x1, y1]) = l.square {
+            return [x1 - x0, y1 - y0].map(|x| x * self.canvas[1]);
+        }
         if let Some(s) = l.two("size", self.time).filter(|_| !l.full) {
             return s;
         }
@@ -605,9 +634,9 @@ impl Scene {
         p.frames.get(frame.rem_euclid(count.max(1.)) as usize)
     }
 
-    /// The largest side that a picture needs.
-    fn limit(&self) -> u32 {
-        self.display.0.max(self.display.1) / 4 * 5
+    /// The larger side of the display.
+    fn side(&self) -> u32 {
+        self.display.0.max(self.display.1)
     }
 
     pub fn picture(&self, name: &Name) -> Option<Rc<Picture>> {
@@ -672,7 +701,7 @@ impl Scene {
         }
         let bytes = self.files.read(file).ok_or_else(missing)?;
         if file.ends_with(".tex") {
-            tex::load(&self.gpu, &self.wic, &bytes, self.limit(), guard)
+            tex::load(&self.gpu, &self.wic, &bytes, self.side(), guard)
         } else {
             self.still(&bytes).map_err(|e| e.message())
         }
@@ -693,7 +722,7 @@ impl Scene {
     fn still(&self, bytes: &[u8]) -> Result<Picture> {
         // In a wallpaper made in Naptop a large photo can be shown small.
         let own = self.own.is_some();
-        let i = tex::decode(&self.wic, bytes, self.limit(), own)?;
+        let i = tex::decode(&self.wic, bytes, tex::spare(self.side()), own)?;
         let size = (i.w, i.h);
         let view = if own {
             self.gpu.shrinking(&i.rgba, size)?
@@ -772,10 +801,21 @@ impl Scene {
         self.paint(to)
     }
 
+    /// Whether it is a wallpaper that was made in Naptop.
+    pub fn made_here(&self) -> bool {
+        self.own.is_some()
+    }
+
+    /// Whether colours can be brighter than white.
+    pub fn deep(&self) -> bool {
+        self.format == DXGI_FORMAT_R16G16B16A16_FLOAT
+    }
+
     fn paint(&mut self, to: &Rc<Target>) -> Result<bool> {
         self.studio.begin();
         let bloom = self.yes("bloom");
-        let deep = bloom && self.yes("hdr");
+        // Takes twice the memory, so it is only for the better pictures, as in Wallpaper Engine.
+        let deep = bloom && self.smooth > 1 && self.yes("hdr");
         let format = if deep {
             DXGI_FORMAT_R16G16B16A16_FLOAT
         } else {
@@ -797,14 +837,17 @@ impl Scene {
         let [r, g, b] = self.about_three("clearcolor", 0.);
         self.plan().clear(&screen, [r, g, b, 1.]);
         for l in &self.layers {
+            // What it has to give is the screen as it is at its turn, not when others ask for it.
+            if l.behind && self.lends(l.id, 0) {
+                self.finish(l.id);
+            }
             if self.visible_now(l) {
                 self.show(l);
             }
         }
-        if deep {
-            self.deep_glow(to);
-        } else {
-            if bloom {
+        // When something for the glow is missing, the picture comes without it.
+        if !(deep && self.deep_glow(to).is_some()) {
+            if bloom && !deep {
                 self.glow(&screen);
             }
             if !Rc::ptr_eq(&screen, to) {
@@ -876,15 +919,6 @@ impl Scene {
         self.again();
     }
 
-    /// Lets everything that moves by itself go on or stand still.
-    pub fn play(&self, on: bool) {
-        for p in self.pictures.borrow().values().flatten() {
-            if let Some(Err(e)) = p.film.as_ref().map(|f| f.play(on)) {
-                self.notes.add("video", e.message());
-            }
-        }
-    }
-
     fn advance(&mut self, now: &Input) {
         self.time = now.time;
         self.step = now.step.clamp(0., LONGEST_STEP) as f32;
@@ -903,7 +937,7 @@ impl Scene {
         // Nobody else holds a picture between two frames.
         for p in pictures.values_mut().flatten().filter_map(Rc::get_mut) {
             let Some(f) = &mut p.film else { continue };
-            match f.step(&self.gpu) {
+            match f.step(&self.gpu, self.step) {
                 Ok(true) => {
                     p.views[0].clone_from(&f.view);
                     (p.size, p.stored) = (f.full, f.full);
@@ -1049,8 +1083,8 @@ impl Scene {
     fn play_film(&self, l: &Layer, on: bool) {
         let picture = l.material.as_ref().filter(|_| l.shows_file());
         let picture = picture.and_then(|m| self.picture(m.pictures[0].as_ref()?));
-        if let Some(Err(e)) = picture.and_then(|p| p.film.as_ref().map(|f| f.play(on))) {
-            self.notes.add(&l.name, e.message());
+        if let Some(f) = picture.as_ref().and_then(|p| p.film.as_ref()) {
+            f.playing.set(on);
         }
     }
 
@@ -1061,6 +1095,16 @@ impl Scene {
         let mut all = like.map_or(json!({}), |l| l.json().clone());
         if let (Value::Object(all), Value::Object(o)) = (&mut all, o) {
             all.extend(o);
+        }
+        // A script from the Workshop calls its files by the names they had before they came into a
+        // folder of their own.
+        let from = all["workshop"].as_str().unwrap_or("").to_string();
+        for key in ["image", "particle"] {
+            let file = all[key].as_str().unwrap_or("");
+            let own = file.replacen('/', &format!("/workshop/{from}/"), 1);
+            if !from.is_empty() && self.files.has(&own) {
+                all[key] = json!(own);
+            }
         }
         // Its animations get clocks of their own.
         forget_clocks(&mut all);
@@ -1075,11 +1119,12 @@ impl Scene {
             if l.particles.is_none() || l.stopped || !self.visible_now(l) {
                 continue;
             }
-            let mouse = back(&self.world(l)).map_or(at, |b| apply(&b, at[0], at[1]));
-            let tuning = l.tuning(self.time);
+            let [x, y] = self.lean(self.top(l));
+            let tuning = l.tuning(self.time, self.deep());
             let now = Now {
-                mouse: [mouse[0], mouse[1], 0.],
+                mouse: [at[0] - x, at[1] - y],
                 levels: &self.levels,
+                frame: multiply(&self.world(l), &moved(-x, -y, 0.)),
             };
             if let Some(p) = &mut self.layers[i].particles {
                 p.system.step(self.step, &tuning, &now);
@@ -1187,6 +1232,23 @@ mod tests {
     use std::time::{Duration, Instant};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
+    #[test]
+    fn what_is_nearer_looks_larger() {
+        let view = View::new([1600., 800.], (800, 400), Fit::Cover, 1.);
+        let (deep, far) = view.deep(90.);
+        assert!((far - 400.).abs() < 0.1);
+        let place = |m: &Matrix, z: f32| {
+            let p = land(m, [1000., 600., z]);
+            [p[0] / p[3], p[1] / p[3]].map(|x| (x * 100.).round())
+        };
+        assert_eq!(place(&view.matrix, 0.), [25., 50.]);
+        // Halfway to the eye all is twice as large, and as far again behind the scene half as large.
+        assert_eq!(
+            [0., 200., -400.].map(|z| place(&deep, z)),
+            [[25., 50.], [50., 100.], [13., 25.]]
+        );
+    }
+
     pub(super) fn com() {
         #[allow(unsafe_code)]
         // SAFETY: Each test thread starts COM once for itself.
@@ -1219,6 +1281,10 @@ mod tests {
             r#"{"material":"materials/behind.json","passthrough":true}"#,
         ),
         (
+            "models/screen.json",
+            r#"{"material":"materials/behind.json","passthrough":true,"fullscreen":true}"#,
+        ),
+        (
             "materials/behind.json",
             r#"{"passes":[{"shader":"behind","textures":["_rt_FullFrameBuffer"]}]}"#,
         ),
@@ -1233,6 +1299,22 @@ mod tests {
             r#"{"passes":[{"material":"materials/shift.json"}]}"#,
         ),
         ("materials/shift.json", r#"{"passes":[{"shader":"shift"}]}"#),
+        (
+            "effects/lightshafts/effect.json",
+            r#"{"passes":[{"material":"materials/light.json"}]}"#,
+        ),
+        ("materials/light.json", r#"{"passes":[{"shader":"light"}]}"#),
+        ("shaders/light.vert", include_str!("shaders/copy.vert")),
+        (
+            "shaders/light.frag",
+            "uniform vec2 g_Point0; // {\"material\":\"point0\"}\nvarying vec2 v_TexCoord;\n\
+             void main() {\n  float near = step(distance(v_TexCoord, g_Point0), 0.1);\n\
+             gl_FragColor = vec4(1.0, near, 0.0, 0.5);\n}\n",
+        ),
+        (
+            "models/workshop/7/bar.json",
+            r#"{"material":"materials/color.json","solidlayer":true}"#,
+        ),
         ("shaders/shift.vert", include_str!("shaders/copy.vert")),
         (
             "shaders/shift.frag",
@@ -1376,6 +1458,87 @@ mod tests {
     }
 
     #[test]
+    fn a_text_with_effects_gets_thinner_as_in_wallpaper_engine() {
+        // Half red over blue. For the effect it is mixed with the blue, and its alpha a quarter.
+        let effect = r#"[{"file":"effects/shift/effect.json",
+            "passes":[{"constantshadervalues":{"by":"0 0"}}]}]"#;
+        for (effects, color) in [("[]", [128u8, 0, 128]), (effect, [32, 0, 223])] {
+            let scene = format!(
+                r#"{{"general":{{"orthogonalprojection":{{"width":64,"height":64}},"clearcolor":"0 0 1"}},
+                "objects":[{{"id":1,"text":"I","pointsize":40,"origin":"24 32 0","color":"1 0 0",
+                "alpha":0.5,"effects":{effects}}}]}}"#
+            );
+            let folder = wallpaper("thin", &scene);
+            for smooth in [1, 4] {
+                let (mut s, to) = load(folder.clone(), &start((64, 64), smooth));
+                assert!(s.frame(&at(0.1), &to).unwrap());
+                let there = pixel(&s, &to, 32, 32);
+                let off = there.iter().zip(color).map(|(a, b)| a.abs_diff(b)).max();
+                assert!(off <= Some(2), "{smooth}: {there:?} {color:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn brightness_counts_only_where_colours_can_be_brighter_than_white() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":64,"height":64},"hdr":true,"bloom":true},
+            "objects":[{"id":1,"image":"models/color.json","origin":"32 32 0","size":"64 64",
+            "color":"0.4 0.2 0.1","brightness":2}]}"#;
+        let folder = wallpaper("bright", scene);
+        for (smooth, color) in [(1, [102u8, 51, 26]), (4, [204, 102, 51])] {
+            let (mut s, to) = load(folder.clone(), &start((64, 64), smooth));
+            assert!(s.frame(&at(0.1), &to).unwrap());
+            let there = pixel(&s, &to, 32, 32);
+            let off = there.iter().zip(color).map(|(a, b)| a.abs_diff(b)).max();
+            assert!(off <= Some(1), "{smooth}: {there:?} {color:?}");
+        }
+    }
+
+    #[test]
+    fn what_lies_behind_a_layer_is_what_was_there_at_its_turn() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":64,"height":64},
+            "clearcolor":"0 0 0"},"objects":[
+            {"id":1,"image":"models/pic.json","origin":"32 32 0","size":"64 64"},
+            {"id":2,"image":"models/behind.json","origin":"32 32 0","size":"64 64"},
+            {"id":3,"image":"models/color.json","origin":"32 32 0","size":"64 64","color":"0 1 1"},
+            {"id":4,"image":"models/color.json","origin":"32 32 0","size":"32 32","effects":[
+             {"file":"effects/shift/effect.json","visible":true,
+              "passes":[{"textures":[null,"_rt_imageLayerComposite_2_a"]}]}]}]}"#;
+        let (mut s, to) = load(wallpaper("turn", scene), &start((64, 64), 1));
+        assert!(s.frame(&at(0.), &to).unwrap());
+        assert_eq!(pixel(&s, &to, 4, 4), [0, 255, 255]);
+        assert_eq!(pixel(&s, &to, 24, 24), [255, 0, 0]);
+        assert_eq!(pixel(&s, &to, 40, 24), [0, 255, 0]);
+        assert_eq!(difference(&mut s, &to), 0);
+    }
+
+    #[test]
+    fn a_shape_adds_its_light_and_may_reach_out_of_its_square() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":128,"height":64},
+            "clearcolor":"0 0 0.5"},"objects":[
+            {"id":1,"shape":"quad","origin":"64 32 0","effects":[{"file":"effects/lightshafts/effect.json",
+             "visible":true,"passes":[{"constantshadervalues":{"point0":"-0.25 0.5","point1":"1 1"}}]}]}]}"#;
+        let (mut s, to) = load(wallpaper("shape", scene), &start((128, 64), 1));
+        assert!(s.frame(&at(0.), &to).unwrap());
+        // Its square goes from 32 to 96, and the first corner lies at 16.
+        let seen = [8, 18, 28, 64, 90, 100].map(|x| pixel(&s, &to, x, 32));
+        let seen = seen.map(|p| p.map(|x| (f32::from(x) / 64.).round() as u8));
+        let (dark, light) = ([0, 0, 2], [2, 0, 2]);
+        assert_eq!(seen, [dark, [2, 2, 2], light, light, light, dark]);
+    }
+
+    #[test]
+    fn a_script_from_the_workshop_finds_its_files() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":64,"height":64},
+            "clearcolor":"0 0 0"},"objects":[{"id":1,"image":"models/color.json","origin":"8 8 0",
+            "size":"8 8","visible":{"value":true,"script":"export let __workshopId = '7';\n export function init() { const l = thisScene.createLayer('models/bar.json'); l.origin = new Vec3(48, 48, 0); l.size = new Vec2(8, 8); l.color = new Vec3(0, 1, 0); }"}}]}"#;
+        let (mut s, to) = load(wallpaper("workshop", scene), &start((64, 64), 1));
+        assert!(s.frame(&at(0.), &to).unwrap());
+        assert_eq!(pixel(&s, &to, 48, 16), [0, 255, 0]);
+        assert!(s.troubles().is_empty(), "{:?}", s.troubles());
+    }
+
+    #[test]
     fn the_picture_of_the_author_stays_until_one_is_picked() {
         let scene = r#"{"general":{"orthogonalprojection":{"width":32,"height":32}},"objects":[
             {"id":1,"image":"models/mine.json","origin":"16 16 0","size":"32 32"}]}"#;
@@ -1450,6 +1613,26 @@ mod tests {
         assert!(s.troubles().is_empty(), "{:?}", s.troubles());
     }
 
+    #[test]
+    fn a_layer_for_the_whole_screen_does_not_stretch_it() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":160,"height":90}},"objects":[
+            {"id":1,"image":"models/pic.json","origin":"80 45 0","size":"40 40"},
+            {"id":2,"image":"models/screen.json","effects":[{"file":"effects/shift/effect.json",
+              "visible":true,"passes":[{"constantshadervalues":{"by":"0 0"}}]}]}]}"#;
+        // A narrow display, where the sides of the scene are cut off.
+        let (mut s, to) = load(wallpaper("screen", scene), &start((90, 90), 1));
+        assert!(s.frame(&at(0.), &to).unwrap());
+        for (x, color) in [
+            (23, [0; 3]),
+            (27, [255, 0, 0]),
+            (62, [0, 255, 0]),
+            (67, [0; 3]),
+        ] {
+            assert_eq!(pixel(&s, &to, x, 35), color, "{x}");
+        }
+        assert!(s.troubles().is_empty(), "{:?}", s.troubles());
+    }
+
     pub(super) fn bmp(path: &Path, bgra: &[u8], w: u32, h: u32) {
         let mut b = b"BM".to_vec();
         for x in [
@@ -1479,6 +1662,7 @@ mod tests {
         let number =
             |name: &str, usual: f64| var(name).and_then(|v| v.parse().ok()).unwrap_or(usual);
         let (at, seconds) = (number("NAPTOP_AT", 3.), number("NAPTOP_SECONDS", 4.));
+        let loud = number("NAPTOP_LOUD", 1.);
         let size = (
             number("NAPTOP_W", 1920.) as u32,
             number("NAPTOP_H", 1200.) as u32,
@@ -1559,7 +1743,8 @@ mod tests {
                 let levels = std::array::from_fn(|i| {
                     let k = (i % 64) as f64;
                     let wave = (time * 3.1 + k * 0.35).sin() * 0.5 + 0.5;
-                    (wave * ((time * 1.7 + k * 0.11).cos() * 0.3 + 0.7) * (1. - k / 90.)) as f32
+                    let wave = wave * ((time * 1.7 + k * 0.11).cos() * 0.3 + 0.7);
+                    (wave * (1. - k / 90.) * loud) as f32
                 });
                 let input = Input {
                     time,

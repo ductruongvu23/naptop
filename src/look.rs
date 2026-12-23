@@ -17,7 +17,8 @@ pub enum Level {
 }
 
 /// What a level means. `fps` 0 follows the display, `size` is a part of the screen in percent,
-/// `smooth` is the number of samples per pixel or 0, `auto` lowers `size` on a weak card.
+/// `smooth` is the number of samples per pixel or 0, `auto` lowers `size` on a weak card. With two
+/// samples or more, wallpapers that ask for it also glow in colours brighter than white.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub fps: u32,
