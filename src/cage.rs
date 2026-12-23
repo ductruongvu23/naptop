@@ -127,16 +127,19 @@ pub struct Picture {
 pub struct Page(Shared);
 
 impl Page {
-    /// `levels`: 64 numbers for the left side and 64 for the right, 0 to 1. None leaves the last ones.
-    /// `mouse`: 0 to 1 from the top left corner.
-    pub fn write(&self, levels: Option<&[f32; 128]>, mouse: [f32; 2], down: bool) {
+    /// `levels`: 64 numbers for the left side and 64 for the right, 0 to 1.
+    /// `mouse`: 0 to 1 from the top left corner, and whether its button is down. None leaves the last
+    /// ones.
+    pub fn write(&self, levels: Option<&[f32; 128]>, mouse: Option<([f32; 2], bool)>) {
         let all = self.0.numbers();
-        let levels = levels.into_iter().flatten().enumerate();
-        let mouse = mouse.iter().enumerate().map(|(i, x)| (128 + i, x));
-        for (i, x) in levels.chain(mouse) {
+        for (i, x) in levels.into_iter().flatten().enumerate() {
             all[i].store(x.to_bits(), Relaxed);
         }
-        all[130].store(down.into(), Relaxed);
+        if let Some(([x, y], down)) = mouse {
+            all[128].store(x.to_bits(), Relaxed);
+            all[129].store(y.to_bits(), Relaxed);
+            all[130].store(down.into(), Relaxed);
+        }
     }
 }
 

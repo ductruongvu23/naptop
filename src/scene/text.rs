@@ -3,7 +3,7 @@
 
 use super::files::Files;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -75,6 +75,53 @@ impl Family {
     }
 }
 
+/// The English name out of several, or else the first one.
+fn name_in(names: &IDWriteLocalizedStrings) -> Result<HSTRING> {
+    let (mut at, mut there) = (0, BOOL::default());
+    // SAFETY: Plain calls with pointers to locals. The buffer has room for the zero.
+    unsafe {
+        names.FindLocaleName(w!("en-us"), &mut at, &mut there)?;
+        let at = if there.as_bool() { at } else { 0 };
+        let mut name = vec![0; names.GetStringLength(at)? as usize + 1];
+        names.GetString(at, &mut name)?;
+        name.pop();
+        Ok(HSTRING::from_wide(&name))
+    }
+}
+
+/// The fonts on this PC that have letters and digits, under the names that most programs show. Takes
+/// a moment.
+pub fn families() -> Vec<String> {
+    let mut found = BTreeMap::new();
+    let mut look = || -> Result<()> {
+        // SAFETY: Plain calls with pointers to locals.
+        unsafe {
+            let write: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut all = None;
+            write.GetSystemFontCollection(false, &mut all, false)?;
+            let Some(all) = all else { return Ok(()) };
+            for family in (0..all.GetFontFamilyCount()).filter_map(|i| all.GetFontFamily(i).ok()) {
+                for font in (0..family.GetFontCount()).filter_map(|i| family.GetFont(i).ok()) {
+                    let has = |c: char| font.HasCharacter(c.into()).as_bool();
+                    if font.IsSymbolFont().as_bool() || !has('0') || !has('a') {
+                        continue;
+                    }
+                    let (mut names, mut there) = (None, BOOL::default());
+                    let what = DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES;
+                    let _ = font.GetInformationalStrings(what, &mut names, &mut there);
+                    if let Some(Ok(name)) = names.as_ref().map(name_in) {
+                        let name = name.to_string_lossy();
+                        found.insert(name.to_lowercase(), name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    let _ = look(); // Those found until then are better than none.
+    found.into_values().collect()
+}
+
 pub struct Fonts {
     write: IDWriteFactory5,
     paint: ID2D1Factory,
@@ -111,14 +158,8 @@ impl Fonts {
             set.AddFontFile(&file)?;
             let set = set.CreateFontSet()?;
             let fonts = self.write.CreateFontCollectionFromFontSet(&set)?;
-            let names = fonts.GetFontFamily(0)?.GetFamilyNames()?;
-            let mut name = vec![0; names.GetStringLength(0)? as usize + 1];
-            names.GetString(0, &mut name)?;
-            name.pop();
-            Ok(Family::plain(
-                Some(fonts.cast()?),
-                HSTRING::from_wide(&name),
-            ))
+            let name = name_in(&fonts.GetFontFamily(0)?.GetFamilyNames()?)?;
+            Ok(Family::plain(Some(fonts.cast()?), name))
         }
     }
 
@@ -146,15 +187,12 @@ impl Fonts {
                 *to = from;
             }
             let font = self.write.GetGdiInterop()?.CreateFontFromLOGFONT(&wanted)?;
-            let names = font.GetFontFamily()?.GetFamilyNames()?;
-            let mut name = vec![0; names.GetStringLength(0)? as usize + 1];
-            names.GetString(0, &mut name)?;
-            name.pop();
+            let name = name_in(&font.GetFontFamily()?.GetFamilyNames()?)?;
             Ok(Family {
                 weight: font.GetWeight(),
                 style: font.GetStyle(),
                 stretch: font.GetStretch(),
-                ..Family::plain(None, HSTRING::from_wide(&name))
+                ..Family::plain(None, name)
             })
         }
     }
@@ -281,6 +319,23 @@ mod tests {
     use super::super::tex::factory;
     use super::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    #[test]
+    fn lists_the_fonts_that_can_show_a_clock() {
+        let all = families();
+        let has = |name: &str| all.iter().any(|f| f == name);
+        assert!(has("Segoe UI") && has("Segoe UI Light") && has("Arial"));
+        assert!(!has("Segoe MDL2 Assets") && !has("Wingdings"));
+        assert!(all.is_sorted_by_key(|f| f.to_lowercase()));
+        // Each name means a font that is there, and not the usual one in its place.
+        let fonts = Fonts::new().unwrap();
+        let light = fonts.installed("Segoe UI Light").unwrap();
+        assert_eq!(
+            (light.name.to_string_lossy().as_str(), light.weight.0),
+            ("Segoe UI", 300)
+        );
+        assert!(all.iter().all(|f| fonts.installed(f).is_ok()));
+    }
 
     #[test]
     fn rows_scale_and_cut() {

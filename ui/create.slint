@@ -1,9 +1,1285 @@
-// What Rust and the page that makes a wallpaper out of layers tell each other.
-export global CreateState {
-    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
-    callback back();
+import { Button, ComboBox, Palette, ScrollView, Switch } from "std-widgets.slint";
+import { OptionRow, OptionView } from "options.slint";
+import { BackButton, CloseButton, IconTextButton, LinkButton } from "parts.slint";
+
+export struct KindRow {
+    icon: string,
+    name: string,
 }
 
-export component CreatePage inherits Rectangle {
+export struct LayerRow {
+    icon: string,
+    name: string,
+    shown: bool,
+}
+
+// When one thing changes, the layer changes too. The numbers are places in the lists of the page.
+export struct ReactionRow {
+    cause: int,
+    change: int,
+    amounts: [string],
+    amount: int,
+}
+
+// What Rust and the page that makes a wallpaper out of layers tell each other.
+export global CreateState {
+    // The templates are shown, there is no wallpaper yet.
+    in property <bool> choosing;
+    in property <string> title;
+    in property <string> status;
+    in property <string> message;
+    in property <bool> in-use;
+    in property <image> picture;
+    // Of the display: its width for each part of its height.
+    in property <float> aspect: 1.6;
+    in property <int> cursor;
+    in property <bool> pretend: true;
+    in property <bool> can-undo;
+    in property <[KindRow]> kinds;
+    // From the front to the back.
+    in property <[LayerRow]> layers;
+    in property <int> at: -1;
+    in property <string> name;
+    in property <bool> full;
+    in property <[OptionRow]> rows;
+    in property <[ReactionRow]> reactions;
+    in-out property <length> scroll-y: 0px;
+    // Counts how often nothing had the keyboard any more, because it was gone with a layer.
+    in property <int> lost;
+
+    // Esc and the arrow. Rust stores what is not stored yet and shows the library again.
+    callback back();
+    callback start(int);
+    callback rename(string);
+    callback edit-code();
+    callback use-it();
+    callback export();
+    callback undo();
+    callback redo();
+    callback set-pretend(bool);
+    // How large the preview is, in points.
+    callback room(float, float);
+    // The mouse on the preview, 0 to 1. First 0 for down, 1 for moved, 2 for up.
+    callback point(int, float, float);
+    // By how many per cent of the display.
+    callback nudge(float, float);
+    callback add(int);
+    callback choose(int);
+    callback show(int, bool);
+    callback shift(bool);
+    callback remove();
+    callback set-on(int, bool);
+    callback set-number(int, float);
+    callback set-choice(int, int);
+    callback set-text(int, string);
+    callback pick-color(int);
+    callback pick-file(int);
+    callback add-reaction();
+    callback remove-reaction(int);
+    callback set-cause(int, int);
+    callback set-change(int, int);
+    callback set-amount(int, int);
+}
+
+component GroupTitle inherits Text {
     in property <bool> is-dark;
+
+    font-size: 12px;
+    font-weight: 600;
+    color: root.is-dark ? #FFFFFFA0 : #00000099;
+}
+
+component MessageBox inherits Rectangle {
+    in property <string> message;
+    in property <bool> is-dark;
+
+    border-radius: 6px;
+    background: root.is-dark ? #433519 : #FFF4CE;
+    border-width: 1px;
+    border-color: root.is-dark ? #FCE10033 : #9D5D0033;
+
+    VerticalLayout {
+        padding: 10px;
+
+        Text {
+            text: root.message;
+            font-size: 12px;
+            color: Palette.foreground;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// A small button that is only a symbol.
+component IconButton inherits FocusScope {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> is-dark;
+    in property <bool> checkable;
+    in property <bool> checked;
+
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == Key.Space) {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 4px;
+        background: touch.pressed ? (root.is-dark ? #FFFFFF18 : #00000018) : (touch.has-hover ? (root.is-dark ? #FFFFFF14 : #00000010) : transparent);
+
+        Text {
+            text: root.icon;
+            font-family: "Segoe MDL2 Assets";
+            font-size: 13px;
+            color: Palette.foreground;
+            opacity: !root.enabled || (root.checkable && !root.checked) ? 0.4 : 1;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Tooltip {
+            text: @markdown("\{root.label}");
+        }
+    }
+
+    if root.has-focus: Rectangle {
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Palette.foreground;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component TemplateCard inherits FocusScope {
+    in property <string> name;
+    in property <string> about;
+    in property <bool> is-dark;
+
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.name + ". " + root.about;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == Key.Space) {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.is-dark ? #FFFFFF1A : #0000001C;
+        background: touch.pressed ? (root.is-dark ? #FFFFFF0C : #00000010) : (touch.has-hover ? (root.is-dark ? #FFFFFF18 : #0000000A) : (root.is-dark ? #FFFFFF08 : #FFFFFFB8));
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 4px;
+
+        sample := Rectangle {
+            vertical-stretch: 1;
+            border-radius: 5px;
+            clip: true;
+            @children
+        }
+
+        Rectangle {
+            height: 4px;
+        }
+
+        Text {
+            text: root.name;
+            font-size: 14px;
+            font-weight: 600;
+            color: Palette.foreground;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        Text {
+            height: 34px;
+            text: root.about;
+            font-size: 12px;
+            color: root.is-dark ? #FFFFFFA0 : #00000099;
+            wrap: word-wrap;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    if root.has-focus: Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: 10px;
+        border-width: 2px;
+        border-color: Palette.foreground;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component Templates inherits VerticalLayout {
+    in property <bool> is-dark;
+
+    padding: 24px;
+    spacing: 14px;
+
+    HorizontalLayout {
+        vertical-stretch: 0;
+        spacing: 8px;
+
+        BackButton {
+            label: @tr("Back");
+            is-dark: root.is-dark;
+            clicked => {
+                CreateState.back();
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: @tr("Make a wallpaper");
+            font-size: 20px;
+            font-weight: 600;
+            color: Palette.foreground;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if CreateState.message != "": MessageBox {
+        vertical-stretch: 0;
+        message: CreateState.message;
+        is-dark: root.is-dark;
+    }
+
+    Text {
+        vertical-stretch: 0;
+        text: @tr("Choose what to start from. Everything can be changed later.");
+        font-size: 13px;
+        color: root.is-dark ? #FFFFFFA0 : #00000099;
+        wrap: word-wrap;
+    }
+
+    scroll := ScrollView {
+        // The bar at the side has its own room.
+        private property <length> grid-w: self.visible-width - 14px;
+        private property <int> cols: grid-w >= 740px ? 3 : 2;
+        private property <length> card-w: (grid-w - 4px - (cols - 1) * 14px) / cols;
+        private property <length> card-h: card-w / 2 + 80px;
+
+        vertical-stretch: 1;
+        content-width: self.visible-width;
+        content-height: ceil(5 / cols) * (card-h + 14px) - 10px;
+
+        function left(i: int) -> length {
+            return 2px + mod(i, cols) * (card-w + 14px);
+        }
+
+        function top(i: int) -> length {
+            return 2px + floor(i / cols) * (card-h + 14px);
+        }
+
+        TemplateCard {
+            x: scroll.left(0);
+            y: scroll.top(0);
+            width: scroll.card-w;
+            height: scroll.card-h;
+            name: @tr("Clock on a video");
+            about: @tr("Pick a video. The time and the date lie on it.");
+            is-dark: root.is-dark;
+            clicked => {
+                CreateState.start(0);
+            }
+
+            Rectangle {
+                background: @linear-gradient(180deg, #2B2D63 0%, #B0506E 55%, #F29A5B 75%, #4A2E63 76%);
+
+                Text {
+                    y: parent.height * 0.2;
+                    text: "07:42";
+                    font-family: "Segoe UI Light";
+                    font-size: parent.height * 0.3;
+                    color: #FFFFFF;
+                    horizontal-alignment: center;
+                    accessible-role: none;
+                }
+
+                Text {
+                    x: 8px;
+                    y: parent.height - self.height - 6px;
+                    text: "\u{E714}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 14px;
+                    color: #FFFFFFC0;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        TemplateCard {
+            x: scroll.left(1);
+            y: scroll.top(1);
+            width: scroll.card-w;
+            height: scroll.card-h;
+            name: @tr("Sound wave");
+            about: @tr("Bars that move with whatever plays on this PC.");
+            is-dark: root.is-dark;
+            clicked => {
+                CreateState.start(1);
+            }
+
+            wave := Rectangle {
+                background: @linear-gradient(180deg, #12122B 0%, #4B2A63 100%);
+
+                for tall[i] in [0.18, 0.3, 0.46, 0.62, 0.4, 0.28, 0.5, 0.7, 0.55, 0.36, 0.24, 0.42, 0.6, 0.48, 0.3, 0.2]: Rectangle {
+                    x: wave.width * (0.12 + i * 0.0475);
+                    y: wave.height * 0.82 - self.height;
+                    width: wave.width * 0.03;
+                    height: wave.height * tall;
+                    border-radius: self.width / 2;
+                    background: #5CC8FF;
+                }
+            }
+        }
+
+        TemplateCard {
+            x: scroll.left(2);
+            y: scroll.top(2);
+            width: scroll.card-w;
+            height: scroll.card-h;
+            name: @tr("Snowfall");
+            about: @tr("Snow falls in front of a night sky.");
+            is-dark: root.is-dark;
+            clicked => {
+                CreateState.start(2);
+            }
+
+            sky := Rectangle {
+                background: @linear-gradient(180deg, #0B1026 0%, #3A4A78 100%);
+
+                for flake in [
+                    { x: 0.62, y: 0.72, d: 5 }, { x: 0.92, y: 0.72, d: 4 }, { x: 0.06, y: 0.47, d: 2 }, { x: 0.26, y: 0.54, d: 4 },
+                    { x: 0.26, y: 0.71, d: 3 }, { x: 0.29, y: 0.87, d: 3 }, { x: 0.18, y: 0.77, d: 2 }, { x: 0.61, y: 0.45, d: 2 },
+                    { x: 0.03, y: 0.83, d: 2 }, { x: 0.76, y: 0.91, d: 2 }, { x: 0.85, y: 0.31, d: 2 }, { x: 0.54, y: 0.66, d: 2 },
+                    { x: 0.20, y: 0.92, d: 2 }, { x: 0.31, y: 0.38, d: 2 }, { x: 0.70, y: 0.11, d: 3 }, { x: 0.80, y: 0.48, d: 3 },
+                    { x: 0.20, y: 0.28, d: 2 }, { x: 0.41, y: 0.54, d: 3 }, { x: 0.04, y: 0.09, d: 2 }, { x: 0.62, y: 0.91, d: 2 },
+                    { x: 0.73, y: 0.77, d: 3 }, { x: 0.12, y: 0.36, d: 4 }, { x: 0.37, y: 0.18, d: 3 }, { x: 0.90, y: 0.54, d: 3 },
+                    { x: 0.67, y: 0.33, d: 2 }, { x: 0.56, y: 0.17, d: 3 }, { x: 0.48, y: 0.31, d: 3 }, { x: 0.88, y: 0.15, d: 4 },
+                    { x: 0.37, y: 0.76, d: 3 }, { x: 0.80, y: 0.63, d: 3 }
+                ]: Rectangle {
+                    x: sky.width * flake.x;
+                    y: sky.height * flake.y;
+                    width: flake.d * 1px;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: #FFFFFF;
+                    opacity: 0.35 + flake.d * 0.12;
+                }
+            }
+        }
+
+        TemplateCard {
+            x: scroll.left(3);
+            y: scroll.top(3);
+            width: scroll.card-w;
+            height: scroll.card-h;
+            name: @tr("Empty");
+            about: @tr("A single colour. You add the layers.");
+            is-dark: root.is-dark;
+            clicked => {
+                CreateState.start(3);
+            }
+
+            Rectangle {
+                background: #1B2A41;
+
+                Text {
+                    text: "\u{E710}";
+                    font-family: "Segoe MDL2 Assets";
+                    font-size: 26px;
+                    color: #FFFFFFA0;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        TemplateCard {
+            x: scroll.left(4);
+            y: scroll.top(4);
+            width: scroll.card-w;
+            height: scroll.card-h;
+            name: @tr("Web page");
+            about: @tr("Write it yourself in HTML, CSS and JavaScript.");
+            is-dark: root.is-dark;
+            clicked => {
+                CreateState.start(4);
+            }
+
+            Rectangle {
+                background: #16181D;
+
+                VerticalLayout {
+                    padding-left: 16px;
+                    alignment: center;
+                    spacing: 5px;
+
+                    for line in ["<body>", "  <canvas id=\"bars\">", "  <script>…</script>", "</body>"]: Text {
+                        text: line;
+                        font-family: "Consolas";
+                        font-size: 13px;
+                        color: #9CDCFE;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component LayerItem inherits FocusScope {
+    in property <LayerRow> layer;
+    in property <int> index;
+    in property <bool> chosen;
+    in property <bool> is-dark;
+    in property <int> focus-seq;
+
+    callback choose(int);
+    callback remove();
+    callback show(bool);
+
+    height: 30px;
+    // Tab goes past the other layers, the arrow keys go to them.
+    focus-on-tab-navigation: root.chosen;
+
+    accessible-role: list-item;
+    accessible-label: root.layer.name;
+    accessible-item-index: root.index;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.chosen;
+    accessible-action-default => {
+        root.choose(root.index);
+    }
+
+    changed focus-seq => {
+        if (root.chosen) {
+            root.focus();
+        }
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.UpArrow) {
+            root.choose(root.index - 1);
+            return accept;
+        }
+        if (event.text == Key.DownArrow) {
+            root.choose(root.index + 1);
+            return accept;
+        }
+        if (event.text == Key.Delete) {
+            root.remove();
+            return accept;
+        }
+        if (event.text == Key.Space) {
+            root.show(!root.layer.shown);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 4px;
+        background: root.chosen ? (root.is-dark ? #FFFFFF14 : #0000000F) : (touch.has-hover ? (root.is-dark ? #FFFFFF0A : #00000008) : transparent);
+    }
+
+    if root.chosen: Rectangle {
+        x: 0px;
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: Palette.accent-background;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.focus();
+            root.choose(root.index);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        spacing: 11px;
+
+        Text {
+            width: 16px;
+            text: root.layer.icon;
+            font-family: "Segoe MDL2 Assets";
+            font-size: 14px;
+            color: Palette.foreground;
+            opacity: root.layer.shown ? 1 : 0.5;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 40px;
+            text: root.layer.name;
+            font-size: 13px;
+            color: Palette.foreground;
+            opacity: root.layer.shown ? 1 : 0.5;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            IconButton {
+                icon: root.layer.shown ? "\u{E7B3}" : "\u{ED1A}";
+                label: @tr("Show") + ", " + root.layer.name;
+                is-dark: root.is-dark;
+                checkable: true;
+                checked: root.layer.shown;
+                clicked => {
+                    root.show(!root.layer.shown);
+                }
+            }
+        }
+    }
+
+    if root.has-focus: Rectangle {
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Palette.foreground;
+    }
+}
+
+component Word inherits Text {
+    font-size: 13px;
+    color: Palette.foreground;
+    vertical-alignment: center;
+}
+
+component ReactionBox inherits Rectangle {
+    in property <ReactionRow> reaction;
+    in property <int> index;
+    in property <bool> is-dark;
+
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.is-dark ? #FFFFFF14 : #00000014;
+    background: root.is-dark ? #FFFFFF08 : #FFFFFFB8;
+
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 7px;
+
+            Word {
+                text: @tr("When");
+            }
+
+            ComboBox {
+                property <int> now: root.reaction.cause;
+                changed now => {
+                    self.current-index = self.now;
+                }
+
+                width: 124px;
+                model: [@tr("Bass"), @tr("Middle tones"), @tr("High tones"), @tr("Volume"), @tr("Mouse sideways"), @tr("Mouse up and down"), @tr("Time of day"), @tr("Second")];
+                current-index: root.reaction.cause;
+                accessible-label: @tr("When");
+                selected(_) => {
+                    CreateState.set-cause(root.index, self.current-index);
+                }
+            }
+
+            Word {
+                horizontal-stretch: 1;
+                text: root.reaction.cause < 4 ? @tr("gets louder,") : @tr("changes,");
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                CloseButton {
+                    label: @tr("Remove interaction");
+                    is-dark: root.is-dark;
+                    clicked => {
+                        CreateState.remove-reaction(root.index);
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 7px;
+            alignment: start;
+
+            Word {
+                text: @tr("change");
+            }
+
+            ComboBox {
+                property <int> now: root.reaction.change;
+                changed now => {
+                    self.current-index = self.now;
+                }
+
+                width: 118px;
+                model: [@tr("Size"), @tr("Opacity"), @tr("Horizontal"), @tr("Vertical"), @tr("Rotation")];
+                current-index: root.reaction.change;
+                accessible-label: @tr("What changes");
+                selected(_) => {
+                    CreateState.set-change(root.index, self.current-index);
+                }
+            }
+
+            Word {
+                text: @tr("by");
+            }
+
+            ComboBox {
+                property <int> now: root.reaction.amount;
+                changed now => {
+                    self.current-index = self.now;
+                }
+
+                width: 84px;
+                model: root.reaction.amounts;
+                current-index: root.reaction.amount;
+                accessible-label: @tr("How much");
+                selected(_) => {
+                    CreateState.set-amount(root.index, self.current-index);
+                }
+            }
+        }
+    }
+}
+
+component Preview inherits FocusScope {
+    in property <bool> is-dark;
+    in property <bool> dragging;
+
+    accessible-role: groupbox;
+    accessible-label: @tr("Preview. The arrow keys move the chosen layer.");
+
+    function tell-room() {
+        CreateState.room(root.width / 1px, root.height / 1px);
+    }
+
+    init => {
+        root.tell-room();
+    }
+    changed width => {
+        root.tell-room();
+    }
+    changed height => {
+        root.tell-room();
+    }
+
+    key-pressed(event) => {
+        let step = event.modifiers.shift ? 2 : 0.2;
+        if (event.text == Key.LeftArrow) {
+            CreateState.nudge(-step, 0);
+            return accept;
+        }
+        if (event.text == Key.RightArrow) {
+            CreateState.nudge(step, 0);
+            return accept;
+        }
+        if (event.text == Key.UpArrow) {
+            CreateState.nudge(0, -step);
+            return accept;
+        }
+        if (event.text == Key.DownArrow) {
+            CreateState.nudge(0, step);
+            return accept;
+        }
+        if (event.text == Key.Delete) {
+            CreateState.remove();
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        border-radius: 6px;
+        clip: true;
+        background: #101010;
+
+        Image {
+            width: 100%;
+            height: 100%;
+            source: CreateState.picture;
+            image-fit: fill;
+            accessible-role: none;
+        }
+
+        touch := TouchArea {
+            mouse-cursor: CreateState.cursor == 1 ? MouseCursor.move : (CreateState.cursor == 2 ? MouseCursor.nwse-resize : (CreateState.cursor == 3 ? MouseCursor.nesw-resize : MouseCursor.default));
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    if (event.button == PointerEventButton.left) {
+                        root.focus();
+                        CreateState.point(0, self.mouse-x / self.width, self.mouse-y / self.height);
+                    }
+                } else if (event.kind == PointerEventKind.move) {
+                    CreateState.point(1, self.mouse-x / self.width, self.mouse-y / self.height);
+                } else {
+                    CreateState.point(2, self.mouse-x / self.width, self.mouse-y / self.height);
+                }
+            }
+        }
+
+        if root.dragging: Rectangle {
+            background: #000000A0;
+
+            Text {
+                width: parent.width - 24px;
+                text: @tr("Drop videos or pictures to add them");
+                font-size: 15px;
+                color: #FFFFFF;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if root.has-focus || root.dragging: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: root.dragging ? Palette.accent-background : Palette.foreground;
+    }
+}
+
+component Editor inherits VerticalLayout {
+    in property <bool> is-dark;
+    in property <bool> dragging;
+    in property <length> page-width;
+
+    private property <bool> adding;
+    private property <int> focus-seq;
+
+    public function leave() {
+        if (root.adding) {
+            root.adding = false;
+            add.focus();
+        } else {
+            CreateState.back();
+        }
+    }
+
+    // What had the keyboard may be gone.
+    function focus-list() {
+        if (CreateState.layers.length > 0) {
+            root.focus-seq += 1;
+        } else {
+            add.focus();
+        }
+    }
+
+    padding: 24px;
+    padding-top: 20px;
+    padding-bottom: 14px;
+    spacing: 14px;
+
+    HorizontalLayout {
+        vertical-stretch: 0;
+        height: 34px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            // The title has room of its own for its frame.
+            spacing: 1px;
+
+            BackButton {
+                label: @tr("Back");
+                is-dark: root.is-dark;
+                clicked => {
+                    CreateState.back();
+                }
+            }
+
+            // The title. It looks like a heading and can be changed at its place.
+            Rectangle {
+                horizontal-stretch: 0;
+                preferred-width: min(title.preferred-width + 16px, 420px);
+                max-width: self.preferred-width;
+                min-width: 60px;
+                border-radius: 4px;
+                clip: true;
+                background: title.has-focus ? Palette.control-background : (over.has-hover ? (root.is-dark ? #FFFFFF0C : #00000008) : transparent);
+                border-width: title.has-focus ? 2px : 0px;
+                border-color: Palette.foreground;
+
+                over := TouchArea {
+                    mouse-cursor: text;
+                }
+
+                title := TextInput {
+                    property <string> now: CreateState.title;
+                    changed now => {
+                        if (self.text != self.now) {
+                            self.text = self.now;
+                        }
+                    }
+
+                    x: 7px;
+                    width: max(parent.width - 14px, self.preferred-width);
+                    height: 100%;
+                    text: CreateState.title;
+                    font-size: 20px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    selection-background-color: Palette.selection-background;
+                    selection-foreground-color: Palette.selection-foreground;
+                    single-line: true;
+                    vertical-alignment: center;
+                    accessible-role: text-input;
+                    accessible-label: @tr("Name of the wallpaper");
+                    accessible-value: self.text;
+                    accessible-action-set-value(title) => {
+                        self.text = title;
+                        CreateState.rename(title);
+                    }
+                    edited => {
+                        CreateState.rename(self.text);
+                    }
+                    accepted => {
+                        self.clear-focus();
+                    }
+                }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: CreateState.status;
+            font-size: 12px;
+            color: root.is-dark ? #FFFFFFA0 : #00000099;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            IconTextButton {
+                icon: "\u{E943}";
+                label: @tr("Edit code");
+                is-dark: root.is-dark;
+                clicked => {
+                    CreateState.edit-code();
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Button {
+                text: CreateState.in-use ? @tr("In use") : @tr("Use as wallpaper");
+                primary: !CreateState.in-use;
+                clicked => {
+                    CreateState.use-it();
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: 18px;
+
+        // The preview is as large as there is room, the rest follows right below it.
+        left := Rectangle {
+            horizontal-stretch: 1;
+            min-width: 200px;
+
+            Preview {
+                x: 0px;
+                y: 0px;
+                width: max(16px, min(left.width, (left.height - below.preferred-height - 12px) * CreateState.aspect));
+                height: self.width / CreateState.aspect;
+                is-dark: root.is-dark;
+                dragging: root.dragging;
+            }
+
+            below := VerticalLayout {
+                y: min(left.width / CreateState.aspect + 12px, left.height - self.preferred-height);
+                width: left.width;
+                height: self.preferred-height;
+                spacing: 12px;
+
+                if CreateState.message != "": MessageBox {
+                    message: CreateState.message;
+                    is-dark: root.is-dark;
+                }
+
+                FlexboxLayout {
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Switch {
+                            property <bool> now: CreateState.pretend;
+                            changed now => {
+                                self.checked = self.now;
+                            }
+
+                            text: @tr("Try with made-up music");
+                            checked: CreateState.pretend;
+                            toggled => {
+                                CreateState.set-pretend(self.checked);
+                            }
+                        }
+                    }
+
+                    Button {
+                        text: @tr("Undo");
+                        enabled: CreateState.can-undo;
+                        clicked => {
+                            CreateState.undo();
+                        }
+                    }
+
+                    Button {
+                        text: @tr("Save as a file to share");
+                        clicked => {
+                            CreateState.export();
+                        }
+                    }
+                }
+
+                Text {
+                    text: @tr("Drag to move, drag a corner to change the size, use the arrow keys for small steps.");
+                    font-size: 12px;
+                    color: root.is-dark ? #FFFFFFA0 : #00000099;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        side := ScrollView {
+            horizontal-stretch: 0;
+            width: 306px;
+            content-width: self.visible-width;
+            content-height: all.preferred-height + 6px;
+            content-y <=> CreateState.scroll-y;
+
+            all := VerticalLayout {
+                y: 2px;
+                width: side.visible-width;
+                padding-right: 14px;
+                padding-left: 2px;
+                spacing: 10px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 2px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Layers");
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        IconButton {
+                            icon: "\u{E70E}";
+                            label: @tr("Move to the front");
+                            is-dark: root.is-dark;
+                            enabled: CreateState.at > 0;
+                            clicked => {
+                                CreateState.shift(true);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        IconButton {
+                            icon: "\u{E70D}";
+                            label: @tr("Move to the back");
+                            is-dark: root.is-dark;
+                            enabled: CreateState.at >= 0 && CreateState.at < CreateState.layers.length - 1;
+                            clicked => {
+                                CreateState.shift(false);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        IconButton {
+                            icon: "\u{E74D}";
+                            label: @tr("Delete layer");
+                            is-dark: root.is-dark;
+                            enabled: CreateState.layers.length > 0;
+                            clicked => {
+                                CreateState.remove();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 6px;
+                    }
+
+                    add := IconTextButton {
+                        icon: root.adding ? "\u{E711}" : "\u{E710}";
+                        label: root.adding ? @tr("Close") : @tr("Add layer");
+                        is-dark: root.is-dark;
+                        clicked => {
+                            root.adding = !root.adding;
+                        }
+                    }
+                }
+
+                if root.adding && CreateState.full: Text {
+                    text: @tr("A wallpaper can have 32 layers. Delete one to add another.");
+                    font-size: 12px;
+                    color: root.is-dark ? #FFFFFFA0 : #00000099;
+                    wrap: word-wrap;
+                }
+
+                if root.adding && !CreateState.full: Rectangle {
+                    height: 6 * 38px - 6px;
+
+                    for kind[i] in CreateState.kinds: IconTextButton {
+                        x: mod(i, 2) * (parent.width / 2 + 3px);
+                        y: floor(i / 2) * 38px;
+                        width: parent.width / 2 - 3px;
+                        icon: kind.icon;
+                        label: kind.name;
+                        is-dark: root.is-dark;
+                        init => {
+                            if (i == 0) {
+                                self.focus();
+                            }
+                        }
+                        clicked => {
+                            root.adding = false;
+                            CreateState.add(i);
+                            root.focus-list();
+                        }
+                    }
+                }
+
+                if CreateState.layers.length == 0 && !root.adding: Text {
+                    text: @tr("There is no layer yet.");
+                    font-size: 13px;
+                    color: root.is-dark ? #FFFFFFA0 : #00000099;
+                }
+
+                if CreateState.layers.length > 0: VerticalLayout {
+                    accessible-role: list;
+                    accessible-label: @tr("Layers");
+                    accessible-item-count: CreateState.layers.length;
+
+                    for layer[i] in CreateState.layers: LayerItem {
+                        layer: layer;
+                        index: i;
+                        chosen: i == CreateState.at;
+                        is-dark: root.is-dark;
+                        focus-seq: root.focus-seq;
+                        choose(to) => {
+                            if (to >= 0 && to < CreateState.layers.length) {
+                                CreateState.choose(to);
+                                root.focus-list();
+                            }
+                        }
+                        show(on) => {
+                            CreateState.show(i, on);
+                        }
+                        remove => {
+                            CreateState.remove();
+                            root.focus-list();
+                        }
+                    }
+                }
+
+                if CreateState.layers.length > 0: GroupTitle {
+                    text: CreateState.name;
+                    is-dark: root.is-dark;
+                }
+
+                for row[i] in CreateState.rows: OptionView {
+                    option: row;
+                    control-width: 136px;
+                    is-dark: root.is-dark;
+                    set-on(on) => {
+                        CreateState.set-on(i, on);
+                    }
+                    set-number(number) => {
+                        CreateState.set-number(i, number);
+                    }
+                    set-choice(choice) => {
+                        CreateState.set-choice(i, choice);
+                    }
+                    set-text(text) => {
+                        CreateState.set-text(i, text);
+                    }
+                    pick-color => {
+                        CreateState.pick-color(i);
+                    }
+                    pick-file => {
+                        CreateState.pick-file(i);
+                    }
+                }
+
+                if CreateState.layers.length > 0: GroupTitle {
+                    text: @tr("Interaction");
+                    is-dark: root.is-dark;
+                }
+
+                for reaction[i] in CreateState.reactions: ReactionBox {
+                    reaction: reaction;
+                    index: i;
+                    is-dark: root.is-dark;
+                }
+
+                if CreateState.layers.length > 0: HorizontalLayout {
+                    alignment: start;
+
+                    LinkButton {
+                        label: "+ " + @tr("Add interaction");
+                        is-dark: root.is-dark;
+                        clicked => {
+                            CreateState.add-reaction();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component CreatePage inherits FocusScope {
+    in property <bool> is-dark;
+    in property <bool> dragging;
+
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+
+    init => {
+        self.focus();
+    }
+
+    // What had the keyboard is gone with the other half of the page.
+    private property <bool> choosing: CreateState.choosing;
+    changed choosing => {
+        self.focus();
+    }
+    private property <int> lost: CreateState.lost;
+    changed lost => {
+        self.focus();
+    }
+
+    // Reaches the menu that is open on the page.
+    private property <int> escapes;
+
+    key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            if (CreateState.choosing) {
+                CreateState.back();
+            } else {
+                root.escapes += 1;
+            }
+            return accept;
+        }
+        if (!CreateState.choosing && event.modifiers.control) {
+            if (event.text == "y" || (event.text == "z" && event.modifiers.shift) || event.text == "Z") {
+                CreateState.redo();
+                return accept;
+            }
+            if (event.text == "z") {
+                CreateState.undo();
+                return accept;
+            }
+        }
+        return reject;
+    }
+
+    if CreateState.choosing: Templates {
+        width: 100%;
+        height: 100%;
+        is-dark: root.is-dark;
+    }
+
+    if !CreateState.choosing: Editor {
+        property <int> escapes: root.escapes;
+        changed escapes => {
+            self.leave();
+        }
+
+        width: 100%;
+        height: 100%;
+        is-dark: root.is-dark;
+        dragging: root.dragging;
+        page-width: root.width;
+    }
 }

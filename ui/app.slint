@@ -1,13 +1,13 @@
 import { Palette } from "std-widgets.slint";
 import { AddPage, AddState, FoundTile } from "add.slint";
 import { AdjustPage, AdjustState } from "adjust.slint";
-import { CreatePage, CreateState } from "create.slint";
+import { CreatePage, CreateState, KindRow, LayerRow, ReactionRow } from "create.slint";
 import { LibraryPage } from "library.slint";
 import { OptionKind, OptionRow } from "options.slint";
 import { Page, Tile, UpdateStatus } from "parts.slint";
 import { SettingsPage } from "settings.slint";
 
-export { AddState, AdjustState, CreateState, FoundTile, OptionKind, OptionRow, Page, Palette, Tile, UpdateStatus }
+export { AddState, AdjustState, CreateState, FoundTile, KindRow, LayerRow, OptionKind, OptionRow, Page, Palette, ReactionRow, Tile, UpdateStatus }
 
 export component SettingsWindow inherits Window {
     title: "Naptop";
@@ -282,5 +282,6 @@ export component SettingsWindow inherits Window {
         width: 100%;
         height: 100%;
         is-dark: root.is-dark;
+        dragging: root.dragging;
     }
 }

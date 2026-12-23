@@ -85,6 +85,17 @@ pub struct Strings {
     pub videos: &'static str,
     pub pictures: &'static str,
     pub wallpapers: &'static str,
+    pub saved: &'static str,
+    pub no_preview: &'static str,
+    pub preview_ended: &'static str,
+    pub packing: &'static str,
+    pub packed: &'static str,
+    pub not_packed: &'static str,
+    /// Instead of the song that plays.
+    pub song: &'static str,
+    pub artist: &'static str,
+    /// The first words of a new layer.
+    pub words: &'static str,
 }
 
 pub fn strings(lang: Lang) -> Strings {
@@ -107,6 +118,15 @@ pub fn strings(lang: Lang) -> Strings {
             videos: "Video",
             pictures: "Ảnh",
             wallpapers: "Hình nền",
+            saved: "Đã lưu",
+            no_preview: "Không xem trước được ({code}).",
+            preview_ended: "Phần xem trước bị dừng. Nó chạy lại khi bạn sửa tiếp.",
+            packing: "Đang xuất file",
+            packed: "Đã xuất file",
+            not_packed: "Không xuất được file. Hãy xem ổ đĩa còn chỗ không, và mọi video, ảnh của hình nền còn ở chỗ cũ không.",
+            song: "Tên bài hát",
+            artist: "Ca sĩ",
+            words: "Chữ của bạn",
         },
         Lang::En => Strings {
             playing: "Playing",
@@ -126,6 +146,15 @@ pub fn strings(lang: Lang) -> Strings {
             videos: "Videos",
             pictures: "Pictures",
             wallpapers: "Wallpapers",
+            saved: "Saved",
+            no_preview: "There is no preview ({code}).",
+            preview_ended: "The preview stopped. It starts again with your next change.",
+            packing: "Saving the file",
+            packed: "File saved",
+            not_packed: "Couldn't save the file. See whether the drive has room, and whether every video and picture of the wallpaper is still in its place.",
+            song: "Name of the song",
+            artist: "Artist",
+            words: "Your text",
         },
     }
 }
@@ -250,6 +279,14 @@ pub fn reason(problem: &Problem, lang: Lang) -> Reason {
         short: short.into(),
         long: long.into(),
         link,
+    }
+}
+
+/// What to say about a mistake that somebody made in a wallpaper, such as "script.js:3: …".
+pub fn in_code(trouble: &str, lang: Lang) -> String {
+    match trouble.strip_suffix(": missing") {
+        Some(file) => format!("{}: {file}", reason(&Problem::Missing, lang).short),
+        None => format!("{}\n{trouble}", strings(lang).in_code),
     }
 }
 

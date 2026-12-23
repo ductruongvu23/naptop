@@ -1130,11 +1130,7 @@ impl Player {
                 self.listen();
             }
             (Note::Scene(cage::News::Trouble(t)), _) => {
-                let text = match t.line {
-                    0 => format!("{}: {}", t.file, t.text),
-                    n => format!("{}:{n}: {}", t.file, t.text),
-                };
-                return Some(Signal::Trouble(Some(text)));
+                return Some(Signal::Trouble(Some(t.to_string())));
             }
             (Note::Web(web::News::Trouble(text)), _) => return Some(Signal::Trouble(Some(text))),
             (Note::Scene(cage::News::Fixed), _) => return Some(Signal::Trouble(None)),

@@ -157,7 +157,7 @@ fn listen() -> Result<(Orders, Receiver<Option<File>>)> {
 }
 
 /// Where in the day it is, from 0 to 1, and which day.
-fn today() -> (f64, Date) {
+pub fn today() -> (f64, Date) {
     // SAFETY: Only reads the clock.
     let t = unsafe { GetLocalTime() };
     let minutes = f64::from(t.wHour) * 60. + f64::from(t.wMinute);

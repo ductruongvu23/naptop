@@ -504,8 +504,8 @@ pub fn is_reserved_windows_name(name: &str) -> bool {
         )
 }
 
-/// A folder under `wallpapers` that does not exist yet, named after a title.
-pub fn free_folder(wallpapers: &Path, title: &str) -> PathBuf {
+/// A title as Windows allows it for the name of a file or folder.
+pub fn file_title(title: &str) -> String {
     let filtered: String = title
         .chars()
         .filter(|&c| {
@@ -514,12 +514,17 @@ pub fn free_folder(wallpapers: &Path, title: &str) -> PathBuf {
         .take(60)
         .collect();
     let trimmed = filtered.trim_matches(|c| c == '.' || c == ' ');
-    let base = if trimmed.is_empty() || is_reserved_windows_name(trimmed) {
-        "Naptop"
+    if trimmed.is_empty() || is_reserved_windows_name(trimmed) {
+        "Naptop".into()
     } else {
-        trimmed
-    };
-    let first = wallpapers.join(base);
+        trimmed.into()
+    }
+}
+
+/// A folder under `wallpapers` that does not exist yet, named after a title.
+pub fn free_folder(wallpapers: &Path, title: &str) -> PathBuf {
+    let base = file_title(title);
+    let first = wallpapers.join(&base);
     if !first.exists() {
         return first;
     }

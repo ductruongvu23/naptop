@@ -1,6 +1,7 @@
 mod add;
 mod adjust;
 mod create;
+mod layers;
 mod library;
 mod settings;
 
@@ -22,7 +23,7 @@ use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, Weak};
+use slint::{Color, ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -132,6 +133,7 @@ struct Controller {
     lib: LibraryState,
     add: add::Found,
     panel: Option<adjust::Panel>,
+    create: Option<create::Work>,
     page_settings: SettingsState,
 }
 
@@ -159,6 +161,7 @@ impl Controller {
             lib: LibraryState::new(items, slots),
             add: add::Found::default(),
             panel: None,
+            create: None,
             page_settings: SettingsState::new(general, saved_lang.as_deref(), current),
         }
     }
@@ -179,6 +182,7 @@ impl Controller {
             lib: LibraryState::new(items, Vec::new()),
             add: add::Found::default(),
             panel: None,
+            create: None,
             page_settings: SettingsState::new(general, saved_lang.as_deref(), current),
         }
     }
@@ -305,6 +309,33 @@ fn with_active_ctrl(f: impl FnOnce(Rc<RefCell<Controller>>)) {
     }
 }
 
+/// Makes the rows of a model equal to a list. Those that stay the same are not touched.
+fn follow_list<T: Clone + PartialEq + 'static>(model: &VecModel<T>, next: Vec<T>) {
+    while model.row_count() > next.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, item) in next.into_iter().enumerate() {
+        match model.row_data(i) {
+            None => model.push(item),
+            Some(old) if old != item => model.set_row_data(i, item),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Runs a dialog of Windows on a thread of its own, then `done` with its answer.
+fn ask<T: Send + 'static>(
+    owner: Owner,
+    dialog: impl FnOnce(Owner) -> Option<T> + Send + 'static,
+    done: impl FnOnce(Rc<RefCell<Controller>>, T) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        if let Some(answer) = dialog(owner) {
+            on_ui(move |ctrl| done(ctrl, answer));
+        }
+    });
+}
+
 /// Opens a file of text. The usual "open" would run a script and show a page in the browser.
 fn edit_file(file: &Path) {
     if !settings::open_with("edit", &file.to_string_lossy()) {
@@ -315,6 +346,22 @@ fn edit_file(file: &Path) {
 /// Runs `f` on the window's thread. Nothing happens when the window is gone.
 fn on_ui(f: impl FnOnce(Rc<RefCell<Controller>>) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || with_active_ctrl(f));
+}
+
+/// Connects what a person can do in the window with what happens then.
+fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
+    library::wire(window, ctrl);
+    settings::wire(window, ctrl);
+    add::wire(window, ctrl);
+    adjust::wire(window, ctrl);
+    create::wire(window, ctrl);
+    let c = ctrl.clone();
+    window.on_left(move |page| match page {
+        Page::Add => add::close(&c),
+        Page::Adjust => adjust::close(&c),
+        Page::Create => create::close(&c),
+        Page::Library | Page::Settings => {}
+    });
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
@@ -342,11 +389,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         window.set_paused(false);
         window.set_busy(false);
         window.set_dragging(false);
-        window.set_can_create(false);
+        window.set_can_create(true);
         window.set_can_adjust(true);
         c.apply_header_and_banner();
         c.sync_tiles();
         c.sync_settings_to_window();
+        c.name_kinds();
     }
 
     ctrl.borrow_mut().refresh_from_background();
@@ -419,20 +467,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         EventResult::Propagate
     });
 
-    library::wire(&window, &ctrl);
-    settings::wire(&window, &ctrl);
-    add::wire(&window, &ctrl);
-    adjust::wire(&window, &ctrl);
-    create::wire(&window, &ctrl);
-    {
-        let c = ctrl.clone();
-        window.on_left(move |page| match page {
-            Page::Add => add::close(&c),
-            Page::Adjust => adjust::close(&c),
-            Page::Create => create::close(&c),
-            Page::Library | Page::Settings => {}
-        });
-    }
+    wire(&window, &ctrl);
 
     let poll_timer = Timer::default();
     let poll_ctrl = ctrl.clone();
@@ -454,9 +489,10 @@ pub(super) mod tests {
     use super::*;
     use slint::language::ColorScheme;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-    use slint::platform::{Platform, WindowAdapter};
-    use slint::{Image, Model, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
+    use slint::platform::{EventLoopProxy, Platform, WindowAdapter};
+    use slint::{EventLoopError, Image, Rgb8Pixel, SharedPixelBuffer, SharedString};
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc::Sender;
     use windows_registry::{CURRENT_USER, Key};
 
     pub(super) struct Scratch {
@@ -551,12 +587,34 @@ pub(super) mod tests {
         assert_eq!(badge("b", Some(1), &slots, &en), None);
     }
 
-    struct HeadlessPlatform {
-        window: Rc<MinimalSoftwareWindow>,
-        clock_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Something that another thread wants to be done on the window's thread.
+    pub(super) type Call = Box<dyn FnOnce() + Send>;
+
+    pub(super) struct HeadlessPlatform {
+        pub window: Rc<MinimalSoftwareWindow>,
+        pub clock_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        /// Where the calls go. Without it nothing comes of them.
+        pub calls: Option<Sender<Call>>,
+    }
+
+    struct Calls(Sender<Call>);
+
+    impl EventLoopProxy for Calls {
+        fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+            Ok(())
+        }
+
+        fn invoke_from_event_loop(&self, call: Call) -> Result<(), EventLoopError> {
+            let sent = self.0.send(call);
+            sent.map_err(|_| EventLoopError::EventLoopTerminated)
+        }
     }
 
     impl Platform for HeadlessPlatform {
+        fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+            Some(Box::new(Calls(self.calls.clone()?)))
+        }
+
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
             Ok(self.window.clone())
         }
@@ -566,7 +624,7 @@ pub(super) mod tests {
         }
     }
 
-    fn write_bmp_rgb(path: &Path, width: u32, height: u32, pixels: &[Rgb8Pixel]) {
+    pub(super) fn write_bmp_rgb(path: &Path, width: u32, height: u32, pixels: &[Rgb8Pixel]) {
         let row_bytes = (width as usize) * 3;
         let pad = (4 - (row_bytes % 4)) % 4;
         let stride = row_bytes + pad;
@@ -650,6 +708,7 @@ pub(super) mod tests {
         slint::platform::set_platform(Box::new(HeadlessPlatform {
             window: sw_window.clone(),
             clock_ms: clock_ms.clone(),
+            calls: None,
         }))
         .expect("set headless platform");
 

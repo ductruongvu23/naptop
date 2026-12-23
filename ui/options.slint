@@ -127,6 +127,13 @@ export component OptionView inherits VerticalLayout {
             alignment: center;
 
             Switch {
+                // A control forgets its binding once the person used it. The value can still change
+                // elsewhere, as when a step is taken back.
+                property <bool> now: root.option.on;
+                changed now => {
+                    self.checked = self.now;
+                }
+
                 checked: root.option.on;
                 accessible-label: root.option.label;
                 toggled => {
@@ -163,6 +170,11 @@ export component OptionView inherits VerticalLayout {
                 minimum: root.option.min;
                 maximum: root.option.max;
                 step: root.option.step;
+                property <float> now: root.option.number;
+                changed now => {
+                    self.value = self.now;
+                }
+
                 value: root.option.number;
                 accessible-label: root.option.label;
                 changed(value) => {
@@ -189,6 +201,11 @@ export component OptionView inherits VerticalLayout {
 
         ComboBox {
             width: root.control-width;
+            property <int> now: root.option.choice;
+            changed now => {
+                self.current-index = self.now;
+            }
+
             model: root.option.choices;
             current-index: root.option.choice;
             accessible-label: root.option.label;
@@ -227,6 +244,13 @@ export component OptionView inherits VerticalLayout {
         }
 
         LineEdit {
+            property <string> now: root.option.text;
+            changed now => {
+                if (self.text != self.now) {
+                    self.text = self.now;
+                }
+            }
+
             width: root.control-width;
             text: root.option.text;
             accessible-label: root.option.label;

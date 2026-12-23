@@ -311,3 +311,159 @@ msgstr "Thêm {} nền"
 
 msgid "Graphics level"
 msgstr "Mức đồ họa"
+
+msgid "Make a wallpaper"
+msgstr "Tự tạo hình nền"
+
+msgid "Choose what to start from. Everything can be changed later."
+msgstr "Chọn một mẫu để bắt đầu. Sau đó đổi gì cũng được."
+
+msgid "Clock on a video"
+msgstr "Đồng hồ trên video"
+
+msgid "Pick a video. The time and the date lie on it."
+msgstr "Chọn một video, giờ và ngày nằm phía trên."
+
+msgid "Sound wave"
+msgstr "Sóng nhạc"
+
+msgid "Bars that move with whatever plays on this PC."
+msgstr "Các thanh nhảy theo nhạc đang phát trên máy."
+
+msgid "Snowfall"
+msgstr "Tuyết rơi"
+
+msgid "Snow falls in front of a night sky."
+msgstr "Tuyết rơi trên nền trời đêm."
+
+msgid "Empty"
+msgstr "Nền trống"
+
+msgid "A single colour. You add the layers."
+msgstr "Chỉ có một màu nền, bạn tự thêm các lớp."
+
+msgid "Web page"
+msgstr "Trang HTML"
+
+msgid "Write it yourself in HTML, CSS and JavaScript."
+msgstr "Tự viết bằng HTML, CSS và JavaScript."
+
+msgid "Show"
+msgstr "Hiện"
+
+msgid "When"
+msgstr "Khi"
+
+msgid "Bass"
+msgstr "Âm trầm"
+
+msgid "Middle tones"
+msgstr "Âm trung"
+
+msgid "High tones"
+msgstr "Âm cao"
+
+msgid "Volume"
+msgstr "Âm lượng"
+
+msgid "Mouse sideways"
+msgstr "Chuột ngang"
+
+msgid "Mouse up and down"
+msgstr "Chuột dọc"
+
+msgid "Time of day"
+msgstr "Giờ trong ngày"
+
+msgid "Second"
+msgstr "Giây"
+
+msgid "gets louder,"
+msgstr "mạnh lên,"
+
+msgid "changes,"
+msgstr "thay đổi,"
+
+msgid "Remove interaction"
+msgstr "Bỏ tương tác"
+
+msgid "change"
+msgstr "đổi"
+
+msgid "Size"
+msgstr "Cỡ"
+
+msgid "Opacity"
+msgstr "Độ đậm"
+
+msgid "Horizontal"
+msgstr "Vị trí ngang"
+
+msgid "Vertical"
+msgstr "Vị trí dọc"
+
+msgid "Rotation"
+msgstr "Góc xoay"
+
+msgid "What changes"
+msgstr "Thứ thay đổi"
+
+msgid "by"
+msgstr "thêm"
+
+msgid "How much"
+msgstr "Mức thay đổi"
+
+msgid "Preview. The arrow keys move the chosen layer."
+msgstr "Xem trước. Phím mũi tên dời lớp đang chọn."
+
+msgid "Drop videos or pictures to add them"
+msgstr "Thả video hoặc ảnh vào đây để thêm lớp"
+
+msgid "Name of the wallpaper"
+msgstr "Tên hình nền"
+
+msgid "In use"
+msgstr "Đang dùng"
+
+msgid "Use as wallpaper"
+msgstr "Dùng làm hình nền"
+
+msgid "Try with made-up music"
+msgstr "Thử với nhạc giả lập"
+
+msgid "Undo"
+msgstr "Hoàn tác"
+
+msgid "Save as a file to share"
+msgstr "Xuất file để chia sẻ"
+
+msgid "Drag to move, drag a corner to change the size, use the arrow keys for small steps."
+msgstr "Kéo để dời, kéo góc để đổi cỡ, phím mũi tên để dời từng chút."
+
+msgid "Layers"
+msgstr "Các lớp"
+
+msgid "Move to the front"
+msgstr "Đưa lên trên"
+
+msgid "Move to the back"
+msgstr "Đưa xuống dưới"
+
+msgid "Delete layer"
+msgstr "Xóa lớp"
+
+msgid "Add layer"
+msgstr "Thêm lớp"
+
+msgid "A wallpaper can have 32 layers. Delete one to add another."
+msgstr "Một hình nền có tối đa 32 lớp. Xóa bớt một lớp để thêm lớp khác."
+
+msgid "There is no layer yet."
+msgstr "Chưa có lớp nào."
+
+msgid "Interaction"
+msgstr "Tương tác"
+
+msgid "Add interaction"
+msgstr "Thêm tương tác"

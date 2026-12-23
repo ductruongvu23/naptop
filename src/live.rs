@@ -271,8 +271,8 @@ impl Listener {
                     ((v - from) as f32 / size.max(1) as f32).clamp(0., 1.)
                 };
                 let (w, h) = a.size();
-                let mouse = [part(x, a.left, w), part(y, a.top, h)];
-                page.write(levels, mouse, down && inside);
+                let mouse = ([part(x, a.left, w), part(y, a.top, h)], down && inside);
+                page.write(levels, self.wants.mouse.then_some(mouse));
             }
             Way::Web(inbox) => {
                 // A message costs more than a look at what has changed.

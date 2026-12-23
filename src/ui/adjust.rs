@@ -24,11 +24,10 @@ const SAVE_EVERY: Duration = Duration::from_millis(100);
 pub(super) struct Panel {
     /// As the library writes it.
     path: String,
+    /// Without its items, which are in `rows`.
     source: Source,
     adjust: Adjust,
-    /// For each row of the page, its place in `source.items`.
-    shown: Vec<usize>,
-    rows: Rc<VecModel<OptionRow>>,
+    rows: Rows,
     /// Why a video was not taken.
     message: String,
     unsaved: bool,
@@ -36,7 +35,7 @@ pub(super) struct Panel {
     timer: Timer,
 }
 
-fn file_name(path: &str) -> String {
+pub(super) fn file_name(path: &str) -> String {
     let name = Path::new(path).file_name();
     name.map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
 }
@@ -82,14 +81,129 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// What can be changed about a wallpaper or a layer, and the rows of the page for it.
+pub(super) struct Rows {
+    pub items: Vec<Item>,
+    /// For each row, its place in `items`.
+    shown: Vec<usize>,
+    pub model: Rc<VecModel<OptionRow>>,
+}
+
+fn row(item: &Item, value: &Value, own: bool) -> OptionRow {
+    let text = || value.as_str().unwrap_or_default();
+    let mut row = OptionRow {
+        label: item.label.as_str().into(),
+        ..OptionRow::default()
+    };
+    row.kind = match &item.control {
+        Control::Heading => OptionKind::Heading,
+        Control::Note => OptionKind::Note,
+        Control::Switch => {
+            row.on = value.as_bool().unwrap_or(false);
+            OptionKind::Switch
+        }
+        &Control::Slider { min, max, step } => {
+            let n = value.as_f64().unwrap_or(min);
+            row.number = n as f32;
+            row.text = number_text(n).into();
+            (row.min, row.max, row.step) = (min as f32, max as f32, step as f32);
+            OptionKind::Slider
+        }
+        Control::List(options) => {
+            let at = options.iter().position(|(_, v)| same(v, value));
+            row.choice = at.map_or(-1, |i| i as i32);
+            row.choices = choices(options.iter().map(|(label, _)| label.as_str()));
+            OptionKind::List
+        }
+        Control::Color => {
+            row.color = slint_color(source::color(value));
+            OptionKind::Color
+        }
+        Control::Text => {
+            row.text = text().into();
+            OptionKind::Text
+        }
+        Control::File(_) | Control::Folder => {
+            row.text = file_name(text()).into();
+            row.on = own;
+            OptionKind::File
+        }
+    };
+    row
+}
+
+impl Rows {
+    pub fn new(items: Vec<Item>) -> Rows {
+        Rows {
+            items,
+            shown: Vec::new(),
+            model: Rc::default(),
+        }
+    }
+
+    /// Brings the rows up to date. Rows that stay keep their controls, one of which the person may
+    /// just be holding. `value` also says whether it is what the person chose.
+    pub fn refresh(&mut self, value: impl Fn(&Item) -> (Value, bool)) {
+        let of = |key: &str| Some(value(self.items.iter().find(|i| i.key == key)?).0);
+        let items = self.items.iter().enumerate();
+        let next: Vec<usize> = items
+            .filter(|(_, item)| source::shown(&item.condition, &of))
+            .map(|(i, _)| i)
+            .collect();
+        for (at, &i) in next.iter().enumerate() {
+            while self.shown.get(at).is_some_and(|&old| old < i) {
+                self.shown.remove(at);
+                self.model.remove(at);
+            }
+            let (value, own) = value(&self.items[i]);
+            let mut row = row(&self.items[i], &value, own);
+            if self.shown.get(at) != Some(&i) {
+                self.shown.insert(at, i);
+                self.model.insert(at, row);
+            } else if let Some(old) = self.model.row_data(at) {
+                row.choices = old.choices.clone(); // They never change.
+                if row != old {
+                    self.model.set_row_data(at, row);
+                }
+            }
+        }
+        while self.shown.len() > next.len() {
+            self.shown.pop();
+            self.model.remove(self.shown.len());
+        }
+    }
+
+    pub fn item(&self, row: usize) -> Option<&Item> {
+        self.items.get(*self.shown.get(row)?)
+    }
+
+    /// What the person did with the control of a row, as the value that its author expects.
+    pub fn number(&self, row: usize, n: f64) -> Option<(String, Value)> {
+        let item = self.item(row)?;
+        match item.control {
+            Control::Slider { min, max, step } => {
+                Some((item.key.clone(), number_value(snap(n, min, max, step))))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn choice(&self, row: usize, choice: usize) -> Option<(String, Value)> {
+        let item = self.item(row)?;
+        match &item.control {
+            Control::List(options) => Some((item.key.clone(), options.get(choice)?.1.clone())),
+            _ => None,
+        }
+    }
+}
+
 impl Panel {
-    fn new(path: String, source: Source, adjust: Adjust) -> Panel {
+    fn new(path: String, mut source: Source, adjust: Adjust) -> Panel {
         let mut panel = Panel {
             path,
+            rows: Rows::new(std::mem::take(&mut source.items)),
             source,
             adjust,
-            shown: Vec::new(),
-            rows: Rc::new(VecModel::default()),
             message: String::new(),
             unsaved: false,
             saved: None,
@@ -104,90 +218,16 @@ impl Panel {
         chosen.unwrap_or(&item.default).clone()
     }
 
-    fn row(&self, item: &Item) -> OptionRow {
-        let value = self.value(item);
-        let text = || value.as_str().unwrap_or_default();
-        let mut row = OptionRow {
-            label: item.label.as_str().into(),
-            ..OptionRow::default()
-        };
-        row.kind = match &item.control {
-            Control::Heading => OptionKind::Heading,
-            Control::Note => OptionKind::Note,
-            Control::Switch => {
-                row.on = value.as_bool().unwrap_or(false);
-                OptionKind::Switch
-            }
-            &Control::Slider { min, max, step } => {
-                let n = value.as_f64().unwrap_or(min);
-                row.number = n as f32;
-                row.text = number_text(n).into();
-                (row.min, row.max, row.step) = (min as f32, max as f32, step as f32);
-                OptionKind::Slider
-            }
-            Control::List(options) => {
-                let at = options.iter().position(|(_, v)| same(v, &value));
-                row.choice = at.map_or(-1, |i| i as i32);
-                row.choices = choices(options.iter().map(|(label, _)| label.as_str()));
-                OptionKind::List
-            }
-            Control::Color => {
-                row.color = slint_color(source::color(&value));
-                OptionKind::Color
-            }
-            Control::Text => {
-                row.text = text().into();
-                OptionKind::Text
-            }
-            Control::File(_) | Control::Folder => {
-                row.text = file_name(text()).into();
-                row.on = self.adjust.set.contains_key(&item.key);
-                OptionKind::File
-            }
-        };
-        row
-    }
-
-    /// Brings the rows up to date. Rows that stay keep their controls, one of which the person may
-    /// just be holding.
     fn refresh(&mut self) {
-        let value = |key: &str| {
-            let item = self.source.items.iter().find(|i| i.key == key)?;
-            Some(self.value(item))
-        };
-        let items = self.source.items.iter().enumerate();
-        let next: Vec<usize> = items
-            .filter(|(_, item)| source::shown(&item.condition, &value))
-            .map(|(i, _)| i)
-            .collect();
-        for (at, &i) in next.iter().enumerate() {
-            while self.shown.get(at).is_some_and(|&old| old < i) {
-                self.shown.remove(at);
-                self.rows.remove(at);
-            }
-            let mut row = self.row(&self.source.items[i]);
-            if self.shown.get(at) != Some(&i) {
-                self.shown.insert(at, i);
-                self.rows.insert(at, row);
-            } else if let Some(old) = self.rows.row_data(at) {
-                row.choices = old.choices.clone(); // They never change.
-                if row != old {
-                    self.rows.set_row_data(at, row);
-                }
-            }
-        }
-        while self.shown.len() > next.len() {
-            self.shown.pop();
-            self.rows.remove(self.shown.len());
-        }
-    }
-
-    fn item(&self, row: usize) -> Option<&Item> {
-        self.source.items.get(*self.shown.get(row)?)
+        let chosen = &self.adjust.set;
+        self.rows.refresh(|item| match chosen.get(&item.key) {
+            Some(value) => (value.clone(), true),
+            None => (item.default.clone(), false),
+        });
     }
 
     fn set(&mut self, key: &str, value: Value) {
-        let default = self.source.items.iter().find(|i| i.key == key);
+        let default = self.rows.items.iter().find(|i| i.key == key);
         if default.is_some_and(|i| same(&i.default, &value)) {
             self.adjust.set.remove(key);
         } else {
@@ -196,28 +236,20 @@ impl Panel {
         self.refresh();
     }
 
-    /// What the person did with the control of a row, as the value that its author expects.
     fn set_number(&mut self, row: usize, n: f64) {
-        if let Some(item) = self.item(row)
-            && let Control::Slider { min, max, step } = item.control
-        {
-            let key = item.key.clone();
-            self.set(&key, number_value(snap(n, min, max, step)));
+        if let Some((key, value)) = self.rows.number(row, n) {
+            self.set(&key, value);
         }
     }
 
     fn set_choice(&mut self, row: usize, choice: usize) {
-        if let Some(item) = self.item(row)
-            && let Control::List(options) = &item.control
-            && let Some((_, value)) = options.get(choice)
-        {
-            let (key, value) = (item.key.clone(), value.clone());
+        if let Some((key, value)) = self.rows.choice(row, choice) {
             self.set(&key, value);
         }
     }
 
     fn set_value(&mut self, row: usize, value: Value) {
-        if let Some(key) = self.item(row).map(|i| i.key.clone()) {
+        if let Some(key) = self.rows.item(row).map(|i| i.key.clone()) {
             self.set(&key, value);
         }
     }
@@ -225,9 +257,6 @@ impl Panel {
     fn reset(&mut self) {
         self.adjust = Adjust::default();
         self.message.clear();
-        // New rows, because a control that was moved does not follow its row any more.
-        self.shown.clear();
-        self.rows.clear();
         self.refresh();
     }
 }
@@ -243,7 +272,7 @@ impl Controller {
         state.set_is_web(p.source.kind == Kind::Web);
         state.set_has_layers(p.source.maker == Maker::Naptop);
         state.set_has_code(files::is_own(&p.source.dir) && p.source.kind != Kind::Video);
-        state.set_rows(ModelRc::from(p.rows.clone()));
+        state.set_rows(ModelRc::from(p.rows.model.clone()));
         let fit = Fit::ALL.iter().position(|&f| f == p.adjust.fit);
         state.set_fit(fit.unwrap_or(0) as i32);
         state.set_level(p.adjust.level.map_or(0, |l| l.number() as i32 + 1));
@@ -260,7 +289,7 @@ impl Controller {
             return;
         };
         let text = match self.settings.trouble(&p.path) {
-            Some(trouble) => format!("{}\n{trouble}", text::strings(self.lang).in_code),
+            Some(trouble) => text::in_code(&trouble, self.lang),
             None => p.message.clone(),
         };
         win.global::<AdjustState>().set_message(text.into());
@@ -416,32 +445,29 @@ fn ask<T: Send + 'static>(
         let Some(p) = &c.panel else { return };
         (c.owner(), p.path.clone())
     };
-    std::thread::spawn(move || {
-        let Some(answer) = dialog(owner) else { return };
-        on_ui(move |ctrl| {
-            let back = {
-                let mut c = ctrl.borrow_mut();
-                let Some(p) = c.panel.as_mut().filter(|p| p.path == path) else {
-                    return;
-                };
-                let before = p.adjust.back.clone();
-                done(p, answer);
-                let after = p.adjust.back.clone();
-                c.sync_panel();
-                (after != before).then_some(after)
+    super::ask(owner, dialog, move |ctrl, answer| {
+        let back = {
+            let mut c = ctrl.borrow_mut();
+            let Some(p) = c.panel.as_mut().filter(|p| p.path == path) else {
+                return;
             };
-            changed(&ctrl);
-            if let Some(back) = back {
-                read_back_picture(back);
-            }
-        });
+            let before = p.adjust.back.clone();
+            done(p, answer);
+            let after = p.adjust.back.clone();
+            c.sync_panel();
+            (after != before).then_some(after)
+        };
+        changed(&ctrl);
+        if let Some(back) = back {
+            read_back_picture(back);
+        }
     });
 }
 
 fn pick_file(ctrl: &Rc<RefCell<Controller>>, row: usize) {
     let (kind, videos, pictures) = {
         let c = ctrl.borrow();
-        let item = c.panel.as_ref().and_then(|p| p.item(row));
+        let item = c.panel.as_ref().and_then(|p| p.rows.item(row));
         let kind = match item.map(|i| &i.control) {
             Some(Control::File(kind)) => Some(*kind),
             Some(Control::Folder) => None,
@@ -493,18 +519,28 @@ fn pick_back(ctrl: &Rc<RefCell<Controller>>) {
 fn edit_code(ctrl: &Rc<RefCell<Controller>>) {
     let c = ctrl.borrow();
     let Some(p) = &c.panel else { return };
-    let dir = &p.source.dir;
-    let mut file = p.source.main_file();
+    let main = p.source.main_file();
+    let mut file = main.clone();
     if p.source.maker == Maker::Naptop
-        && let Ok(text) = std::fs::read_to_string(&file)
-        && let Ok(design) = native::Design::read(&text)
-        && let Some(script) = design.script
-        && dir.join(&script).is_file()
+        && let Ok(text) = std::fs::read_to_string(&main)
+        && let Ok(old) = native::Design::read(&text)
     {
-        file = dir.join(script);
+        let mut new = old.clone();
+        let script = create::script(&p.source.dir, &mut new, c.lang);
+        let stored = new == old || create::store(&p.source.dir, &new.text()).is_ok();
+        file = script.ok().filter(|_| stored).unwrap_or(file);
     }
-    open_external(&dir.to_string_lossy());
+    open_external(&p.source.dir.to_string_lossy());
     super::edit_file(&file);
+}
+
+/// Says why something that the person wanted did not work.
+pub(super) fn tell(ctrl: &Rc<RefCell<Controller>>, message: String) {
+    let mut c = ctrl.borrow_mut();
+    if let Some(p) = &mut c.panel {
+        p.message = message;
+        c.show_trouble();
+    }
 }
 
 pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
@@ -552,7 +588,7 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
         let change = change.clone();
         state.on_clear_file(move |row| {
             change(&|p| {
-                if let Some(default) = p.item(at(row)).map(|i| i.default.clone()) {
+                if let Some(default) = p.rows.item(at(row)).map(|i| i.default.clone()) {
                     p.set_value(at(row), default);
                 }
             });
@@ -596,7 +632,7 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
             let now = {
                 let c = c.borrow();
                 let Some(p) = &c.panel else { return };
-                let Some(item) = p.item(row) else { return };
+                let Some(item) = p.rows.item(row) else { return };
                 source::color(&p.value(item))
             };
             let dialog = move |owner| dialogs::color(owner, now);
@@ -669,7 +705,7 @@ mod tests {
     }
 
     fn labels(p: &Panel) -> Vec<String> {
-        p.rows.iter().map(|r| r.label.to_string()).collect()
+        p.rows.model.iter().map(|r| r.label.to_string()).collect()
     }
 
     #[test]
@@ -689,7 +725,7 @@ mod tests {
             item("text", Control::Text, json!("xin chào")),
             item("file", Control::File(FileKind::Picture), json!("a/b.png")),
         ]);
-        let row = |p: &Panel, i| p.rows.row_data(i).unwrap();
+        let row = |p: &Panel, i| p.rows.model.row_data(i).unwrap();
         assert_eq!(row(&p, 0).kind, OptionKind::Heading);
         assert_eq!(row(&p, 7).text, "b.png");
         assert!(!row(&p, 7).on, "the author's own file cannot be taken away");
@@ -748,7 +784,7 @@ mod tests {
         assert_eq!(labels(&p), ["weather", "b"]);
         p.set_value(0, json!(true));
         assert_eq!(labels(&p), ["snow only", "weather", "a", "c"]);
-        assert!(p.rows.row_data(1).unwrap().on);
+        assert!(p.rows.model.row_data(1).unwrap().on);
         p.set_value(1, json!(false));
         assert_eq!(labels(&p), ["weather", "b"]);
         // The row that a text goes to is counted among those that are shown.

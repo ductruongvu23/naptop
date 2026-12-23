@@ -1,5 +1,6 @@
 use super::{
-    Controller, Page, SettingsWindow, Tile, add, adjust, create, on_ui, path_key, same_path,
+    Controller, Page, SettingsWindow, Tile, add, adjust, create, follow_list, on_ui, path_key,
+    same_path,
 };
 use crate::background::Remote;
 use crate::dialogs;
@@ -607,23 +608,7 @@ impl Controller {
     }
 
     pub(super) fn sync_tiles(&self) {
-        let next = self.build_tile_list();
-        let current_len = self.lib.tiles_model.row_count();
-        let shared = current_len.min(next.len());
-        for (i, item) in next.iter().take(shared).enumerate() {
-            if self.lib.tiles_model.row_data(i).as_ref() != Some(item) {
-                self.lib.tiles_model.set_row_data(i, item.clone());
-            }
-        }
-        if next.len() > current_len {
-            for item in next.into_iter().skip(current_len) {
-                self.lib.tiles_model.push(item);
-            }
-        } else {
-            for i in (next.len()..current_len).rev() {
-                self.lib.tiles_model.remove(i);
-            }
-        }
+        follow_list(&self.lib.tiles_model, self.build_tile_list());
     }
 
     pub(super) fn apply_to_target(&mut self, path: Option<&str>) {
@@ -901,7 +886,7 @@ pub(super) fn pick_files(ctrl: &Rc<RefCell<Controller>>) {
 
 /// The person chose or dropped these files and folders.
 pub(super) fn take_files(ctrl: &Rc<RefCell<Controller>>, paths: Vec<String>) {
-    if paths.is_empty() {
+    if paths.is_empty() || create::take_files(ctrl, &paths) {
         return;
     }
     if let Some(win) = ctrl.borrow().weak.upgrade()

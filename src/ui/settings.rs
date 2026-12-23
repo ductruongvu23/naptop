@@ -260,6 +260,7 @@ impl Controller {
         self.apply_header_and_banner();
         self.sync_tiles();
         self.sync_settings_to_window();
+        self.name_kinds();
     }
 
     pub(super) fn set_fullscreen_choice(&mut self, idx: i32) {

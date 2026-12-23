@@ -2,18 +2,21 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr::{null, null_mut};
+use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
     HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+    GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows_core::{Error, Result};
+use windows_core::{Error, HSTRING, Result};
 
 /// Black at first.
 pub struct Still {
@@ -116,6 +119,30 @@ impl Still {
     }
 }
 
+/// Writes a picture into a `.jpg` file. A pixel is blue, green, red and a byte without meaning.
+pub fn save_jpeg(path: &Path, (w, h): (u32, u32), pixels: &[u8]) -> Result<()> {
+    // SAFETY: Every thread that calls this has COM. Windows gets the length of `pixels` and checks
+    // it, and every other pointer is to a local.
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let from = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGR, w * 4, pixels)?;
+        let file = wic.CreateStream()?;
+        file.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
+        let to = wic.CreateEncoder(&GUID_ContainerFormatJpeg, null())?;
+        to.Initialize(&file, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        to.CreateNewFrame(&mut frame, null_mut())?;
+        let frame = frame.ok_or_else(Error::from_thread)?;
+        frame.Initialize(None)?;
+        frame.SetSize(w, h)?;
+        frame.SetPixelFormat(&mut GUID_WICPixelFormat24bppBGR.clone())?;
+        frame.WriteSource(&from, null())?;
+        frame.Commit()?;
+        to.Commit()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +171,37 @@ mod tests {
         }
         assert_eq!(px[3][..3], [200, 100, 50]);
         assert!(still.cover(b"no picture").is_err());
+    }
+
+    #[test]
+    fn a_picture_for_the_library_can_be_read_again() {
+        let _com = ComScope::init_sta().unwrap();
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-files");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("ảnh thử #1.jpg");
+        // Blue on the left, yellow on the right.
+        let row = |x: usize| {
+            if x < 32 {
+                [250, 0, 0, 7]
+            } else {
+                [0, 250, 250, 7]
+            }
+        };
+        let pixels: Vec<u8> = (0..64 * 32).flat_map(|i| row(i % 64)).collect();
+        save_jpeg(&file, (64, 32), &pixels).unwrap();
+        save_jpeg(&file, (64, 32), &pixels).unwrap(); // Also over an older one.
+        let read = crate::probe::thumbnail(&file.to_string_lossy()).unwrap();
+        let at = |x: f32| {
+            let i =
+                read.height as usize / 2 * read.width as usize + (x * read.width as f32) as usize;
+            [0, 1, 2].map(|k| read.rgb[i * 3 + k] > 128)
+        };
+        assert_eq!(read.width, 2 * read.height);
+        assert_eq!(
+            (at(0.2), at(0.8)),
+            ([false, false, true], [true, true, false])
+        );
+        assert!(save_jpeg(&folder.join("no/such/folder.jpg"), (64, 32), &pixels).is_err());
+        assert!(save_jpeg(&file, (64, 64), &pixels).is_err());
     }
 }

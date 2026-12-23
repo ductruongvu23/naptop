@@ -1,7 +1,5 @@
 #![windows_subsystem = "windows"]
 #![deny(unsafe_code)]
-// Until the parts of 0.2 are wired together.
-#![allow(dead_code)]
 
 mod background;
 mod cage;
@@ -132,6 +130,8 @@ fn main() {
             let _ = ui::run();
         }
         Some("--scene") => scene::run::run(),
+        // Only the uninstaller does this.
+        Some("--forget") => cage::remove_profile(),
         Some(_) => {}
     }
 }
