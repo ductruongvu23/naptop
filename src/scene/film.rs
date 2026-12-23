@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::gpu::{Gpu, made, picture_desc};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
@@ -29,7 +30,7 @@ impl ISequentialStream_Impl for Part_Impl {
         let n = u64::from(size).min(self.len.saturating_sub(at)) as usize;
         // SAFETY: The caller owns `size` bytes at `to`, and `n` is not more.
         let to = unsafe { std::slice::from_raw_parts_mut(to.cast::<u8>(), n) };
-        // Never moves the file's own position: other parts of the wallpaper use the same file.
+        // Says where to read each time: others use the same open file at the same moment.
         match self.file.seek_read(to, self.start + at) {
             Ok(n) => {
                 self.at.store(at + n as u64, Relaxed);
@@ -119,6 +120,8 @@ pub struct Film {
     engine: IMFMediaEngine,
     texture: ID3D11Texture2D,
     pub view: ID3D11ShaderResourceView,
+    /// It has shown a picture.
+    pub started: Cell<bool>,
     w: u32,
     h: u32,
 }
@@ -160,6 +163,7 @@ impl Film {
                 engine: factory.CreateInstance(0, &options)?,
                 texture,
                 view,
+                started: Cell::new(false),
                 w: desc.Width,
                 h: desc.Height,
             };
@@ -212,6 +216,7 @@ impl Film {
             self.engine
                 .TransferVideoFrame(&self.texture, None, &all, None)?;
         }
+        self.started.set(true);
         Ok(true)
     }
 }

@@ -234,24 +234,41 @@ impl Gpu {
         }
     }
 
-    /// A picture to draw on. With `samples` the edges of shapes come out smooth. `deep`: colours may
-    /// be brighter than white.
-    pub fn target(&self, w: u32, h: u32, samples: u32, deep: bool) -> Result<Target> {
-        let format = if deep {
-            DXGI_FORMAT_R16G16B16A16_FLOAT
-        } else {
-            DXGI_FORMAT_R8G8B8A8_UNORM
-        };
+    /// A picture to draw on, empty. With `samples` the edges of shapes come out smooth.
+    pub fn target(&self, w: u32, h: u32, samples: u32, format: DXGI_FORMAT) -> Result<Target> {
         let desc = picture_desc((w, h), format, samples);
         let (texture, view) = self.texture(&desc, None)?;
-        Ok(Target {
+        let target = Target {
             paint: self.paint(&texture)?,
             texture,
             view,
             w: desc.Width,
             h: desc.Height,
             samples: desc.SampleDesc.Count,
-        })
+        };
+        self.clear(&target, [0.; 4]);
+        Ok(target)
+    }
+
+    /// The picture of a swap chain that is not on the screen at the moment.
+    pub fn back(&self, chain: &IDXGISwapChain1) -> Result<Target> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut view = None;
+        // SAFETY: The chain belongs to this device, and the outputs are locals.
+        unsafe {
+            let texture: ID3D11Texture2D = chain.GetBuffer(0)?;
+            texture.GetDesc(&mut desc);
+            self.device
+                .CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            Ok(Target {
+                paint: self.paint(&texture)?,
+                texture,
+                view: made(view)?,
+                w: desc.Width,
+                h: desc.Height,
+                samples: 1,
+            })
+        }
     }
 
     fn paint(&self, texture: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView> {
@@ -588,7 +605,7 @@ impl Gpu {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
             BufferCount: 2,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -609,6 +626,12 @@ impl Gpu {
                 )?
                 .cast()
         }
+    }
+
+    /// Hands everything so far to the card.
+    pub fn flush(&self) {
+        // SAFETY: A plain call on a living object.
+        unsafe { self.context.Flush() }
     }
 
     /// Bytes on the card that this process uses.

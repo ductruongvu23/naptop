@@ -7,6 +7,7 @@
 use super::Trouble;
 use super::files::Files;
 use super::gpu::{changing, made};
+use super::value::numbers;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -78,19 +79,6 @@ type Named = (String, String);
 
 fn bare(name: &str) -> &str {
     name.split('[').next().unwrap_or(name).trim()
-}
-
-/// The numbers in a value: `0.5`, `true` or `"1 0 0.5"`.
-pub fn numbers(v: &Value) -> Vec<f32> {
-    match v {
-        Value::Number(n) => vec![n.as_f64().unwrap_or(0.) as f32],
-        Value::Bool(b) => vec![f32::from(u8::from(*b))],
-        Value::String(s) => s
-            .split_whitespace()
-            .filter_map(|x| x.parse().ok())
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 /// The file with everything it includes, each file once.
@@ -611,6 +599,14 @@ impl Program {
 
     pub fn reads(&self, slot: usize) -> bool {
         (self.stages[0].slots | self.stages[1].slots) >> slot & 1 == 1
+    }
+
+    /// Whether it uses an input whose name starts like this.
+    pub fn asks(&self, start: &str) -> bool {
+        let places = self.stages.iter().flat_map(|s| &s.places);
+        places
+            .into_iter()
+            .any(|p| p.used && p.name.starts_with(start))
     }
 }
 

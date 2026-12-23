@@ -1,14 +1,24 @@
 //! Effect wallpapers. Everything here runs in the locked process, except `files`.
 
+mod bloom;
 mod bytes;
+mod compose;
+pub mod engine;
 pub mod files;
 mod film;
 mod gpu;
+mod layer;
 mod math;
 mod pace;
+mod particle;
 mod plan;
+mod puppet;
+mod script;
+mod setting;
 mod shader;
 mod tex;
+mod text;
+mod value;
 
 /// Something wrong in a file that a person wrote. Line 0 means the whole file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,4 +26,12 @@ pub struct Trouble {
     pub file: String,
     pub line: u32,
     pub text: String,
+}
+
+/// What a wallpaper listens to. The rest does not have to be measured for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wants {
+    pub sound: bool,
+    pub mouse: bool,
+    pub song: bool,
 }

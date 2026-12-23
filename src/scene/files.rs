@@ -4,7 +4,8 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek};
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Opens a loose file by its name inside the wallpaper. The locked process cannot open files itself,
@@ -24,6 +25,21 @@ pub struct Files {
 struct Package {
     file: RefCell<File>,
     parts: HashMap<String, (u64, u64)>,
+}
+
+/// Says where to read each time. A video of the same package reads from the same open file at the same
+/// moment, on another thread, and both share one position.
+struct Part {
+    file: File,
+    at: u64,
+}
+
+impl Read for Part {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.seek_read(to, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
 }
 
 /// The name with `/` as the only separator, or None when it could leave the wallpaper's folder.
@@ -137,10 +153,10 @@ impl Files {
         if let Some(b) = self.built_in.get(name) {
             return Some((b[..b.len().min(most as usize)].to_vec(), b.len() as u64));
         }
-        let (mut file, at, size) = self.part(name)?;
-        file.seek(SeekFrom::Start(at)).ok()?;
+        let (file, at, size) = self.part(name)?;
         let mut b = Vec::new();
-        file.take(size.min(most)).read_to_end(&mut b).ok()?;
+        let mut part = Part { file, at }.take(size.min(most));
+        part.read_to_end(&mut b).ok()?;
         Some((b, size))
     }
 
@@ -149,13 +165,88 @@ impl Files {
         (b.len() as u64 == size).then_some(b)
     }
 
+    /// All of an open file.
+    pub fn all(file: File, size: u64) -> Option<Vec<u8>> {
+        let mut b = Vec::new();
+        let mut all = Part { file, at: 0 }.take(size.min(MAX_READ));
+        all.read_to_end(&mut b).ok()?;
+        (b.len() as u64 == size).then_some(b)
+    }
+
     pub fn text(&self, name: &str) -> Option<String> {
         self.read(name).map(|b| plain(&b))
     }
 
     pub fn json(&self, name: &str) -> Option<Value> {
-        serde_json::from_str(&self.text(name)?).ok()
+        read_json(&self.text(name)?)
     }
+
+    /// A file that the person picked in the settings, by exactly the value that is stored there.
+    pub fn picked(&self, value: &str) -> Option<(File, u64)> {
+        let file = (self.ask)(value)?;
+        let size = file.metadata().ok()?.len();
+        Some((file, size))
+    }
+}
+
+/// Reads JSON, also when a person or Wallpaper Engine left a comma or a comment too many in it.
+pub fn read_json(text: &str) -> Option<Value> {
+    let strict = serde_json::from_str(text);
+    strict.or_else(|_| serde_json::from_str(&tidy(text))).ok()
+}
+
+/// Takes out comments and commas before a closing bracket, and writes line breaks and tabs inside of
+/// texts the way JSON wants them.
+fn tidy(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.chars().peekable();
+    // Where the last comma went, as long as only spaces came after it.
+    let mut comma = None;
+    while let Some(c) = rest.next() {
+        match c {
+            '"' => {
+                comma = None;
+                out.push(c);
+                while let Some(c) = rest.next() {
+                    match c {
+                        '\\' => {
+                            out.push(c);
+                            out.extend(rest.next());
+                        }
+                        c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
+                        c => out.push(c),
+                    }
+                    if c == '"' {
+                        break;
+                    }
+                }
+            }
+            '/' if rest.peek() == Some(&'/') => while rest.next().is_some_and(|c| c != '\n') {},
+            '/' if rest.peek() == Some(&'*') => {
+                let mut last = ' ';
+                rest.next();
+                for c in rest.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            ']' | '}' => {
+                if let Some(at) = comma.take() {
+                    out.remove(at);
+                }
+                out.push(c);
+            }
+            c => {
+                if !c.is_whitespace() {
+                    comma = (c == ',').then_some(out.len());
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Text without the marks some editors leave: the one in front, and `\r` at the end of lines.
@@ -217,6 +308,28 @@ mod tests {
     }
 
     #[test]
+    fn two_can_read_a_package_at_once() {
+        let dir = folder("at-once");
+        let (a, b) = (vec![1; 300_000], vec![2; 300_000]);
+        std::fs::write(dir.join("scene.pkg"), package(&[("a", &a), ("b", &b)])).unwrap();
+        let mut f = Files::new(from_folders(vec![dir]));
+        assert!(f.mount("scene.pkg").unwrap());
+        let (file, at, size) = f.part("b").unwrap();
+        let other = std::thread::spawn(move || {
+            for i in 0..2000 {
+                let mut some = [0; 900];
+                let at = at + i * 77 % (size - 900);
+                assert_eq!(file.seek_read(&mut some, at).unwrap(), 900);
+                assert_eq!(some, [2; 900]);
+            }
+        });
+        while !other.is_finished() {
+            assert!(f.read("a").unwrap() == a);
+        }
+        other.join().unwrap();
+    }
+
+    #[test]
     fn a_package_cut_short_never_breaks_the_app() {
         let dir = folder("cut-package");
         let pkg = package(&[("a.json", &[7; 90]), ("b/c.tex", &[8; 40])]);
@@ -262,5 +375,15 @@ mod tests {
         let ask = from_folders(vec![inside.clone()]);
         assert!(ask("way/secret.txt").is_none());
         std::fs::remove_dir(inside.join("way")).unwrap();
+    }
+
+    #[test]
+    fn forgives_small_mistakes_in_json() {
+        let v = read_json("{ // one\n \"a\": [1, 2, ], /* , */ \"b\": \"x // , ]\\\" y\tz\", }")
+            .unwrap();
+        assert_eq!(v["a"][1], 2);
+        assert_eq!(v["b"], "x // , ]\" y\tz");
+        assert!(read_json("{ \"a\": }").is_none());
+        assert!(read_json("{ \"a").is_none());
     }
 }

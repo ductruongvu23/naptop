@@ -74,6 +74,16 @@ pub fn stretch(m: &Matrix) -> [f32; 2] {
     [m[0][0].hypot(m[0][1]), m[1][0].hypot(m[1][1])]
 }
 
+/// The way back from where `apply` leads. None when it squeezes everything into a line.
+pub fn back(m: &Matrix) -> Option<Matrix> {
+    let mut plane = IDENTITY;
+    for (row, from) in [0, 1, 3].map(|i| (i, m[i])) {
+        plane[row][..2].copy_from_slice(&from[..2]);
+    }
+    let size = plane[0][0] * plane[1][1] - plane[0][1] * plane[1][0];
+    (size.abs() > 1e-20).then(|| inverse(&plane))
+}
+
 /// The identity when there is no inverse.
 pub fn inverse(m: &Matrix) -> Matrix {
     let (mut a, mut r) = (*m, IDENTITY);
@@ -220,14 +230,20 @@ mod tests {
         assert!(near(p[0], 7.) && near(p[1], 20.), "{p:?}");
         let s = stretch(&m);
         assert!(near(s[0], 2.) && near(s[1], 3.));
-        let back = multiply(&m, &inverse(&m));
+        let same = multiply(&m, &inverse(&m));
         assert!(
-            back.iter()
+            same.iter()
                 .flatten()
                 .zip(IDENTITY.iter().flatten())
                 .all(|(a, b)| near(*a, *b))
         );
         assert_eq!(inverse(&[[0.; 4]; 4]), IDENTITY);
+        // A layer that is tilted away from the screen.
+        let m = placed([5., 6., 7.], [0.4, 0.3, 0.2], [2.; 3]);
+        let there = apply(&m, 3., -4.);
+        let p = apply(&back(&m).unwrap(), there[0], there[1]);
+        assert!(near(p[0], 3.) && near(p[1], -4.), "{p:?}");
+        assert!(back(&scaled(1., 0., 1.)).is_none());
     }
 
     #[test]

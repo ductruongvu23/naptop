@@ -461,7 +461,7 @@ mod tests {
             &[("float4", "a_Position")],
         );
         let program = Rc::new(Program::new(&gpu.device, source, ["v", "p"]).unwrap());
-        let target = gpu.target(2, 2, 1, false).unwrap();
+        let target = gpu.target(2, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
         let corner = |x: f32, y: f32| Vertex {
             at: [x, y, 0., 1.],
             ..Default::default()

@@ -34,6 +34,11 @@ pub struct Plan {
     news: u64,
 }
 
+/// The name of a picture that one draw made.
+pub fn fresh(draw: u64, cut: Option<Pixels>, to: &Target) -> u64 {
+    hash((draw, cut, to.w, to.h))
+}
+
 fn key(view: &ID3D11ShaderResourceView) -> usize {
     view.as_raw() as usize
 }
@@ -87,7 +92,7 @@ impl Plan {
 
     /// Makes a new picture. What was outside of `cut` does not matter any more.
     pub fn draw(&mut self, d: Draw, to: &Rc<Target>, cut: Option<Pixels>) {
-        let name = hash((d.name, cut, to.w, to.h));
+        let name = fresh(d.name, cut, to);
         self.push(What::Draw(d), to, cut, name);
     }
 
@@ -97,23 +102,27 @@ impl Plan {
         self.push(What::Draw(d), to, cut, name);
     }
 
-    /// Copies pixels to the same place. `enough`: what lies outside of `cut` is right already.
+    /// Copies pixels to the same place, unless they are there. `enough`: what lies outside of `cut`
+    /// is right already.
     pub fn copy(&mut self, from: &Rc<Target>, to: &Rc<Target>, cut: Option<Pixels>, enough: bool) {
         let name = self.seen(&from.view);
         let name = match cut {
             Some(c) if !enough => hash((name, c)),
             _ => name,
         };
+        if !enough && self.seen(&to.view) == name {
+            return;
+        }
         self.push(What::Copy(from.clone()), to, cut, name);
     }
 
     /// Takes out steps whose result is there already, but not those that fill `needed`.
-    pub fn forget(&mut self, range: Range<usize>, needed: &Target) {
-        let needed = key(&needed.view);
+    pub fn forget(&mut self, range: Range<usize>, needed: Option<&Target>) {
+        let needed = needed.map(|t| key(&t.view));
         let mut dropped = Vec::new();
         let mut i = 0;
         self.steps.retain(|s| {
-            let keep = !range.contains(&i) || key(&s.to.view) == needed;
+            let keep = !range.contains(&i) || Some(key(&s.to.view)) == needed;
             i += 1;
             if !keep {
                 dropped.push(s.to.view.clone());
@@ -151,11 +160,15 @@ impl Plan {
 mod tests {
     use super::super::gpu::Card;
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
     #[test]
     fn knows_what_is_there() {
         let gpu = Gpu::new(Card::Software).unwrap();
-        let [a, b, c] = [0; 3].map(|_| Rc::new(gpu.target(4, 4, 1, false).unwrap()));
+        let [a, b, c] = [0; 3].map(|_| {
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            Rc::new(gpu.target(4, 4, 1, format).unwrap())
+        });
         let mut p = Plan::default();
         p.clear(&a, [1., 0., 0., 1.]);
         p.copy(&a, &b, None, false);
@@ -171,7 +184,7 @@ mod tests {
         p.clear(&c, [1., 0., 0., 1.]);
         p.copy(&c, &b, None, false);
         assert_eq!(p.seen(&b.view), red);
-        p.forget(from..p.len(), &a);
+        p.forget(from..p.len(), Some(&a));
         assert_eq!((p.len(), p.seen(&b.view)), (1, red));
         p.run(&gpu).unwrap();
         assert_eq!(gpu.read(&a.texture).unwrap()[..4], [0, 255, 0, 255]);
