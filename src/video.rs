@@ -1,7 +1,9 @@
 #![allow(unsafe_code)]
 
 use crate::coverage::Rect;
-use crate::player::{WM_PLAYER, cover_crop};
+use crate::look::{Fit, cover_crop};
+use crate::player::WM_PLAYER;
+use crate::still::Still;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
@@ -44,23 +46,6 @@ pub(crate) static LIVE_WORKERS: std::sync::atomic::AtomicUsize =
 struct SendUnknown(IUnknown);
 unsafe impl Send for SendUnknown {}
 
-// SAFETY: Exclusive HBITMAP ownership moves from worker to window thread; Drop frees if untaken.
-pub(crate) struct SendBitmap(HBITMAP);
-unsafe impl Send for SendBitmap {}
-impl SendBitmap {
-    pub(crate) fn into_raw(mut self) -> HBITMAP {
-        std::mem::take(&mut self.0)
-    }
-}
-impl Drop for SendBitmap {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: Deleting an untaken GDI bitmap owned exclusively by this wrapper.
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.0.0)) };
-        }
-    }
-}
-
 struct OwnedHandle(HANDLE);
 // SAFETY: Win32 Event and WaitableTimer handles are thread-safe kernel objects.
 unsafe impl Send for OwnedHandle {}
@@ -78,7 +63,7 @@ struct Shared {
     cmd: AtomicU8,
     wake: OwnedHandle,
     pos_bits: AtomicU64,
-    handoff: Mutex<(Option<SendUnknown>, Option<SendBitmap>)>,
+    handoff: Mutex<(Option<SendUnknown>, Option<Still>)>,
 }
 
 impl Shared {
@@ -99,13 +84,13 @@ impl Worker {
         monitor: HMONITOR,
         screen: (u32, u32),
         path: String,
+        fit: Fit,
         start_at: f64,
-        paused: bool,
     ) -> Result<Self> {
         // SAFETY: Creating an unnamed auto-reset event for waking the worker thread.
         let wake = OwnedHandle(unsafe { CreateEventW(None, false, false, None)? });
         let shared = Arc::new(Shared {
-            cmd: AtomicU8::new(if paused { CMD_PAUSE } else { CMD_PLAY }),
+            cmd: AtomicU8::new(CMD_PLAY),
             wake,
             pos_bits: AtomicU64::new(start_at.to_bits()),
             handoff: Mutex::new((None, None)),
@@ -116,7 +101,11 @@ impl Worker {
         LIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
         if thread::Builder::new()
             .name(format!("naptop-video-{token}"))
-            .spawn(move || worker_main(token, notify_raw, monitor_raw, screen, &path, start_at, ws))
+            .spawn(move || {
+                let monitor = HMONITOR(monitor_raw as *mut c_void);
+                let to = (monitor, screen, fit);
+                worker_main(token, notify_raw, to, &path, start_at, &ws);
+            })
             .is_err()
         {
             #[cfg(test)]
@@ -152,12 +141,39 @@ impl Worker {
     pub(crate) fn take_swapchain(&self) -> Option<IUnknown> {
         self.shared.handoff.lock().ok()?.0.take().map(|s| s.0)
     }
-    pub(crate) fn take_backdrop(&self) -> Option<SendBitmap> {
+    pub(crate) fn take_still(&self) -> Option<Still> {
         self.shared.handoff.lock().ok()?.1.take()
     }
 }
 
-pub fn source_crop_rect(ap: Rect, rotation: u32, screen: (u32, u32)) -> Rect {
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.send(CMD_STOP);
+    }
+}
+
+/// Which part of the video is seen, and where on the display it lies. The rest stays black.
+fn place(ap: Rect, rotation: u32, screen: (u32, u32), fit: Fit) -> (Rect, Rect) {
+    let whole = Rect::new(0, 0, screen.0 as i32, screen.1 as i32);
+    let (w, h) = match rotation % 180 {
+        90 => (ap.size().1, ap.size().0),
+        _ => ap.size(),
+    };
+    match fit {
+        Fit::Cover => (source_crop_rect(ap, rotation, screen), whole),
+        Fit::Contain if w > 0 && h > 0 => {
+            let (sw, sh) = (f64::from(screen.0), f64::from(screen.1));
+            let scale = (sw / f64::from(w)).min(sh / f64::from(h));
+            let size = |x: u32| ((f64::from(x) * scale).round() as i32).max(1);
+            let (w, h) = (size(w).min(whole.right), size(h).min(whole.bottom));
+            let (x, y) = ((whole.right - w) / 2, (whole.bottom - h) / 2);
+            (ap, Rect::new(x, y, x + w, y + h))
+        }
+        _ => (ap, whole),
+    }
+}
+
+fn source_crop_rect(ap: Rect, rotation: u32, screen: (u32, u32)) -> Rect {
     let (aw, ah) = ap.size();
     if aw == 0 || ah == 0 || screen.0 == 0 || screen.1 == 0 {
         return ap;
@@ -193,7 +209,7 @@ pub fn source_crop_rect(ap: Rect, rotation: u32, screen: (u32, u32)) -> Rect {
     )
 }
 
-fn post(notify: usize, token: usize, event: u32, code: i32) {
+pub(crate) fn post(notify: usize, token: usize, event: u32, code: i32) {
     let lp = ((u64::from(code as u32) << 32) | u64::from(event)) as isize;
     // SAFETY: Posting WM_PLAYER to the window thread is thread-safe and never blocks.
     let _ = unsafe {
@@ -233,11 +249,10 @@ impl ComMf {
 fn worker_main(
     token: usize,
     notify: usize,
-    mon: isize,
-    screen: (u32, u32),
+    to: (HMONITOR, (u32, u32), Fit),
     path: &str,
     at: f64,
-    shared: Arc<Shared>,
+    shared: &Shared,
 ) {
     #[cfg(test)]
     struct ExitGuard;
@@ -253,17 +268,7 @@ fn worker_main(
     if shared.cmd() == CMD_STOP {
         return;
     }
-    let res = ComMf::init().and_then(|_g| {
-        run_session(
-            token,
-            notify,
-            HMONITOR(mon as *mut c_void),
-            screen,
-            path,
-            at,
-            &shared,
-        )
-    });
+    let res = ComMf::init().and_then(|_g| run_session(token, notify, to, path, at, shared));
     match res {
         Ok(Some(bmp)) => {
             if let Ok(mut h) = shared.handoff.lock() {
@@ -489,6 +494,7 @@ struct Processor {
     vp: ID3D11VideoProcessor,
     coded: (u32, u32),
     dst: (u32, u32),
+    fit: Fit,
     configured: Option<VideoFormat>,
 }
 
@@ -498,8 +504,9 @@ impl Processor {
         ctx: &ID3D11DeviceContext,
         fmt: VideoFormat,
         dst: (u32, u32),
+        fit: Fit,
     ) -> Result<Self> {
-        Self::build(dev.cast()?, ctx.cast()?, ctx.cast()?, fmt, dst)
+        Self::build(dev.cast()?, ctx.cast()?, ctx.cast()?, fmt, dst, fit)
     }
 
     fn build(
@@ -508,6 +515,7 @@ impl Processor {
         vctx1: ID3D11VideoContext1,
         fmt: VideoFormat,
         dst: (u32, u32),
+        fit: Fit,
     ) -> Result<Self> {
         let rate = DXGI_RATIONAL {
             Numerator: fmt.fps_num.max(30),
@@ -537,6 +545,7 @@ impl Processor {
             vp,
             coded: fmt.coded,
             dst,
+            fit,
             configured: None,
         })
     }
@@ -565,22 +574,19 @@ impl Processor {
                 self.vctx1.clone(),
                 f.fmt,
                 self.dst,
+                self.fit,
             )?;
         }
         if self.configured != Some(f.fmt) {
-            let c = source_crop_rect(f.fmt.aperture, f.fmt.rotation, self.dst);
-            let src = RECT {
-                left: c.left,
-                top: c.top,
-                right: c.right,
-                bottom: c.bottom,
+            let native = |r: Rect| RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
             };
-            let dst = RECT {
-                left: 0,
-                top: 0,
-                right: self.dst.0 as i32,
-                bottom: self.dst.1 as i32,
-            };
+            let (src, dst) = place(f.fmt.aperture, f.fmt.rotation, self.dst, self.fit);
+            let (src, dst) = (native(src), native(dst));
+            let all = native(Rect::new(0, 0, self.dst.0 as i32, self.dst.1 as i32));
             let rot = match f.fmt.rotation % 360 {
                 90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
                 180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
@@ -601,7 +607,7 @@ impl Processor {
                 self.vctx
                     .VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&dst));
                 self.vctx
-                    .VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&dst));
+                    .VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&all));
                 self.vctx.VideoProcessorSetStreamRotation(
                     &self.vp,
                     0,
@@ -865,9 +871,12 @@ fn copy_blt_bgra(
     proc: &mut Processor,
     f: &Frame,
     size: (u32, u32),
-    dst: *mut u8,
+    dst: &mut [u8],
 ) -> Result<()> {
     let (w, h) = (size.0.max(1), size.1.max(1));
+    if dst.len() < w as usize * h as usize * 4 {
+        return Err(E_INVALIDARG.into());
+    }
     let rt_d = tex_desc(
         w,
         h,
@@ -900,53 +909,34 @@ fn copy_blt_bgra(
         ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
         let (ds, ss) = ((w as usize) * 4, m.RowPitch as usize);
         for row in 0..(h as usize) {
-            copy_nonoverlapping((m.pData as *const u8).add(row * ss), dst.add(row * ds), ds);
+            let to = dst.as_mut_ptr().add(row * ds);
+            copy_nonoverlapping((m.pData as *const u8).add(row * ss), to, ds);
         }
         ctx.Unmap(&st, 0);
     }
     Ok(())
 }
 
-fn render_dib(
+fn last_picture(
     dev: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
     proc: &mut Processor,
     f: &Frame,
     size: (u32, u32),
-) -> Result<SendBitmap> {
-    let (w, h) = (size.0.max(1), size.1.max(1));
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut c_void = null_mut();
-    // SAFETY: Creating a top-down 32-bit BGRA DIB section and filling it from GPU readback.
-    let bmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)? };
-    if bmp.is_invalid() || bits.is_null() {
-        return Err(windows_core::Error::from_thread());
-    }
-    let owned = SendBitmap(bmp);
-    copy_blt_bgra(dev, ctx, proc, f, (w, h), bits.cast())?;
-    Ok(owned)
+) -> Result<Still> {
+    let mut still = Still::new(size)?;
+    copy_blt_bgra(dev, ctx, proc, f, size, still.pixels())?;
+    Ok(still)
 }
 
 fn run_session(
     token: usize,
     notify: usize,
-    monitor: HMONITOR,
-    screen: (u32, u32),
+    (monitor, screen, fit): (HMONITOR, (u32, u32), Fit),
     path: &str,
     at: f64,
     sh: &Shared,
-) -> Result<Option<Option<SendBitmap>>> {
+) -> Result<Option<Option<Still>>> {
     if sh.cmd() == CMD_STOP {
         return Ok(None);
     }
@@ -984,7 +974,7 @@ fn run_session(
         .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))?;
         (sc, bb, OwnedHandle(t))
     };
-    let mut proc = Processor::new(&dec.dev, &dec.ctx, dec.fmt, screen)?;
+    let mut proc = Processor::new(&dec.dev, &dec.ctx, dec.fmt, screen, fit)?;
     let out_view = proc.output_view(&back_buf)?;
 
     let target_hns = (at.max(0.0) * 10_000_000.0) as i64;
@@ -1058,7 +1048,7 @@ fn run_session(
             CMD_STOP => return Ok(None),
             CMD_CLOSE => {
                 return Ok(Some(
-                    render_dib(&dec.dev, &dec.ctx, &mut proc, &last_shown, screen).ok(),
+                    last_picture(&dec.dev, &dec.ctx, &mut proc, &last_shown, screen).ok(),
                 ));
             }
             cmd if still || cmd == CMD_PAUSE => {
@@ -1159,16 +1149,9 @@ mod tests {
             }
             best.ok_or_else(windows_core::Error::from_thread)?
         };
-        let mut proc = Processor::new(&dec.dev, &dec.ctx, frame.fmt, size)?;
+        let mut proc = Processor::new(&dec.dev, &dec.ctx, frame.fmt, size, Fit::Cover)?;
         let mut out = vec![0u8; (size.0 as usize) * (size.1 as usize) * 4];
-        copy_blt_bgra(
-            &dec.dev,
-            &dec.ctx,
-            &mut proc,
-            &frame,
-            size,
-            out.as_mut_ptr(),
-        )?;
+        copy_blt_bgra(&dec.dev, &dec.ctx, &mut proc, &frame, size, &mut out)?;
         Ok(out)
     }
 
@@ -1217,8 +1200,8 @@ mod tests {
             HMONITOR::default(),
             (640, 400),
             path.to_str().unwrap().into(),
+            Fit::Cover,
             0.0,
-            false,
         )
         .unwrap();
         thread::sleep(Duration::from_millis(1500));
@@ -1233,7 +1216,7 @@ mod tests {
 
         worker.send(CMD_CLOSE);
         let end = Instant::now() + Duration::from_secs(2);
-        while worker.take_backdrop().is_none() {
+        while worker.take_still().is_none() {
             assert!(Instant::now() < end, "no last frame handed over");
             thread::sleep(Duration::from_millis(10));
         }
@@ -1276,6 +1259,22 @@ mod tests {
             source_crop_rect(shifted, 90, (1920, 1080)),
             Rect::new(672, 8, 1280, 1088)
         );
+    }
+
+    #[test]
+    fn a_video_can_also_be_shown_whole_or_stretched() {
+        let (land, screen) = (Rect::new(16, 8, 1936, 1088), (1920, 1200));
+        let all = Rect::new(0, 0, 1920, 1200);
+        let bars = Rect::new(0, 60, 1920, 1140);
+        assert_eq!(place(land, 0, screen, Fit::Contain), (land, bars));
+        assert_eq!(place(land, 0, screen, Fit::Stretch), (land, all));
+        let cut = Rect::new(112, 8, 1840, 1088);
+        assert_eq!(place(land, 0, screen, Fit::Cover), (cut, all));
+        // Filmed with a phone held upright: 1080 wide and 1920 high on the screen.
+        let upright = Rect::new(622, 0, 1297, 1200);
+        assert_eq!(place(land, 90, screen, Fit::Contain), (land, upright));
+        let none = Rect::new(0, 0, 0, 0);
+        assert_eq!(place(none, 0, screen, Fit::Contain), (none, all));
     }
 
     #[test]

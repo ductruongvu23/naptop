@@ -9,6 +9,13 @@
   }
 
   const nativeRaf = window.requestAnimationFrame.bind(window);
+  const nativeTimer = window.setTimeout.bind(window);
+  // Two turns of drawing say that the page is ready. Only this says that a picture of it has left the
+  // browser, which can take longer when its graphics process has just started.
+  let painted = false, onPaint = null;
+  try {
+    new PerformanceObserver(() => { painted = true; onPaint?.(); }).observe({ type: 'paint', buffered: true });
+  } catch { painted = true; }
   if (cfg.fps > 0 && cfg.fps < 1000) {
     const every = 1000 / cfg.fps;
     let last = 0, next = 1, on = false, wait = new Map();
@@ -211,6 +218,8 @@
         }
       } else if (m.t === 'pause') {
         paused = !!m.v;
+        // The picture of the page's sleep lies above it. A little longer does no harm.
+        if (!paused) nativeRaf(() => nativeRaf(() => nativeTimer(() => post({ t: 'awake' }), 80)));
         if (loaded) {
           const wl = window.wallpaperPropertyListener;
           if (wl && wl.setPaused) call(wl.setPaused, paused);
@@ -240,6 +249,12 @@
       call(window.livelyWallpaperPlaybackChanged, JSON.stringify({ IsPaused: true }));
     }
     syncWants();
-    nativeRaf(() => nativeRaf(() => post({ t: 'shown' })));
+    nativeRaf(() => nativeRaf(() => {
+      let told = false;
+      const tell = () => { if (!told) { told = true; post({ t: 'shown' }); } };
+      if (painted) return tell();
+      onPaint = tell;
+      nativeTimer(tell, 1000); // An empty page never has a picture.
+    }));
   });
 })(__INIT__);

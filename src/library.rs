@@ -118,6 +118,11 @@ pub fn data() -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(wide)).join("Naptop"))
 }
 
+/// Whether Naptop made the folder of a wallpaper itself, or has looked through it.
+pub fn is_own(folder: &Path) -> bool {
+    data().is_some_and(|d| folder.starts_with(d.join("Wallpapers")))
+}
+
 fn path_key(path: &Path) -> String {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     resolved

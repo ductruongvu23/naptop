@@ -6,8 +6,7 @@ use crate::look::Adjust;
 use crate::scene::files::{Files, clean, from_folders};
 use crate::song::{Playback, Song};
 use crate::sound::Levels;
-use crate::source::{Control, Source};
-use crate::text::Lang;
+use crate::source::{Control, Item, Source};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -65,6 +64,7 @@ const RETRY_INTERVAL_MS: u32 = 100;
 const RETRY_LIMIT: Duration = Duration::from_secs(3);
 const SHOWN_FALLBACK_MS: u32 = 5_000;
 const LOAD_TIMEOUT_MS: u32 = 15_000;
+const PICTURE_TIMEOUT_MS: u32 = 1_500;
 const WALLPAPER_ORIGIN: &str = "https://wallpaper.naptop/";
 const FILES_ORIGIN: &str = "https://files.naptop/";
 const HOST_JS: &str = include_str!("web/host.js");
@@ -80,7 +80,6 @@ pub struct Order {
     pub percent: u32,
     /// A video plays behind the page, so its background must let it through.
     pub over_video: bool,
-    pub lang: Lang,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,13 +92,18 @@ pub enum News {
     },
     /// An error in the code of the page, for people who edit it.
     Trouble(String),
+    /// It draws again after `Page::play`.
+    Awake,
 }
 
-/// The browsers of all web wallpapers.
+/// The browsers of all web wallpapers. Each rate has one of its own, because a rate is fixed when a
+/// browser starts, and one with network has one of its own too.
 pub struct Web {
-    offline: Rc<RefCell<Browser>>,
-    online: Rc<RefCell<Browser>>,
+    data: PathBuf,
+    browsers: RefCell<Browsers>,
 }
+
+type Browsers = HashMap<(bool, u32), Rc<RefCell<Browser>>>;
 
 /// One page. Dropping it closes it.
 pub struct Page {
@@ -121,8 +125,8 @@ impl Web {
     /// `data` is the folder for the browser's own files.
     pub fn new(data: PathBuf) -> Web {
         Web {
-            offline: Rc::new(RefCell::new(Browser::new(data.join("offline"), false))),
-            online: Rc::new(RefCell::new(Browser::new(data.join("online"), true))),
+            data,
+            browsers: RefCell::default(),
         }
     }
 
@@ -135,11 +139,17 @@ impl Web {
         visual: &IUnknown,
         tell: Box<dyn Fn(News)>,
     ) -> Page {
-        let browser = if order.adjust.net {
-            Rc::clone(&self.online)
-        } else {
-            Rc::clone(&self.offline)
-        };
+        let (online, fps) = (order.adjust.net, order.fps.max(1));
+        let browser = Rc::clone(
+            self.browsers
+                .borrow_mut()
+                .entry((online, fps))
+                .or_insert_with(|| {
+                    let folder = self.data.join(if online { "online" } else { "offline" });
+                    let folder = folder.join(fps.to_string());
+                    Rc::new(RefCell::new(Browser::new(folder, online, fps)))
+                }),
+        );
         let lively_meta = read_lively_meta(&order.source.dir);
         let props = build_props(&order.source, &order.adjust, &lively_meta);
         let inner = Rc::new(RefCell::new(PageInner {
@@ -156,7 +166,6 @@ impl Web {
             opening: false,
             shown: false,
             paused: false,
-            closed_while_paused: false,
             dead: false,
             dropped: false,
             wants: (false, false),
@@ -194,36 +203,26 @@ impl Page {
     }
 
     pub fn play(&self) {
-        let action = {
+        let (controller, webview) = {
             let mut p = self.inner.borrow_mut();
             if p.dropped || p.dead || !p.paused {
                 return;
             }
             p.paused = false;
-            if p.closed_while_paused {
-                p.closed_while_paused = false;
-                PlayAction::Reconcile(Rc::clone(&p.browser))
-            } else {
-                PlayAction::Resume(p.controller.clone(), p.webview.clone())
-            }
+            (p.controller.clone(), p.webview.clone())
         };
-        match action {
-            PlayAction::Reconcile(browser) => reconcile_browser(&browser),
-            PlayAction::Resume(controller, webview) => {
-                if let Some(wv) = &webview
-                    && let Ok(v3) = wv.cast::<ICoreWebView2_3>()
-                {
-                    // SAFETY: Resuming a previously suspended WebView2 on its owning STA thread.
-                    let _ = unsafe { v3.Resume() };
-                }
-                if let Some(c) = &controller {
-                    // SAFETY: Making the WebView2 controller visible again on its owning STA thread.
-                    let _ = unsafe { c.SetIsVisible(true) };
-                }
-                if let Some(wv) = &webview {
-                    post_json(wv, r#"{"t":"pause","v":false}"#);
-                }
-            }
+        if let Some(wv) = &webview
+            && let Ok(v3) = wv.cast::<ICoreWebView2_3>()
+        {
+            // SAFETY: Resuming a previously suspended WebView2 on its owning STA thread.
+            let _ = unsafe { v3.Resume() };
+        }
+        if let Some(c) = &controller {
+            // SAFETY: Making the WebView2 controller visible again on its owning STA thread.
+            let _ = unsafe { c.SetIsVisible(true) };
+        }
+        if let Some(wv) = &webview {
+            post_json(wv, r#"{"t":"pause","v":false}"#);
         }
     }
 
@@ -324,11 +323,11 @@ impl Page {
         }
     }
 
-    /// What is on the screen, as a PNG file. None when the page cannot say.
+    /// What is on the screen, as a PNG file. None when the page is paused or does not answer.
     pub fn picture(&self, done: Box<dyn FnOnce(Option<Vec<u8>>)>) {
         let webview = {
             let p = self.inner.borrow();
-            if p.dropped || p.dead {
+            if p.dropped || p.dead || p.paused {
                 None
             } else {
                 p.webview.clone()
@@ -344,6 +343,12 @@ impl Page {
             return;
         };
         let done = Rc::new(RefCell::new(Some(done)));
+        let done_late = Rc::clone(&done);
+        let late = Timer::once(PICTURE_TIMEOUT_MS, move || {
+            if let Some(cb) = done_late.borrow_mut().take() {
+                cb(None);
+            }
+        });
         let done_cb = Rc::clone(&done);
         let stream_for_cb = stream.clone();
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
@@ -352,7 +357,10 @@ impl Page {
             } else {
                 None
             };
-            if let Some(cb) = done_cb.borrow_mut().take() {
+            drop(late);
+            // Taken out first: the callback may close this page.
+            let cb = done_cb.borrow_mut().take();
+            if let Some(cb) = cb {
                 cb(bytes);
             }
             Ok(())
@@ -422,28 +430,21 @@ fn close_handles(handles: PageHandles) {
     drop(handles.comp);
 }
 
-enum PlayAction {
-    Reconcile(Rc<RefCell<Browser>>),
-    Resume(Option<ICoreWebView2Controller>, Option<ICoreWebView2>),
-}
-
 enum BrowserState {
     Idle,
-    /// All controllers of `old_env` were closed; waiting for `BrowserProcessExited` before
-    /// starting a new environment with `target_fps` (or going `Idle` when `None`).
-    WaitingExit {
-        old_env: ICoreWebView2Environment,
+    /// Its last page was closed. It has to end before another one can start in the same folder,
+    /// which happens at once when `again`.
+    Ending {
+        env: ICoreWebView2Environment,
         exit_token: Option<i64>,
-        target_fps: Option<u32>,
+        again: bool,
         _fallback_timer: Option<Timer>,
     },
-    Creating {
-        fps: u32,
+    Starting {
         deadline: Instant,
         retry_timer: Option<Timer>,
     },
     Ready {
-        fps: u32,
         env: ICoreWebView2Environment,
         exit_token: Option<i64>,
     },
@@ -452,6 +453,7 @@ enum BrowserState {
 struct Browser {
     folder: PathBuf,
     online: bool,
+    fps: u32,
     epoch: u64,
     state: BrowserState,
     pages: Vec<Weak<RefCell<PageInner>>>,
@@ -460,15 +462,14 @@ struct Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         let pair = match &self.state {
-            BrowserState::WaitingExit {
-                old_env,
-                exit_token: Some(tok),
-                ..
-            } => Some((old_env, *tok)),
-            BrowserState::Ready {
+            BrowserState::Ending {
                 env,
                 exit_token: Some(tok),
                 ..
+            }
+            | BrowserState::Ready {
+                env,
+                exit_token: Some(tok),
             } => Some((env, *tok)),
             _ => None,
         };
@@ -482,10 +483,11 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    fn new(folder: PathBuf, online: bool) -> Browser {
+    fn new(folder: PathBuf, online: bool, fps: u32) -> Browser {
         Browser {
             folder,
             online,
+            fps,
             epoch: 0,
             state: BrowserState::Idle,
             pages: Vec::new(),
@@ -507,7 +509,6 @@ struct PageInner {
     opening: bool,
     shown: bool,
     paused: bool,
-    closed_while_paused: bool,
     dead: bool,
     dropped: bool,
     wants: (bool, bool),
@@ -600,173 +601,76 @@ fn living_pages(browser: &mut Browser) -> Vec<Rc<RefCell<PageInner>>> {
     alive
 }
 
+/// Starts, uses or ends the browser as its pages need it.
 fn reconcile_browser(browser: &Rc<RefCell<Browser>>) {
-    let mut to_close: Vec<PageHandles> = Vec::new();
-    let mut drop_env: Option<(ICoreWebView2Environment, Option<i64>)> = None;
-    let mut start_create: Option<(u64, u32)> = None;
-    let mut open_now: Option<(ICoreWebView2Environment, Vec<Rc<RefCell<PageInner>>>)> = None;
-
+    let (mut unused, mut start, mut open) = (None, None, None);
     {
         let mut b = browser.borrow_mut();
         let pages = living_pages(&mut b);
-        let desired_fps = pages
-            .iter()
-            .filter_map(|p| {
-                let p = p.borrow();
-                (!p.paused).then_some(p.order.fps.max(1))
-            })
-            .max();
-        let all_closed = pages.iter().all(|p| {
-            let p = p.borrow();
-            p.controller.is_none() && !p.opening
-        });
-
-        if pages.is_empty() || (desired_fps.is_none() && all_closed) {
-            match &mut b.state {
-                BrowserState::WaitingExit { target_fps, .. } => {
-                    *target_fps = None;
-                }
-                BrowserState::Ready { .. } => {
-                    let epoch = b.epoch;
-                    if let BrowserState::Ready {
-                        env, exit_token, ..
-                    } = std::mem::replace(&mut b.state, BrowserState::Idle)
-                    {
-                        if exit_token.is_some() {
-                            let browser_fb = Rc::downgrade(browser);
-                            let fallback = Timer::once(EXIT_WAIT_MS, move || {
-                                if let Some(browser) = browser_fb.upgrade() {
-                                    on_browser_exited(&browser, epoch, false);
-                                }
-                            });
-                            b.state = BrowserState::WaitingExit {
-                                old_env: env,
-                                exit_token,
-                                target_fps: None,
-                                _fallback_timer: fallback,
-                            };
-                        } else {
-                            drop_env = Some((env, exit_token));
-                        }
-                    }
-                }
-                BrowserState::Creating { .. } => {
-                    b.epoch = b.epoch.wrapping_add(1);
-                    b.state = BrowserState::Idle;
-                }
-                BrowserState::Idle => {}
-            }
-        } else if let Some(target_fps) = desired_fps {
-            match &mut b.state {
-                BrowserState::Idle => {
-                    b.epoch = b.epoch.wrapping_add(1);
-                    let epoch = b.epoch;
-                    b.state = BrowserState::Creating {
-                        fps: target_fps,
-                        deadline: Instant::now() + RETRY_LIMIT,
-                        retry_timer: None,
-                    };
-                    start_create = Some((epoch, target_fps));
-                }
-                BrowserState::WaitingExit {
-                    target_fps: pending_fps,
-                    ..
+        if pages.is_empty() {
+            match std::mem::replace(&mut b.state, BrowserState::Idle) {
+                BrowserState::Ready {
+                    env,
+                    exit_token: Some(token),
                 } => {
-                    *pending_fps = Some(target_fps);
-                }
-                BrowserState::Creating { fps, .. } if *fps == target_fps => {}
-                BrowserState::Creating { .. } => {
-                    b.epoch = b.epoch.wrapping_add(1);
-                    let epoch = b.epoch;
-                    b.state = BrowserState::Creating {
-                        fps: target_fps,
-                        deadline: Instant::now() + RETRY_LIMIT,
-                        retry_timer: None,
+                    let (epoch, late) = (b.epoch, Rc::downgrade(browser));
+                    b.state = BrowserState::Ending {
+                        env,
+                        exit_token: Some(token),
+                        again: false,
+                        _fallback_timer: Timer::once(EXIT_WAIT_MS, move || {
+                            if let Some(browser) = late.upgrade() {
+                                on_browser_exited(&browser, epoch, false);
+                            }
+                        }),
                     };
-                    start_create = Some((epoch, target_fps));
                 }
-                BrowserState::Ready { fps, env, .. } if *fps == target_fps => {
-                    let pending: Vec<_> = pages
-                        .into_iter()
-                        .filter(|p| {
-                            let p = p.borrow();
-                            !p.opening
-                                && p.controller.is_none()
-                                && (!p.paused || !p.closed_while_paused)
-                        })
-                        .collect();
-                    if !pending.is_empty() {
-                        open_now = Some((env.clone(), pending));
+                BrowserState::Ready { env, .. } => unused = Some(env),
+                BrowserState::Starting { .. } => b.epoch = b.epoch.wrapping_add(1),
+                BrowserState::Idle => {}
+                mut ending => {
+                    if let BrowserState::Ending { again, .. } = &mut ending {
+                        *again = false;
                     }
+                    b.state = ending;
                 }
-                BrowserState::Ready { .. } => {
-                    // Restart the browser with the new rate: close all pages, wait for the old
-                    // browser process to exit, then create the new environment.
-                    let env_epoch = b.epoch;
-                    if let BrowserState::Ready {
-                        env, exit_token, ..
-                    } = std::mem::replace(&mut b.state, BrowserState::Idle)
-                    {
-                        if exit_token.is_some() {
-                            let browser_fb = Rc::downgrade(browser);
-                            let fallback = Timer::once(EXIT_WAIT_MS, move || {
-                                if let Some(browser) = browser_fb.upgrade() {
-                                    on_browser_exited(&browser, env_epoch, false);
-                                }
-                            });
-                            b.state = BrowserState::WaitingExit {
-                                old_env: env,
-                                exit_token,
-                                target_fps: Some(target_fps),
-                                _fallback_timer: fallback,
-                            };
-                        } else {
-                            drop_env = Some((env, exit_token));
-                            b.epoch = b.epoch.wrapping_add(1);
-                            let epoch = b.epoch;
-                            b.state = BrowserState::Creating {
-                                fps: target_fps,
-                                deadline: Instant::now() + RETRY_LIMIT,
-                                retry_timer: None,
-                            };
-                            start_create = Some((epoch, target_fps));
-                        }
-                    }
-                    for page in &pages {
-                        let mut p = page.borrow_mut();
-                        p.page_gen = p.page_gen.wrapping_add(1);
-                        p.opening = false;
-                        p.shown = false;
-                        p.troubles = 0;
-                        p.last_mouse = None;
-                        p.canceled_navs.clear();
-                        p.load_timer = None;
-                        p.shown_timer = None;
-                        if p.paused {
-                            p.closed_while_paused = true;
-                        }
-                        to_close.push(take_handles(&mut p));
-                    }
-                }
+            }
+        } else {
+            match &mut b.state {
+                BrowserState::Idle => start = Some(starting(&mut b, None)),
+                BrowserState::Ending { again, .. } => *again = true,
+                BrowserState::Starting { .. } => {}
+                BrowserState::Ready { env, .. } => open = Some((env.clone(), waiting(pages))),
             }
         }
     }
-
-    for handles in to_close {
-        close_handles(handles);
+    drop(unused);
+    if let Some(epoch) = start {
+        try_create_env(browser, epoch);
     }
-    if let Some((env, tok)) = drop_env {
-        detach_exit_handler(&env, tok);
-        drop(env);
-    }
-
-    if let Some((epoch, fps)) = start_create {
-        try_create_env(browser, epoch, fps);
-    } else if let Some((env, pending)) = open_now {
-        for page in pending {
+    if let Some((env, pages)) = open {
+        for page in pages {
             open_page_with_env(&page, &env);
         }
     }
+}
+
+/// The browser starts now. The number tells this start from earlier ones.
+fn starting(b: &mut Browser, retry_timer: Option<Timer>) -> u64 {
+    b.epoch = b.epoch.wrapping_add(1);
+    b.state = BrowserState::Starting {
+        deadline: Instant::now() + RETRY_LIMIT,
+        retry_timer,
+    };
+    b.epoch
+}
+
+fn waiting(mut pages: Vec<Rc<RefCell<PageInner>>>) -> Vec<Rc<RefCell<PageInner>>> {
+    pages.retain(|p| {
+        let p = p.borrow();
+        !p.opening && p.controller.is_none()
+    });
+    pages
 }
 
 fn detach_exit_handler(env: &ICoreWebView2Environment, exit_token: Option<i64>) {
@@ -779,64 +683,52 @@ fn detach_exit_handler(env: &ICoreWebView2Environment, exit_token: Option<i64>) 
 }
 
 fn on_browser_exited(browser: &Rc<RefCell<Browser>>, env_epoch: u64, from_event: bool) {
-    let transition = {
+    let (env, exit_token) = {
         let mut b = browser.borrow_mut();
         if b.epoch != env_epoch {
             return;
         }
-        let prev = std::mem::replace(&mut b.state, BrowserState::Idle);
-        match prev {
-            BrowserState::WaitingExit {
-                old_env,
+        match std::mem::replace(&mut b.state, BrowserState::Idle) {
+            BrowserState::Ending {
+                env,
                 exit_token,
-                target_fps,
-                _fallback_timer,
+                again,
+                ..
             } => {
-                b.epoch = b.epoch.wrapping_add(1);
-                let next_epoch = b.epoch;
-                if let Some(fps) = target_fps {
-                    let browser_go = Rc::clone(browser);
+                let next = b.epoch.wrapping_add(1);
+                if again {
+                    let browser = Rc::clone(browser);
                     let delay = if from_event { POST_EXIT_DELAY_MS } else { 1 };
-                    let timer = Timer::once(delay, move || {
-                        try_create_env(&browser_go, next_epoch, fps);
-                    });
-                    b.state = BrowserState::Creating {
-                        fps,
-                        deadline: Instant::now() + RETRY_LIMIT,
-                        retry_timer: timer,
-                    };
+                    let timer = Timer::once(delay, move || try_create_env(&browser, next));
+                    starting(&mut b, timer);
+                } else {
+                    b.epoch = next;
                 }
-                Some((old_env, exit_token))
+                (env, exit_token)
             }
-            BrowserState::Ready {
-                env, exit_token, ..
-            } => {
+            BrowserState::Ready { env, exit_token } => {
                 b.epoch = b.epoch.wrapping_add(1);
-                Some((env, exit_token))
+                (env, exit_token)
             }
             other => {
                 b.state = other;
-                None
+                return;
             }
         }
     };
-    if let Some((old_env, exit_token)) = transition {
-        detach_exit_handler(&old_env, exit_token);
-        drop(old_env);
-    }
+    detach_exit_handler(&env, exit_token);
 }
 
-fn try_create_env(browser: &Rc<RefCell<Browser>>, epoch: u64, fps: u32) {
-    let (folder, online) = {
+fn try_create_env(browser: &Rc<RefCell<Browser>>, epoch: u64) {
+    let (folder, args) = {
         let b = browser.borrow();
         if b.epoch != epoch {
             return;
         }
-        (b.folder.clone(), b.online)
+        (b.folder.clone(), browser_args(b.fps, b.online))
     };
 
     let options = CoreWebView2EnvironmentOptions::default();
-    let args = browser_args(fps, online);
     // SAFETY: Configuring fresh `CoreWebView2EnvironmentOptions` before handing it to WebView2.
     unsafe {
         options.set_additional_browser_arguments(args);
@@ -849,7 +741,7 @@ fn try_create_env(browser: &Rc<RefCell<Browser>>, epoch: u64, fps: u32) {
 
     let handler =
         CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |res, env| {
-            on_env_created(&browser_cb, epoch, fps, res, env);
+            on_env_created(&browser_cb, epoch, res, env);
             Ok(())
         }));
 
@@ -858,14 +750,13 @@ fn try_create_env(browser: &Rc<RefCell<Browser>>, epoch: u64, fps: u32) {
         CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &data, &options, &handler)
     };
     if let Err(err) = call_res {
-        on_env_created(browser, epoch, fps, Err(err), None);
+        on_env_created(browser, epoch, Err(err), None);
     }
 }
 
 fn on_env_created(
     browser: &Rc<RefCell<Browser>>,
     epoch: u64,
-    fps: u32,
     res: windows_062::core::Result<()>,
     env: Option<ICoreWebView2Environment>,
 ) {
@@ -905,17 +796,10 @@ fn on_env_created(
                 return;
             }
             b.state = BrowserState::Ready {
-                fps,
                 env: env.clone(),
                 exit_token,
             };
-            pages
-                .into_iter()
-                .filter(|p| {
-                    let p = p.borrow();
-                    !p.opening && p.controller.is_none() && !p.closed_while_paused
-                })
-                .collect::<Vec<_>>()
+            waiting(pages)
         };
         for page in pending {
             open_page_with_env(&page, &env);
@@ -931,17 +815,16 @@ fn on_env_created(
             if b.epoch != epoch {
                 return;
             }
-            if let BrowserState::Creating {
+            if let BrowserState::Starting {
                 deadline,
                 retry_timer,
-                ..
             } = &mut b.state
                 && Instant::now() < *deadline
             {
                 *retry_timer = None;
                 let browser_retry = Rc::clone(browser);
                 *retry_timer = Timer::once(RETRY_INTERVAL_MS, move || {
-                    try_create_env(&browser_retry, epoch, fps);
+                    try_create_env(&browser_retry, epoch);
                 });
                 retry_timer.is_some()
             } else {
@@ -964,7 +847,7 @@ fn on_env_created(
         let mut tells = Vec::new();
         for page in pages {
             let mut p = page.borrow_mut();
-            if !p.closed_while_paused && p.controller.is_none() {
+            if p.controller.is_none() {
                 p.dead = true;
                 p.opening = false;
                 tells.push(Rc::clone(&p.tell));
@@ -1430,14 +1313,10 @@ fn configure_webview(
                             let mut b = browser.borrow_mut();
                             b.epoch = b.epoch.wrapping_add(1);
                             match std::mem::replace(&mut b.state, BrowserState::Idle) {
-                                BrowserState::Ready {
+                                BrowserState::Ready { env, exit_token }
+                                | BrowserState::Ending {
                                     env, exit_token, ..
                                 } => Some((env, exit_token)),
-                                BrowserState::WaitingExit {
-                                    old_env,
-                                    exit_token,
-                                    ..
-                                } => Some((old_env, exit_token)),
                                 _ => None,
                             }
                         };
@@ -1516,6 +1395,16 @@ fn on_web_message(page: &Rc<RefCell<PageInner>>, page_gen: u64, text: &str) {
     };
     match kind {
         "shown" => mark_shown(page, page_gen),
+        "awake" => {
+            let tell = {
+                let p = page.borrow();
+                if p.dropped || p.dead || p.page_gen != page_gen || p.paused {
+                    return;
+                }
+                Rc::clone(&p.tell)
+            };
+            tell(News::Awake);
+        }
         "wants" => {
             let sound = val.get("sound").and_then(Value::as_bool).unwrap_or(false);
             let song = val.get("song").and_then(Value::as_bool).unwrap_or(false);
@@ -2235,6 +2124,22 @@ fn format_lively_value(meta: &LivelyProp, raw: &Value) -> Value {
     }
 }
 
+/// The file or folder that an item names: anywhere on this PC when the person picked it, otherwise
+/// only a part of the wallpaper.
+fn picked(source: &Source, chosen: &Map<String, Value>, item: &Item) -> Option<PathBuf> {
+    let mine = chosen.get(&item.key).and_then(Value::as_str);
+    if let Some(path) = mine.map(Path::new).filter(|p| p.is_absolute()) {
+        return path.canonicalize().ok();
+    }
+    let name = mine.or(item.default.as_str()).filter(|n| !n.is_empty())?;
+    let part = clean(name)?;
+    [&source.own, &source.dir].into_iter().find_map(|folder| {
+        let folder = folder.canonicalize().ok()?;
+        let full = folder.join(&part).canonicalize().ok()?;
+        full.starts_with(&folder).then_some(full)
+    })
+}
+
 fn build_props(
     source: &Source,
     adjust: &Adjust,
@@ -2250,16 +2155,11 @@ fn build_props(
         let raw = adjust.set.get(&item.key).unwrap_or(&item.default);
         let value = match &item.control {
             Control::File(_) => {
-                let s = raw.as_str().unwrap_or_default();
-                if let Some((canon, name)) = (!s.is_empty())
-                    .then(|| Path::new(s).canonicalize().ok())
-                    .flatten()
-                    .filter(|p| p.is_file())
-                    .and_then(|p| {
-                        let name = p.file_name()?.to_str()?.to_string();
-                        Some((p, name))
-                    })
-                {
+                let file = picked(source, &adjust.set, item);
+                if let Some((canon, name)) = file.filter(|p| p.is_file()).and_then(|p| {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    Some((p, name))
+                }) {
                     let virt = format!(
                         "{}/{}",
                         percent_encode_segment(&item.key),
@@ -2274,11 +2174,8 @@ fn build_props(
                 }
             }
             Control::Folder => {
-                let s = raw.as_str().unwrap_or_default();
-                if let Some((canon_dir, names)) = (!s.is_empty())
-                    .then(|| list_folder_media(Path::new(s)))
-                    .flatten()
-                {
+                let folder = picked(source, &adjust.set, item);
+                if let Some((canon_dir, names)) = folder.and_then(|dir| list_folder_media(&dir)) {
                     let enc_key = percent_encode_segment(&item.key);
                     let virt_list: Vec<String> = names
                         .iter()
@@ -2457,7 +2354,7 @@ fn init_script(fps: u32, over_video: bool, online: bool, props: &PropsState) -> 
 mod tests {
     use super::*;
     use crate::song::Playback;
-    use crate::source::{Control, FileKind, Item, Kind, Maker};
+    use crate::source::{FileKind, Kind, Maker};
     use serde_json::json;
 
     fn test_dir(name: &str) -> PathBuf {
@@ -2651,6 +2548,23 @@ mod tests {
                 None,
                 "{blocked}"
             );
+        }
+
+        // The author can only name files of the wallpaper, first of the folder of a preset.
+        let own = dir.join("preset");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("c.png"), b"png").unwrap();
+        let named = |name: &str| {
+            let mut source = source.clone();
+            source.own = own.clone();
+            source.items[0].default = json!(name);
+            let props = build_props(&source, &Adjust::default(), &BTreeMap::new());
+            props.we["bg"]["value"].as_str().unwrap().to_string()
+        };
+        assert_eq!(named("c.png"), "bg/c.png");
+        assert_eq!(named("outside/secret.png"), "bg/secret.png");
+        for blocked in ["../preset/c.png", chosen_pic.to_str().unwrap(), "no.png"] {
+            assert_eq!(named(blocked), "", "{blocked}");
         }
     }
 
@@ -3195,7 +3109,6 @@ mod tests {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
                 },
                 host.hwnd,
                 &visual,
@@ -3324,7 +3237,6 @@ window.wallpaperRegisterMediaThumbnailListener(t => { if (t.primaryColor.startsW
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
                 },
                 host.hwnd,
                 &visual,
@@ -3405,7 +3317,6 @@ function livelyAudioListener(a) {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
                 },
                 host.hwnd,
                 &visual2,
@@ -3504,7 +3415,6 @@ setTimeout(() => {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
                 },
                 host.hwnd,
                 &visual,
@@ -3639,7 +3549,6 @@ if (!rtcGone) {{
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
                 },
                 host.hwnd,
                 &visual,
@@ -3685,7 +3594,6 @@ if (!rtcGone) {{
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
                 },
                 host.hwnd,
                 &visual2,
@@ -3741,7 +3649,6 @@ setTimeout(() => {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
                 },
                 host.hwnd,
                 &visual,
@@ -3768,118 +3675,167 @@ setTimeout(() => {
             pump_until(Duration::from_millis(300), || false);
         }
 
+        /// The wallpaper lies in Explorer's window. A page that took the keyboard would take it from
+        /// the icons that the person just clicked.
         #[test]
         #[ignore]
-        fn webview_restarts_browser_when_fps_changes_and_skips_paused_pages() {
+        fn a_click_does_not_take_the_keyboard() {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GUITHREADINFO, GetGUIThreadInfo, WINDOW_STYLE, WS_CHILD, WS_DISABLED, WS_VISIBLE,
+            };
+
             assert!(available());
             let host = TestHost::new(320, 200);
-            let root = it_dir("restart");
+            // SAFETY: Two child windows of our own: one for the icons, one like the player's.
+            let kinds = [(WINDOW_STYLE(0), 200, 100), (WS_DISABLED, 320, 200)];
+            let [icons, wallpaper] = kinds.map(|(more, w, h)| unsafe {
+                let name = w101!("NaptopWebTestPopup");
+                let style = WS_CHILD | WS_VISIBLE | more;
+                let ex = WS_EX_NOREDIRECTIONBITMAP;
+                CreateWindowExW(
+                    ex,
+                    name,
+                    None,
+                    style,
+                    0,
+                    0,
+                    w,
+                    h,
+                    Some(host.hwnd),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            let in_front = || {
+                let mut info = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: The structure is a local with its size set.
+                let _ = unsafe { GetGUIThreadInfo(0, &mut info) };
+                info.hwndActive
+            };
+            let before = in_front();
+            // SAFETY: Our own window on this thread, which is not the one in front.
+            let _ = unsafe { SetFocus(Some(icons)) };
+            // SAFETY: Only asks.
+            let focus = || unsafe { GetFocus() };
+            assert_eq!(focus(), icons);
+
+            let page_dir = it_dir("focus").join("page");
+            std::fs::create_dir_all(&page_dir).unwrap();
+            let main = "<!doctype html><input autofocus><script>\
+                addEventListener('mousedown', () => { throw new Error('pressed') })</script>";
+            std::fs::write(page_dir.join("index.html"), main).unwrap();
+            let web = Web::new(page_dir.join("../data"));
+            let heard: Rc<RefCell<Vec<News>>> = Rc::default();
+            let tell = Rc::clone(&heard);
+            let order = Order {
+                source: make_source(page_dir.clone(), Maker::Plain, vec![]),
+                adjust: Adjust::default(),
+                fps: 30,
+                size: (320, 200),
+                percent: 100,
+                over_video: false,
+            };
+            let page = web.open(
+                order,
+                wallpaper,
+                &host.new_visual(),
+                Box::new(move |n| tell.borrow_mut().push(n)),
+            );
+            let was = |what: &dyn Fn(&News) -> bool| heard.borrow().iter().any(what);
+            assert!(pump_until(Duration::from_secs(15), || was(
+                &|n| *n == News::Shown
+            )));
+            assert_eq!(focus(), icons, "an opened page took it");
+
+            for (x, y, down) in [(20, 12, false), (20, 12, true), (20, 12, false)] {
+                page.mouse(x, y, down);
+                pump_until(Duration::from_millis(150), || false);
+            }
+            let pressed = |n: &News| matches!(n, News::Trouble(t) if t.contains("pressed"));
+            assert!(was(&pressed), "the click did not arrive");
+            assert_eq!(focus(), icons, "the click took it");
+            assert_eq!(in_front(), before);
+            drop(page);
+            drop(web);
+            pump_until(Duration::from_millis(300), || false);
+        }
+
+        #[test]
+        #[ignore]
+        fn pages_of_different_rates_leave_each_other_alone() {
+            assert!(available());
+            let host = TestHost::new(320, 200);
+            let root = it_dir("rates");
             let page_dir = root.join("page");
             std::fs::create_dir_all(&page_dir).unwrap();
-            std::fs::write(
-                page_dir.join("index.html"),
-                "<!doctype html><style>html,body{margin:0;height:100%;background:#123}</style>",
-            )
-            .unwrap();
+            let main =
+                "<!doctype html><style>html,body{margin:0;height:100%;background:#123}</style>";
+            std::fs::write(page_dir.join("index.html"), main).unwrap();
 
             let web = Web::new(root.join("data"));
-            let visual1 = host.new_visual();
-            let news1: Rc<RefCell<Vec<News>>> = Default::default();
-            let n1 = Rc::clone(&news1);
-            let page1 = web.open(
-                Order {
+            type Heard = Rc<RefCell<Vec<News>>>;
+            let open = |fps: u32| -> (Page, Heard) {
+                let heard = Heard::default();
+                let tell = Rc::clone(&heard);
+                let order = Order {
                     source: make_source(page_dir.clone(), Maker::Plain, vec![]),
                     adjust: Adjust::default(),
-                    fps: 30,
+                    fps,
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
-                    lang: Lang::En,
-                },
-                host.hwnd,
-                &visual1,
-                Box::new(move |ev| n1.borrow_mut().push(ev)),
-            );
-            assert!(pump_until(Duration::from_secs(15), || {
-                news1.borrow().iter().filter(|n| **n == News::Shown).count() == 1
+                };
+                let tell = Box::new(move |n| tell.borrow_mut().push(n));
+                (web.open(order, host.hwnd, &host.new_visual(), tell), heard)
+            };
+            let count =
+                |heard: &Heard, what: News| heard.borrow().iter().filter(|n| **n == what).count();
+            let shown = |heard: &Heard| {
+                let begun = Instant::now();
+                let ok = pump_until(Duration::from_secs(15), || count(heard, News::Shown) > 0);
+                assert!(ok, "never shown: {:?}", heard.borrow());
+                begun.elapsed()
+            };
+
+            let (slow, slow_heard) = open(30);
+            eprintln!("first page after {:?}", shown(&slow_heard));
+            let (fast, fast_heard) = open(60);
+            eprintln!("page with another rate after {:?}", shown(&fast_heard));
+
+            // A page that is paused keeps its place and says when it draws again.
+            slow.pause();
+            pump_until(Duration::from_millis(200), || false);
+            let late = Rc::new(Cell::new(false));
+            let told = Rc::clone(&late);
+            slow.picture(Box::new(move |png| told.set(png.is_none())));
+            assert!(late.get(), "a paused page has no picture");
+            slow.play();
+            assert!(pump_until(Duration::from_secs(3), || {
+                count(&slow_heard, News::Awake) == 1
             }));
 
-            // Pause page1, then open a higher-fps page2 -> restarts to 60 fps, page1 stays closed.
-            let t_restart = Instant::now();
-            page1.pause();
-            let visual2 = host.new_visual();
-            let news2: Rc<RefCell<Vec<News>>> = Default::default();
-            let n2 = Rc::clone(&news2);
-            let page2 = web.open(
-                Order {
-                    source: make_source(page_dir.clone(), Maker::Plain, vec![]),
-                    adjust: Adjust::default(),
-                    fps: 60,
-                    size: (320, 200),
-                    percent: 100,
-                    over_video: false,
-                    lang: Lang::En,
-                },
-                host.hwnd,
-                &visual2,
-                Box::new(move |ev| n2.borrow_mut().push(ev)),
-            );
-            assert!(
-                pump_until(Duration::from_secs(15), || {
-                    news2.borrow().contains(&News::Shown)
-                }),
-                "page2 never shown after restart ({:?}): {:?}",
-                t_restart.elapsed(),
-                news2.borrow()
-            );
-            eprintln!("restart 30->60 took {:?}", t_restart.elapsed());
-            assert_eq!(
-                news1.borrow().iter().filter(|n| **n == News::Shown).count(),
-                1,
-                "paused page1 reopened during restart"
-            );
-
-            // Drop page2 and resume page1 -> browser restarts down to 30 fps and page1 shows again.
-            let t_down = Instant::now();
-            drop(page2);
-            page1.play();
-            assert!(
-                pump_until(Duration::from_secs(15), || {
-                    news1.borrow().iter().filter(|n| **n == News::Shown).count() == 2
-                }),
-                "page1 did not reopen on play ({:?}): {:?}",
-                t_down.elapsed(),
-                news1.borrow()
-            );
-            eprintln!("restart 60->30 took {:?}", t_down.elapsed());
-
-            // Dropping a page mid-open must not crash or deliver events afterwards.
-            let visual3 = host.new_visual();
-            let news3: Rc<RefCell<Vec<News>>> = Default::default();
-            let n3 = Rc::clone(&news3);
-            let page3 = web.open(
-                Order {
-                    source: make_source(page_dir, Maker::Plain, vec![]),
-                    adjust: Adjust::default(),
-                    fps: 30,
-                    size: (320, 200),
-                    percent: 100,
-                    over_video: false,
-                    lang: Lang::En,
-                },
-                host.hwnd,
-                &visual3,
-                Box::new(move |ev| n3.borrow_mut().push(ev)),
-            );
-            drop(page3);
+            drop(fast);
             pump_until(Duration::from_millis(500), || false);
-            assert!(
-                news3.borrow().is_empty(),
-                "dropped page sent {:?}",
-                news3.borrow()
-            );
+            assert_eq!(*slow_heard.borrow(), [News::Shown, News::Awake]);
 
-            drop(page1);
+            // The same rate again, while its browser is still ending.
+            drop(slow);
+            let (again, again_heard) = open(30);
+            eprintln!("opened again after {:?}", shown(&again_heard));
+
+            // Dropping a page while it opens must not crash or tell anything afterwards.
+            let (gone, gone_heard) = open(30);
+            drop(gone);
+            pump_until(Duration::from_millis(500), || false);
+            assert!(gone_heard.borrow().is_empty());
+
+            drop(again);
             drop(web);
             pump_until(Duration::from_millis(300), || false);
         }

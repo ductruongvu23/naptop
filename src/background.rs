@@ -1,15 +1,24 @@
 #![allow(unsafe_code)]
 
 use crate::coverage::{self, Rect};
-use crate::desktop::{self, Monitor};
-use crate::player::{Player, Signal, WM_PLAYER, WM_WALLPAPER_DESTROYED};
+use crate::desktop::{self, Monitor, TopWindow};
+use crate::library;
+use crate::live::Live;
+use crate::look::{Battery, General};
+use crate::player::{Helpers, Player, Show, Signal, Step, WM_PLAYER, WM_WALLPAPER_DESTROYED, step};
 use crate::settings::Settings;
+use crate::source::{self, Kind, Maker, Problem, Source};
 use crate::state::{Action, Machine, Reasons, Status};
 use crate::text::{self, Lang};
+use crate::update;
+use crate::watch::Watch;
+use crate::web::Web;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::Path;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::*;
@@ -24,11 +33,13 @@ use windows::Win32::System::Power::{
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
+use windows::Win32::System::SystemServices::{
+    GUID_ACDC_POWER_SOURCE, GUID_POWER_SAVING_STATUS, GUID_SESSION_DISPLAY_STATUS,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HRESULT, PCSTR, PCWSTR, Result, w};
@@ -39,9 +50,21 @@ const WM_RELOAD: u32 = WM_APP + 2;
 const WM_SET_PAUSED: u32 = WM_APP + 3;
 const WM_STATUS: u32 = WM_APP + 4;
 const WM_TRAY: u32 = WM_APP + 6;
-const WM_DISPLAY_OFF: u32 = WM_APP + 7;
+/// One of `POWER`, by its place there, and what Windows says about it.
+const WM_POWER: u32 = WM_APP + 7;
 const WM_SESSION: u32 = WM_APP + 8;
 const WM_SHELL_RESTARTED: u32 = WM_APP + 9;
+/// Somebody changed the files of a wallpaper that was made in Naptop.
+const WM_FILES: u32 = WM_APP + 10;
+/// GitHub has a newer version, in one number.
+const WM_UPDATE: u32 = WM_APP + 11;
+
+/// Whether the display is on, whether the PC runs on its battery, and whether it saves that.
+const POWER: [windows_core::GUID; 3] = [
+    GUID_SESSION_DISPLAY_STATUS,
+    GUID_ACDC_POWER_SOURCE,
+    GUID_POWER_SAVING_STATUS,
+];
 
 const TIMER_EVAL: usize = 1;
 const TIMER_NEXT_CHECK: usize = 2;
@@ -49,6 +72,7 @@ const TIMER_REATTACH: usize = 3;
 const TIMER_DISPLAY: usize = 4;
 const TIMER_WALLPAPER_CHECK: usize = 5;
 const TIMER_TRAY: usize = 6;
+const TIMER_UPDATE: usize = 7;
 
 const EVAL_DEBOUNCE_MS: u32 = 250;
 const REATTACH_INTERVAL_MS: u32 = 500;
@@ -56,6 +80,8 @@ const REATTACH_MAX_ATTEMPTS: u32 = 20;
 const DISPLAY_SETTLE_MS: u32 = 1000;
 const WALLPAPER_CHECK_MS: u32 = 250;
 const TRAY_RETRY_MS: u32 = 2000;
+const FIRST_UPDATE_CHECK_MS: u32 = 60 * 1000;
+const UPDATE_CHECK_MS: u32 = 24 * 60 * 60 * 1000;
 
 const TRAY_UID: u32 = 1;
 const IDM_OPEN: usize = 1;
@@ -69,6 +95,11 @@ static BG_HWND: AtomicUsize = AtomicUsize::new(0);
 static EVAL_SCHEDULED: AtomicBool = AtomicBool::new(false);
 // Registered message Explorer sends when its taskbar is new. Read before App is borrowed.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// Messages that came in the middle of something else. They are posted again after it.
+    static LATER: RefCell<Vec<(u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
+}
 
 pub struct Remote(HWND);
 
@@ -128,6 +159,56 @@ fn is_missing_hresult(code: i32) -> bool {
         || hr == ERROR_BAD_NET_NAME.to_hresult()
         || hr == STG_E_FILENOTFOUND
         || hr == STG_E_PATHNOTFOUND
+}
+
+/// Which displays stop because of the app in front.
+fn full_screens(front: Option<&TopWindow>, displays: &[Rect], only_that: bool) -> Vec<bool> {
+    let on = |r: &Rect| front.is_some_and(|w| desktop::is_fullscreen(w, *r));
+    let on: Vec<bool> = displays.iter().map(on).collect();
+    let any = on.contains(&true);
+    on.iter()
+        .map(|x| if only_that { *x } else { any })
+        .collect()
+}
+
+fn stops_for_battery(rule: Battery, on_battery: bool, saver: bool) -> bool {
+    match rule {
+        Battery::Run => false,
+        Battery::Saver => saver,
+        Battery::Stop => saver || on_battery,
+    }
+}
+
+/// Whether a person may be writing this wallpaper right now.
+fn is_own(source: &Source) -> bool {
+    source.maker == Maker::Naptop || library::is_own(&source.dir)
+}
+
+fn set_trouble(wallpaper: &str, text: Option<&str>) {
+    if let Ok(settings) = Settings::open(windows_registry::CURRENT_USER) {
+        let _ = settings.set_trouble(wallpaper, text);
+    }
+}
+
+/// Why a wallpaper is not there: whether its file is missing, and an HRESULT.
+struct Failure(bool, i32);
+
+impl From<windows_core::Error> for Failure {
+    fn from(err: windows_core::Error) -> Failure {
+        let code = err.code().0;
+        Failure(is_missing_hresult(code), code)
+    }
+}
+
+impl From<Problem> for Failure {
+    fn from(problem: Problem) -> Failure {
+        match problem {
+            Problem::Missing | Problem::NeedsBase(_) => {
+                Failure(true, ERROR_FILE_NOT_FOUND.to_hresult().0)
+            }
+            _ => Failure(false, ERROR_BAD_FORMAT.to_hresult().0),
+        }
+    }
 }
 
 fn enable_dark_menus() {
@@ -292,10 +373,32 @@ impl Drop for WinEventHooks {
 
 struct Slot {
     monitor: Monitor,
-    video: Option<String>,
+    /// As the library remembers it.
+    wallpaper: Option<String>,
+    /// How it was opened last.
+    show: Option<Show>,
     machine: Machine,
     player: Option<Player>,
     saved_pos: f64,
+    /// Of a wallpaper that a person may be writing.
+    watch: Option<Watch>,
+}
+
+impl Slot {
+    fn new(monitor: Monitor, wallpaper: Option<String>, saved_pos: f64) -> Slot {
+        Slot {
+            monitor,
+            machine: match wallpaper {
+                Some(_) => Machine::waiting(),
+                None => Machine::new(),
+            },
+            wallpaper,
+            show: None,
+            player: None,
+            saved_pos,
+            watch: None,
+        }
+    }
 }
 
 struct App {
@@ -305,15 +408,19 @@ struct App {
     tray_added: bool,
     current_pid: u32,
     lang: Lang,
+    general: General,
+    helpers: Rc<Helpers>,
     layer: Option<HWND>,
     slots: Vec<Slot>,
     pending_positions: Vec<(String, f64)>,
     hooks: WinEventHooks,
     wts_registered: bool,
-    power_notify: Option<HPOWERNOTIFY>,
+    power_notify: Vec<HPOWERNOTIFY>,
     session_locked: bool,
     session_disconnected: bool,
     display_off: bool,
+    on_battery: bool,
+    battery_saver: bool,
     user_paused: bool,
     unsupported: bool,
     reattach_pending: bool,
@@ -325,6 +432,14 @@ impl App {
     fn new(hwnd: HWND, hinstance: HINSTANCE) -> Self {
         let (tray_icon, owns_tray_icon) = load_tray_icon(hinstance);
         let lang = read_language();
+        let settings = Settings::open(windows_registry::CURRENT_USER);
+        let general = settings.map(|s| s.general()).unwrap_or_default();
+        let data = library::data().unwrap_or_else(std::env::temp_dir);
+        let helpers = Rc::new(Helpers {
+            web: Web::new(data.join("Web")),
+            live: Live::new(hwnd),
+        });
+        helpers.live.set_sound(general.sound, general.sensitivity);
         // SAFETY: Registering session lock/disconnect notifications for this session.
         let wts_registered =
             unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
@@ -336,15 +451,19 @@ impl App {
             tray_added: false,
             current_pid: std::process::id(),
             lang,
+            general,
+            helpers,
             layer: None,
             slots: Vec::new(),
             pending_positions: Vec::new(),
             hooks: WinEventHooks::install(),
             wts_registered,
-            power_notify: None,
+            power_notify: Vec::new(),
             session_locked: false,
             session_disconnected: false,
             display_off: false,
+            on_battery: false,
+            battery_saver: false,
             user_paused: false,
             unsupported: false,
             reattach_pending: false,
@@ -356,6 +475,50 @@ impl App {
     fn start(&mut self) {
         self.add_tray_icon();
         self.start_reattach(false);
+        // SAFETY: A timer of our own window.
+        unsafe { SetTimer(Some(self.hwnd), TIMER_UPDATE, FIRST_UPDATE_CHECK_MS, None) };
+    }
+
+    fn check_update(&self) {
+        // SAFETY: A timer of our own window. The next check is a day later.
+        unsafe { SetTimer(Some(self.hwnd), TIMER_UPDATE, UPDATE_CHECK_MS, None) };
+        if !self.general.update_check {
+            return;
+        }
+        let hwnd = self.hwnd.0 as usize;
+        std::thread::spawn(move || {
+            // Without a network there is simply no news.
+            if let Ok(Some(release)) = update::newer() {
+                let [a, b, c] = release.version.map(|n| n.min(0xffff) as usize);
+                let to = Some(HWND(hwnd as *mut c_void));
+                // SAFETY: Posting a plain number.
+                let _ = unsafe {
+                    PostMessageW(to, WM_UPDATE, WPARAM(a << 32 | b << 16 | c), LPARAM(0))
+                };
+            }
+        });
+    }
+
+    /// Lets Windows show a message about a new version, once for each.
+    fn tell_about_update(&self, version: usize) {
+        let part = |shift: usize| version >> shift & 0xffff;
+        let version = format!("{}.{}.{}", part(32), part(16), part(0));
+        let Ok(settings) = Settings::open(windows_registry::CURRENT_USER) else {
+            return;
+        };
+        if settings.update_seen().as_ref() == Some(&version) {
+            return;
+        }
+        let texts = text::tray(self.lang);
+        let mut nid = self.tray_nid();
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+        put_text(&mut nid.szInfoTitle, &texts.update.replace("{}", &version));
+        put_text(&mut nid.szInfo, texts.update_hint);
+        // SAFETY: Our own tray icon.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+            let _ = settings.set_update_seen(&version);
+        }
     }
 
     fn tray_nid(&self) -> NOTIFYICONDATAW {
@@ -368,9 +531,7 @@ impl App {
             hIcon: self.tray_icon,
             ..Default::default()
         };
-        for (dst, src) in nid.szTip.iter_mut().zip("Naptop".encode_utf16()) {
-            *dst = src;
-        }
+        put_text(&mut nid.szTip, "Naptop");
         nid
     }
 
@@ -432,6 +593,7 @@ impl App {
         }
         for slot in &mut self.slots {
             slot.player = None;
+            slot.watch = None;
         }
         self.layer = None;
         self.unsupported = false;
@@ -457,23 +619,12 @@ impl App {
 
             self.slots.clear();
             for m in mons {
-                let video = settings.as_ref().and_then(|s| s.wallpaper(&m.id));
+                let wallpaper = settings.as_ref().and_then(|s| s.wallpaper(&m.id));
                 let saved_pos = saved
                     .iter()
                     .find(|(id, _)| id == &m.id)
                     .map_or(0.0, |(_, p)| *p);
-                let machine = if video.is_some() {
-                    Machine::waiting()
-                } else {
-                    Machine::new()
-                };
-                self.slots.push(Slot {
-                    monitor: m,
-                    video,
-                    machine,
-                    player: None,
-                    saved_pos,
-                });
+                self.slots.push(Slot::new(m, wallpaper, saved_pos));
             }
             self.eval();
             return;
@@ -486,15 +637,8 @@ impl App {
             self.reattach_pending = false;
             self.unsupported = true;
             if self.slots.is_empty() {
-                for m in desktop::monitors() {
-                    self.slots.push(Slot {
-                        monitor: m,
-                        video: None,
-                        machine: Machine::new(),
-                        player: None,
-                        saved_pos: 0.0,
-                    });
-                }
+                let monitors = desktop::monitors().into_iter();
+                self.slots = monitors.map(|m| Slot::new(m, None, 0.0)).collect();
             }
             return;
         }
@@ -506,33 +650,8 @@ impl App {
         match action {
             Action::Nothing => {}
             Action::Open => {
-                let Some(layer) = self.layer else { return };
-                let Some(path) = self.slots[idx].video.clone() else {
-                    return;
-                };
-                if self.slots[idx].player.is_none() {
-                    match Player::new(layer, &self.slots[idx].monitor, self.hwnd) {
-                        Ok(p) => self.slots[idx].player = Some(p),
-                        Err(err) => {
-                            let code = err.code().0;
-                            let next =
-                                self.slots[idx]
-                                    .machine
-                                    .failed(is_missing_hresult(code), code, now);
-                            self.apply_action(idx, next, now);
-                            return;
-                        }
-                    }
-                }
-                let at = self.slots[idx].saved_pos;
-                if let Some(player) = self.slots[idx].player.as_mut()
-                    && let Err(err) = player.open(&path, at)
-                {
-                    let code = err.code().0;
-                    let next = self.slots[idx]
-                        .machine
-                        .failed(is_missing_hresult(code), code, now);
-                    self.apply_action(idx, next, now);
+                if let Err(failure) = self.open(idx) {
+                    self.fail(idx, failure, now);
                 }
             }
             Action::Play => {
@@ -558,28 +677,140 @@ impl App {
         }
     }
 
+    fn fail(&mut self, idx: usize, Failure(missing, code): Failure, now: Instant) {
+        let action = self.slots[idx].machine.failed(missing, code, now);
+        self.apply_action(idx, action, now);
+        self.schedule_next_check(now);
+    }
+
+    /// Reads what the wallpaper is made of and plays it.
+    /// shortcut: waits for a slow disk, read on another thread when that is noticed
+    fn open(&mut self, idx: usize) -> std::result::Result<(), Failure> {
+        let slot = &mut self.slots[idx];
+        let (Some(layer), Some(path)) = (self.layer, &slot.wallpaper) else {
+            return Ok(());
+        };
+        let source = source::open(Path::new(path), self.lang);
+        // Also when it cannot be read: a person may be about to put that right.
+        let folder = match &source {
+            Ok(source) => is_own(source).then_some(source.dir.as_path()),
+            Err(_) => Path::new(path).parent().filter(|dir| library::is_own(dir)),
+        };
+        slot.watch = folder.and_then(|dir| {
+            let hwnd = self.hwnd.0 as usize;
+            let tell = move || {
+                let to = Some(HWND(hwnd as *mut c_void));
+                // SAFETY: Posting a plain number.
+                let _ = unsafe { PostMessageW(to, WM_FILES, WPARAM(idx), LPARAM(0)) };
+            };
+            Watch::new(dir, tell).ok()
+        });
+        if folder.is_some() {
+            let trouble = match &source {
+                Err(Problem::Broken(file)) => Some(file.as_str()),
+                _ => None,
+            };
+            set_trouble(path, trouble);
+        }
+
+        let settings = Settings::open(windows_registry::CURRENT_USER);
+        let adjust = settings.map(|s| s.adjust(path)).unwrap_or_default();
+        let show = Show {
+            source: source?,
+            look: adjust.look(&self.general),
+            adjust,
+            lang: self.lang,
+        };
+        let player = match &mut slot.player {
+            Some(player) => player,
+            none => none.insert(Player::new(layer, &slot.monitor, self.hwnd, &self.helpers)?),
+        };
+        let at = slot.saved_pos;
+        player.open(slot.show.insert(show), at)?;
+        Ok(())
+    }
+
+    /// New settings for the wallpaper that a display already has.
+    fn tune(&mut self, idx: usize, settings: &Settings, now: Instant) {
+        let slot = &mut self.slots[idx];
+        let (Some(path), Some(old)) = (&slot.wallpaper, &slot.show) else {
+            return;
+        };
+        let adjust = settings.adjust(path);
+        let new = Show {
+            source: old.source.clone(),
+            look: adjust.look(&self.general),
+            adjust,
+            lang: self.lang,
+        };
+        if step(old, &new) == Step::Nothing {
+            return;
+        }
+        slot.machine.renew();
+        let new = slot.show.insert(new);
+        let changed = slot.player.as_mut().map_or(Ok(()), |p| p.change(new));
+        if let Err(err) = changed {
+            self.fail(idx, err.into(), now);
+        }
+    }
+
+    /// Somebody changed the files of a wallpaper.
+    fn on_files(&mut self, idx: usize) {
+        let now = Instant::now();
+        let Some(slot) = self.slots.get_mut(idx).filter(|s| s.watch.is_some()) else {
+            return;
+        };
+        let status = slot.machine.status(false);
+        if matches!(status, Status::Missing | Status::Failed(_)) {
+            let action = slot.machine.set_video(true);
+            self.apply_action(idx, action, now);
+            return self.eval();
+        }
+        slot.machine.renew();
+        let layers = slot.show.as_ref().map(|s| &s.source);
+        let layers = layers.filter(|s| s.maker == Maker::Naptop && s.kind == Kind::Scene);
+        if let (Some(source), Some(player)) = (layers, &slot.player) {
+            // It says itself what is wrong, and goes on with what it had.
+            if let Ok(text) = std::fs::read_to_string(source.main_file()) {
+                player.design(&text);
+            }
+        } else if let Some(player) = &mut slot.player
+            && player.plays()
+        {
+            let paused = player.is_paused();
+            slot.saved_pos = player.position();
+            if let Err(failure) = self.open(idx) {
+                self.fail(idx, failure, now);
+            } else if paused && let Some(player) = &mut self.slots[idx].player {
+                player.pause();
+            }
+        }
+        self.eval();
+    }
+
     fn eval(&mut self) {
         if self.exiting || self.unsupported || self.reattach_pending {
             return;
         }
         self.hooks.sync_foreground(self.current_pid);
 
-        // One pass over top_windows() serves every monitor; fullscreen applies to all monitors.
+        // One pass over top_windows() serves every monitor.
         let windows = desktop::top_windows();
         let covers: Vec<Rect> = windows
             .iter()
             .filter(|w| desktop::hides_wallpaper(w))
             .map(|w| w.rect)
             .collect();
-        let fg = desktop::foreground();
-        let fullscreen = fg.as_ref().is_some_and(|w| {
-            self.slots
-                .iter()
-                .any(|slot| desktop::is_fullscreen(w, slot.monitor.rect))
-        });
+        let displays: Vec<Rect> = self.slots.iter().map(|s| s.monitor.rect).collect();
+        let front = desktop::foreground();
+        let fullscreen = full_screens(front.as_ref(), &displays, self.general.only_that_display);
+
+        // For tools/kinds-check.ps1, which leaves the windows of a PC in use alone.
+        let see_all = cfg!(debug_assertions) && std::env::var_os("NAPTOP_SEE_ALL").is_some();
 
         let now = Instant::now();
         let locked = self.session_locked || self.session_disconnected;
+        let battery = stops_for_battery(self.general.battery, self.on_battery, self.battery_saver);
         for idx in 0..self.slots.len() {
             // The taskbar can move, hide or change its size without a display change.
             if let Some(work) = desktop::work_area(self.slots[idx].monitor.handle) {
@@ -587,11 +818,11 @@ impl App {
             }
             let covered = coverage::is_covered(self.slots[idx].monitor.work, &covers);
             let reasons = Reasons {
-                covered,
-                fullscreen,
+                covered: covered && !see_all,
+                fullscreen: fullscreen[idx] && !see_all,
                 locked,
                 display_off: self.display_off,
-                battery: false,
+                battery,
                 user_paused: self.user_paused,
             };
             // Opening while paused by the person is followed by the pause right away.
@@ -633,6 +864,9 @@ impl App {
         };
         let (region, ui_lang) = desktop::locale();
         self.lang = text::detect(settings.language().as_deref(), &region, ui_lang);
+        self.general = settings.general();
+        let (sound, sensitivity) = (self.general.sound, self.general.sensitivity);
+        self.helpers.live.set_sound(sound, sensitivity);
 
         if self.unsupported {
             self.start_reattach(true);
@@ -643,18 +877,21 @@ impl App {
         let now = Instant::now();
         for idx in 0..self.slots.len() {
             let desired = settings.wallpaper(&self.slots[idx].monitor.id);
-            let changed = desired != self.slots[idx].video;
+            let changed = desired != self.slots[idx].wallpaper;
             let retry = desired.is_some()
                 && matches!(
                     self.slots[idx].machine.status(false),
                     Status::Missing | Status::Failed(_)
                 );
             if changed || retry {
-                self.slots[idx].video = desired;
-                self.slots[idx].saved_pos = 0.0;
-                let present = self.slots[idx].video.is_some();
-                let action = self.slots[idx].machine.set_video(present);
+                let slot = &mut self.slots[idx];
+                (slot.show, slot.watch) = (None, None);
+                slot.wallpaper = desired;
+                slot.saved_pos = 0.0;
+                let action = slot.machine.set_video(slot.wallpaper.is_some());
                 self.apply_action(idx, action, now);
+            } else {
+                self.tune(idx, &settings, now);
             }
         }
         self.eval();
@@ -696,24 +933,29 @@ impl App {
 
     fn on_player_message(&mut self, token: usize, lparam: isize) {
         for idx in 0..self.slots.len() {
-            let sig = self.slots[idx]
-                .player
-                .as_mut()
-                .and_then(|p| p.on_message(token, lparam));
-            if let Some(sig) = sig {
-                if let Signal::Failed(code) = sig {
-                    if let Some(p) = &self.slots[idx].player {
-                        self.slots[idx].saved_pos = p.position();
+            let slot = &mut self.slots[idx];
+            let Some(player) = &mut slot.player else {
+                continue;
+            };
+            for signal in player.on_message(token, lparam) {
+                let slot = &mut self.slots[idx];
+                match signal {
+                    Signal::Shown => {}
+                    Signal::Failed(code) => {
+                        if let Some(p) = &slot.player {
+                            slot.saved_pos = p.position();
+                        }
+                        let failure = Failure(is_missing_hresult(code), code);
+                        self.fail(idx, failure, Instant::now());
                     }
-                    let now = Instant::now();
-                    let action =
-                        self.slots[idx]
-                            .machine
-                            .failed(is_missing_hresult(code), code, now);
-                    self.apply_action(idx, action, now);
-                    self.schedule_next_check(now);
+                    Signal::Trouble(text) => {
+                        if let (Some(path), Some(show)) = (&slot.wallpaper, &slot.show)
+                            && is_own(&show.source)
+                        {
+                            set_trouble(path, text.as_deref());
+                        }
+                    }
                 }
-                break;
             }
         }
     }
@@ -761,9 +1003,13 @@ impl App {
         }
     }
 
-    fn set_display_off(&mut self, off: bool) {
-        if self.display_off != off {
-            self.display_off = off;
+    fn on_power(&mut self, which: usize, value: isize) {
+        let state = match which {
+            0 => (&mut self.display_off, value == 0),
+            1 => (&mut self.on_battery, value == 1),
+            _ => (&mut self.battery_saver, value != 0),
+        };
+        if std::mem::replace(state.0, state.1) != state.1 {
             self.eval();
         }
     }
@@ -781,6 +1027,7 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), TIMER_DISPLAY);
             let _ = KillTimer(Some(self.hwnd), TIMER_WALLPAPER_CHECK);
             let _ = KillTimer(Some(self.hwnd), TIMER_TRAY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE);
         }
         self.slots.clear();
         self.remove_tray_icon();
@@ -804,7 +1051,7 @@ impl Drop for App {
             let _ = unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
             self.wts_registered = false;
         }
-        if let Some(handle) = self.power_notify.take() {
+        for handle in self.power_notify.drain(..) {
             // SAFETY: Unregistering power setting notifications.
             let _ = unsafe { UnregisterPowerSettingNotification(handle) };
         }
@@ -850,6 +1097,13 @@ fn launch_settings() {
     }
 }
 
+/// Cuts it off where there is no more room. The last character stays 0.
+fn put_text<const N: usize>(room: &mut [u16; N], text: &str) {
+    for (to, from) in room[..N - 1].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+}
+
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -891,16 +1145,17 @@ fn show_tray_menu(hwnd: HWND, lang: Lang, user_paused: bool) -> usize {
     }
 }
 
-/// Whether a power message says that this session's display is off. None for any other message.
-fn display_off_from(wp: WPARAM, lp: LPARAM) -> Option<bool> {
+/// What a power message says: the place in `POWER` and its number. None for any other message.
+fn power_from(wp: WPARAM, lp: LPARAM) -> Option<(usize, u32)> {
     if wp.0 as u32 != PBT_POWERSETTINGCHANGE || lp.0 == 0 {
         return None;
     }
     // SAFETY: On PBT_POWERSETTINGCHANGE, Windows passes a valid POWERBROADCAST_SETTING pointer.
     unsafe {
         let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
-        (s.PowerSetting == GUID_SESSION_DISPLAY_STATUS && s.DataLength >= size_of::<u32>() as u32)
-            .then(|| std::ptr::read_unaligned(s.Data.as_ptr().cast::<u32>()) == 0)
+        let which = POWER.iter().position(|p| *p == s.PowerSetting)?;
+        (s.DataLength >= size_of::<u32>() as u32)
+            .then(|| (which, std::ptr::read_unaligned(s.Data.as_ptr().cast())))
     }
 }
 
@@ -908,9 +1163,9 @@ fn display_off_from(wp: WPARAM, lp: LPARAM) -> Option<bool> {
 /// Explorer, while App is borrowed. Losing one could freeze the wallpaper for good, so they only
 /// set a timer or are posted to come back when App is free.
 fn take_sent_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let post = |msg, value| {
-        // SAFETY: Posting a plain number to our own window.
-        let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(value), LPARAM(0)) };
+    let post = |msg, value, more| {
+        // SAFETY: Posting plain numbers to our own window.
+        let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(value), LPARAM(more)) };
     };
     let timer = |id, ms| {
         // SAFETY: (Re)starting a one-shot timer on our own window.
@@ -918,12 +1173,12 @@ fn take_sent_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
     };
     match msg {
         WM_POWERBROADCAST => {
-            if let Some(off) = display_off_from(wp, lp) {
-                post(WM_DISPLAY_OFF, usize::from(off));
+            if let Some((which, value)) = power_from(wp, lp) {
+                post(WM_POWER, which, value as isize);
             }
             return Some(LRESULT(1));
         }
-        WM_WTSSESSION_CHANGE => post(WM_SESSION, wp.0),
+        WM_WTSSESSION_CHANGE => post(WM_SESSION, wp.0, 0),
         // Rapid display changes end up in one.
         WM_DISPLAYCHANGE => timer(TIMER_DISPLAY, DISPLAY_SETTLE_MS),
         WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 => {
@@ -931,7 +1186,7 @@ fn take_sent_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         }
         WM_SETTINGCHANGE => {}
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            post(WM_SHELL_RESTARTED, 0);
+            post(WM_SHELL_RESTARTED, 0, 0);
         }
         _ => return None,
     }
@@ -954,7 +1209,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     // Handle the modal tray menu outside any RefCell borrow so timers/IPC stay live while it is open.
     if msg == WM_TRAY {
         match lp.0 as u32 {
-            WM_LBUTTONUP => {
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => {
                 launch_settings();
                 return LRESULT(0);
             }
@@ -964,20 +1219,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     .ok()
                     .map(|app| (app.lang, app.user_paused));
                 if let Some((lang, paused)) = snapshot {
-                    let cmd = show_tray_menu(hwnd, lang, paused);
-                    match cmd {
+                    let post = |msg, value| {
+                        // SAFETY: Posting a plain number to our own window.
+                        let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(value), LPARAM(0)) };
+                    };
+                    match show_tray_menu(hwnd, lang, paused) {
                         IDM_OPEN => launch_settings(),
-                        IDM_TOGGLE_PAUSE => {
-                            if let Ok(mut app) = cell.try_borrow_mut() {
-                                let next = !app.user_paused;
-                                app.set_paused(next);
-                            }
-                        }
-                        IDM_EXIT => {
-                            if let Ok(mut app) = cell.try_borrow_mut() {
-                                app.begin_exit();
-                            }
-                        }
+                        IDM_TOGGLE_PAUSE => post(WM_SET_PAUSED, usize::from(!paused)),
+                        IDM_EXIT => post(WM_CLOSE, 0),
                         _ => {}
                     }
                 }
@@ -992,86 +1241,80 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 
     let Ok(mut app) = cell.try_borrow_mut() else {
+        if (msg > WM_APP && msg != WM_STATUS) || msg == WM_CLOSE {
+            LATER.with_borrow_mut(|later| later.push((msg, wp, lp)));
+            return LRESULT(0);
+        }
         // SAFETY: Re-entrant call while already inside App; defer to default proc safely.
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     };
+    let answer = app.on_message(msg, wp, lp);
+    drop(app);
+    post_later(hwnd);
+    // SAFETY: Forwarding unhandled messages to the default window procedure.
+    answer.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+}
 
-    match msg {
-        WM_SHELL_RESTARTED => {
-            app.add_tray_icon();
-            app.start_reattach(true);
-            LRESULT(0)
-        }
-        WM_DISPLAY_OFF => {
-            app.set_display_off(wp.0 != 0);
-            LRESULT(0)
-        }
-        WM_SESSION => {
-            app.on_wts_session(wp.0 as u32);
-            LRESULT(0)
-        }
-        WM_PLAYER => {
-            app.on_player_message(wp.0, lp.0);
-            LRESULT(0)
-        }
-        WM_WALLPAPER_DESTROYED => {
-            app.on_wallpaper_destroyed(wp.0);
-            LRESULT(0)
-        }
-        WM_RELOAD => {
-            app.reload();
-            LRESULT(0)
-        }
-        WM_SET_PAUSED => {
-            app.set_paused(wp.0 != 0);
-            LRESULT(0)
-        }
-        WM_STATUS => LRESULT(app.query_status(wp.0)),
-        WM_TIMER => {
-            match wp.0 {
-                TIMER_EVAL => {
-                    // SAFETY: Stopping one-shot eval debounce timer and clearing flag before eval.
-                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_EVAL) };
-                    EVAL_SCHEDULED.store(false, Ordering::Release);
-                    app.eval();
-                }
-                TIMER_NEXT_CHECK => {
-                    // SAFETY: Stopping one-shot state-machine timer before running eval.
-                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_NEXT_CHECK) };
-                    app.eval();
-                }
-                TIMER_REATTACH => {
-                    app.try_reattach();
-                }
-                TIMER_TRAY => app.add_tray_icon(),
-                TIMER_DISPLAY => {
-                    // SAFETY: Stopping display-change settle timer before reattaching monitors.
-                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_DISPLAY) };
-                    app.start_reattach(true);
-                }
-                TIMER_WALLPAPER_CHECK => {
-                    // SAFETY: Stopping wallpaper-change verification timer before checking icon_layer.
-                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_WALLPAPER_CHECK) };
-                    app.verify_icon_layer();
-                }
-                _ => {}
+fn post_later(hwnd: HWND) {
+    for (msg, wp, lp) in LATER.take() {
+        // SAFETY: Our own messages hold only plain numbers.
+        let _ = unsafe { PostMessageW(Some(hwnd), msg, wp, lp) };
+    }
+}
+
+impl App {
+    /// None for messages that mean nothing here.
+    fn on_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_SHELL_RESTARTED => {
+                self.add_tray_icon();
+                self.start_reattach(true);
             }
-            LRESULT(0)
+            WM_POWER => self.on_power(wp.0, lp.0),
+            WM_SESSION => self.on_wts_session(wp.0 as u32),
+            WM_PLAYER => self.on_player_message(wp.0, lp.0),
+            WM_WALLPAPER_DESTROYED => self.on_wallpaper_destroyed(wp.0),
+            WM_RELOAD => self.reload(),
+            WM_SET_PAUSED => self.set_paused(wp.0 != 0),
+            WM_FILES => self.on_files(wp.0),
+            WM_UPDATE => self.tell_about_update(wp.0),
+            WM_STATUS => return Some(LRESULT(self.query_status(wp.0))),
+            WM_TIMER => self.on_timer(wp.0),
+            WM_CLOSE => self.begin_exit(),
+            WM_ENDSESSION if wp.0 != 0 => self.begin_exit(),
+            WM_ENDSESSION => {}
+            _ => return None,
         }
-        WM_CLOSE => {
-            app.begin_exit();
-            LRESULT(0)
-        }
-        WM_ENDSESSION => {
-            if wp.0 != 0 {
-                app.begin_exit();
+        Some(LRESULT(0))
+    }
+
+    fn on_timer(&mut self, timer: usize) {
+        let stop = || {
+            // SAFETY: A timer of our own window that has done its work.
+            let _ = unsafe { KillTimer(Some(self.hwnd), timer) };
+        };
+        match timer {
+            TIMER_EVAL => {
+                stop();
+                EVAL_SCHEDULED.store(false, Ordering::Release);
+                self.eval();
             }
-            LRESULT(0)
-        }
-        _ => {
-            drop(app);
-            // SAFETY: Forwarding unhandled messages to the default window procedure.
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            TIMER_NEXT_CHECK => {
+                stop();
+                self.eval();
+            }
+            TIMER_REATTACH => self.try_reattach(),
+            TIMER_TRAY => self.add_tray_icon(),
+            TIMER_DISPLAY => {
+                stop();
+                self.start_reattach(true);
+            }
+            TIMER_WALLPAPER_CHECK => {
+                stop();
+                self.verify_icon_layer();
+            }
+            TIMER_UPDATE => self.check_update(),
+            _ => {}
         }
     }
 }
@@ -1145,21 +1388,21 @@ pub fn run() -> Result<()> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr);
     }
     // Register display power notifications outside any RefCell borrow so an immediate
-    // WM_POWERBROADCAST can update `display_off` without re-entrancy conflict.
-    // SAFETY: Registering display power on/off notifications for our live top-level window.
-    let power_notify = unsafe {
-        RegisterPowerSettingNotification(
-            HANDLE(hwnd.0),
-            &GUID_SESSION_DISPLAY_STATUS,
-            DEVICE_NOTIFY_WINDOW_HANDLE,
-        )
+    // WM_POWERBROADCAST can be answered without re-entrancy conflict.
+    let register = |what: &windows_core::GUID| {
+        // SAFETY: Registering power notifications for our live top-level window.
+        unsafe {
+            RegisterPowerSettingNotification(HANDLE(hwnd.0), what, DEVICE_NOTIFY_WINDOW_HANDLE)
+        }
         .ok()
     };
+    let power_notify = POWER.iter().filter_map(register).collect();
     {
         let mut guard = app.borrow_mut();
         guard.power_notify = power_notify;
         guard.start();
     }
+    post_later(hwnd);
 
     let mut msg = MSG::default();
     // SAFETY: Standard Win32 message loop; exits when PostQuitMessage(0) is called.
@@ -1216,6 +1459,39 @@ mod tests {
         assert!(!is_missing_hresult(E_FAIL.0));
         assert!(!is_missing_hresult(E_ACCESSDENIED.0));
         assert!(!is_missing_hresult(0x887A_0005_u32 as i32)); // DXGI_ERROR_DEVICE_REMOVED
+    }
+
+    #[test]
+    fn a_full_screen_app_stops_all_displays_or_only_its_own() {
+        let displays = [Rect::new(0, 0, 1920, 1080), Rect::new(-1920, 0, 0, 1200)];
+        let window = |rect, maximized| TopWindow {
+            class: "Game".into(),
+            rect,
+            opacity: desktop::Opacity::Solid,
+            minimized: false,
+            cloaked: false,
+            maximized,
+            captioned: maximized,
+            click_through: false,
+            ours: false,
+        };
+        let game = window(displays[1], false);
+        assert_eq!(full_screens(Some(&game), &displays, false), [true; 2]);
+        assert_eq!(full_screens(Some(&game), &displays, true), [false, true]);
+        let work = window(displays[1], true);
+        assert_eq!(full_screens(Some(&work), &displays, false), [false; 2]);
+        assert_eq!(full_screens(None, &displays, true), [false; 2]);
+    }
+
+    #[test]
+    fn stops_for_the_battery_as_the_person_chose() {
+        let all = |rule| {
+            let states = [(false, false), (true, false), (true, true), (false, true)];
+            states.map(|(on_battery, saver)| stops_for_battery(rule, on_battery, saver))
+        };
+        assert_eq!(all(Battery::Run), [false; 4]);
+        assert_eq!(all(Battery::Saver), [false, false, true, true]);
+        assert_eq!(all(Battery::Stop), [false, true, true, true]);
     }
 
     #[test]

@@ -385,7 +385,7 @@ impl Show {
 
     /// Waits for the next picture or the next order. True when it is time to draw.
     fn wait(&mut self, bell: HANDLE) -> bool {
-        if !self.playing && !self.once {
+        if !self.playing && !self.once && self.shown {
             // SAFETY: The event is open as long as the process.
             unsafe { WaitForSingleObject(bell, INFINITE) };
             return false;
@@ -423,7 +423,10 @@ impl Show {
         match what {
             "play" => {
                 self.playing = v == true;
-                self.scene.play(self.playing);
+                // The first picture comes even when it is paused, also from the videos inside.
+                if self.shown {
+                    self.scene.play(self.playing);
+                }
                 self.last = Instant::now();
                 self.next = self.last;
             }
@@ -445,10 +448,6 @@ impl Show {
                     say("fixed", json!(true));
                 }
                 self.once = true;
-            }
-            "picture" => {
-                let done = self.snapshot(v).unwrap_or_default();
-                say("picture", json!([done.0, done.1]));
             }
             _ => {}
         }
@@ -511,18 +510,6 @@ impl Show {
         Ok(())
     }
 
-    /// Writes the picture of this moment where the parent wants it, and gives its size.
-    fn snapshot(&mut self, v: &Value) -> Result<(u32, u32)> {
-        let room = given(&v[0]).ok_or(ERROR_INVALID_DATA)?;
-        let room = Shared::open(room, v[1].as_u64().unwrap_or(0) as usize, true)?;
-        let px = self.scene.snapshot()?;
-        if px.len() / 4 > room.numbers().len() {
-            return Err(ERROR_INVALID_DATA.into());
-        }
-        write(room.numbers(), &px);
-        Ok(self.scene.view.size)
-    }
-
     fn draw(&mut self) -> Result<()> {
         let now = Instant::now();
         let step = if self.playing {
@@ -564,6 +551,9 @@ impl Show {
         }
         if ready && !self.shown {
             self.shown = true;
+            if !self.playing {
+                self.scene.play(false);
+            }
             say("shown", json!(true));
         }
         let mut smaller = None;

@@ -10,7 +10,7 @@ use super::plan::{Plan, fresh};
 use super::shader::Program;
 use super::tex::Picture;
 use super::text::{Align, Text};
-use crate::player::cover_crop;
+use crate::look::cover_crop;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -190,11 +190,6 @@ impl Studio {
     pub fn empty(&self) {
         self.pool.borrow_mut().clear();
         self.memory.borrow_mut().clear();
-    }
-
-    /// Forgets all shaders, because their files changed.
-    pub fn forget_programs(&self) {
-        self.programs.borrow_mut().clear();
     }
 
     pub fn forget_layer(&self, id: i64) {

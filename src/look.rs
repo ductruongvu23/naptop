@@ -122,6 +122,27 @@ impl Fit {
     }
 }
 
+/// The part of a video or picture that is left when it covers the whole screen: left, top, right and
+/// bottom, from 0 to 1.
+pub fn cover_crop(video: (u32, u32), screen: (u32, u32)) -> [f32; 4] {
+    if video.0 == 0 || video.1 == 0 || screen.0 == 0 || screen.1 == 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let (lhs, rhs) = (
+        u64::from(video.0) * u64::from(screen.1),
+        u64::from(screen.0) * u64::from(video.1),
+    );
+    if lhs == rhs {
+        [0.0, 0.0, 1.0, 1.0]
+    } else if lhs > rhs {
+        let m = (1.0 - rhs as f64 / lhs as f64) * 0.5;
+        [m as f32, 0.0, (1.0 - m) as f32, 1.0]
+    } else {
+        let m = (1.0 - lhs as f64 / rhs as f64) * 0.5;
+        [0.0, m as f32, 1.0, (1.0 - m) as f32]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Battery {
     Run,
@@ -212,6 +233,33 @@ impl Adjust {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_shape_is_not_cropped() {
+        assert_eq!(cover_crop((1920, 1080), (1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn wide_video_loses_equal_left_and_right() {
+        let [l, t, r, b] = cover_crop((1920, 1080), (1920, 1200));
+        assert!((l - 0.05).abs() < 1e-6 && (r - 0.95).abs() < 1e-6 && t == 0.0 && b == 1.0);
+    }
+
+    #[test]
+    fn portrait_video_loses_equal_top_and_bottom() {
+        let [l, t, r, b] = cover_crop((1080, 1920), (1920, 1080));
+        assert!(
+            (t - 0.341_796_88).abs() < 1e-6
+                && (b - 0.658_203_1).abs() < 1e-6
+                && l == 0.0
+                && r == 1.0
+        );
+    }
+
+    #[test]
+    fn unknown_size_is_shown_whole() {
+        assert_eq!(cover_crop((0, 0), (1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
+    }
 
     #[test]
     fn levels_match_the_table() {

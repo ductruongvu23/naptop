@@ -876,17 +876,6 @@ impl Scene {
         self.again();
     }
 
-    /// The last picture once more, blue first.
-    pub fn snapshot(&mut self) -> Result<Vec<u8>> {
-        let (w, h) = self.view.size;
-        let to = Rc::new(self.gpu.target(w, h, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?);
-        self.plan().renew(&to.view);
-        self.again();
-        self.paint(&to)?;
-        self.screen = None;
-        self.gpu.read(&to.texture)
-    }
-
     /// Lets everything that moves by itself go on or stand still.
     pub fn play(&self, on: bool) {
         for p in self.pictures.borrow().values().flatten() {

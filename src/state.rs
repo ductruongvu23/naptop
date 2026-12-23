@@ -151,6 +151,13 @@ impl Machine {
         }
     }
 
+    /// The picture that is left from before the rest is out of date.
+    pub fn renew(&mut self) {
+        if matches!(self.phase, Phase::Resting) {
+            self.phase = Phase::Waiting;
+        }
+    }
+
     pub fn update(&mut self, reasons: Reasons, now: Instant) -> Action {
         let hidden = reasons.any();
         match self.phase {
@@ -320,6 +327,28 @@ mod tests {
         assert_eq!(m.update(locked, t + secs(10)), Action::Close);
         assert_eq!((m.next_check(), m.status(false)), (None, Status::Resting));
         assert_eq!(m.update(Reasons::default(), t + secs(60)), Action::Open);
+    }
+
+    #[test]
+    fn new_settings_are_shown_even_while_the_person_keeps_it_paused() {
+        let t = Instant::now();
+        let paused = Reasons {
+            user_paused: true,
+            ..Default::default()
+        };
+        let mut m = playing();
+        m.renew();
+        assert_eq!(m.update(Reasons::default(), t), Action::Nothing);
+        m.update(paused, t);
+        assert_eq!(m.update(paused, t + secs(10)), Action::Close);
+        m.renew();
+        let covered = Reasons {
+            covered: true,
+            ..paused
+        };
+        assert_eq!(m.update(covered, t + secs(11)), Action::Nothing);
+        assert_eq!(m.update(paused, t + secs(12)), Action::Open);
+        assert_eq!(m.update(paused, t + secs(12)), Action::Pause);
     }
 
     #[test]

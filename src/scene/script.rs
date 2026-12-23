@@ -16,7 +16,6 @@ const PATIENCE: Duration = Duration::from_secs(1);
 
 pub struct Script {
     context: Context,
-    runtime: Runtime,
     until: Rc<Cell<Instant>>,
 }
 
@@ -51,7 +50,6 @@ impl Script {
         runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > limit.get())));
         let script = Script {
             context: Context::full(&runtime).map_err(broken)?,
-            runtime,
             until,
         };
         script.run(prelude, "prelude.js")?;
@@ -116,8 +114,10 @@ impl Script {
     }
 
     /// Bytes that all scripts use together.
+    #[cfg(test)]
     pub fn memory(&self) -> usize {
-        self.runtime.memory_usage().malloc_size.max(0) as usize
+        let usage = self.context.runtime().memory_usage();
+        usage.malloc_size.max(0) as usize
     }
 }
 

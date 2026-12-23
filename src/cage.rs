@@ -23,7 +23,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS,
@@ -157,7 +157,7 @@ struct Inner {
     to: Mutex<File>,
     /// Files outside of the wallpaper's folders that the person picked for it.
     picks: Mutex<HashSet<String>>,
-    /// Naptop made the folder of the wallpaper itself.
+    /// The wallpaper lies in Naptop's own folder.
     at_home: bool,
     /// Nobody wants to hear from it any more.
     over: AtomicBool,
@@ -167,8 +167,6 @@ struct Inner {
     heard: AtomicU32,
     /// How many seconds it has played.
     at: AtomicU64,
-    /// The size of the picture that `snapshot` waits for.
-    taken: (Mutex<Option<(u32, u32)>>, Condvar),
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -413,11 +411,6 @@ fn open(name: &str, own: &Ask, picks: &HashSet<String>) -> Option<File> {
     own(name)
 }
 
-/// Naptop writes the wallpapers in this folder itself, or has looked through them.
-fn is_at_home(folder: &Path) -> bool {
-    library::data().is_some_and(|d| folder.starts_with(d.join("Wallpapers")))
-}
-
 impl Inner {
     /// Writes one line. There is always room for it, or else something is wrong with the other side.
     fn say(&self, what: &str, v: Value) {
@@ -473,11 +466,6 @@ impl Inner {
             "alive" => {
                 let at = v.as_f64().filter(|x| x.is_finite() && *x >= 0.);
                 return self.at.store(at.unwrap_or(0.).to_bits(), Relaxed);
-            }
-            "picture" => {
-                let side = |i: usize| v[i].as_u64().and_then(|x| u32::try_from(x).ok());
-                *lock(&self.taken.0) = Some((side(0).unwrap_or(0), side(1).unwrap_or(0)));
-                return self.taken.1.notify_all();
             }
             "shown" => {
                 self.shown.store(true, Relaxed);
@@ -632,13 +620,12 @@ impl Cage {
             process,
             to: Mutex::new(to.into()),
             picks: Mutex::default(),
-            at_home: is_at_home(&source.dir),
+            at_home: library::is_own(&source.dir),
             over: AtomicBool::new(false),
             playing: AtomicBool::new(true),
             shown: AtomicBool::new(false),
             heard: AtomicU32::new(0),
             at: AtomicU64::new(order.at.to_bits()),
-            taken: Default::default(),
         });
         inner.allow_order(order);
         let mut folders = vec![source.own.clone(), source.dir.clone()];
@@ -710,12 +697,9 @@ impl Cage {
         f64::from_bits(self.inner.at.load(Relaxed))
     }
 
-    /// The last picture. With `Canvas::Memory` only when there is a new one since the last call,
-    /// otherwise this waits a moment for it.
+    /// The last picture, when there is a new one since the last call. Only for `Canvas::Memory`.
     pub fn picture(&self) -> Option<Picture> {
-        let Some((memory, seen)) = &self.pictures else {
-            return self.snapshot();
-        };
+        let (memory, seen) = self.pictures.as_ref()?;
         let all = memory.numbers();
         let last = all[0].load(Acquire);
         if last == seen.replace(last) {
@@ -723,23 +707,11 @@ impl Cage {
         }
         let count = self.size.0 as usize * self.size.1 as usize;
         let from = PICTURES + (last as usize - 1) % 2 * count;
-        Some(picture(self.size, &all[from..from + count]))
-    }
-
-    fn snapshot(&self) -> Option<Picture> {
-        let room = self.size.0 as usize * self.size.1 as usize;
-        let memory = Shared::new(room).ok()?;
-        let rights = Some(FILE_MAP_WRITE.0);
-        let there = give(&self.inner.process, raw(&memory.handle), rights).ok()?;
-        let (taken, done) = &self.inner.taken;
-        let mut size = lock(taken);
-        *size = None;
-        self.inner.say("picture", json!([there, room]));
-        let wait = done.wait_timeout_while(size, Duration::from_secs(1), |s| s.is_none());
-        let size = (*wait.ok()?.0)?;
-        let count = (size.0 as usize).checked_mul(size.1 as usize)?;
-        let all = memory.numbers().get(..count)?;
-        (count > 0).then(|| picture(size, all))
+        let pixels = all[from..from + count].iter();
+        Some(Picture {
+            size: self.size,
+            bgra: pixels.flat_map(|p| p.load(Relaxed).to_le_bytes()).collect(),
+        })
     }
 }
 
@@ -747,14 +719,6 @@ impl Drop for Cage {
     fn drop(&mut self) {
         self.inner.over.store(true, Relaxed);
         self.inner.end();
-    }
-}
-
-fn picture(size: (u32, u32), from: &[AtomicU32]) -> Picture {
-    let bytes = from.iter().flat_map(|p| p.load(Relaxed).to_le_bytes());
-    Picture {
-        size,
-        bgra: bytes.collect(),
     }
 }
 
@@ -1206,10 +1170,6 @@ mod tests {
             ] {
                 assert_eq!(window.at(x, y), wanted, "{size} {smooth} {fps}: {x} {y}");
             }
-            let last = cage.picture().unwrap();
-            assert_eq!(last.size, (640 * size / 100, 400 * size / 100));
-            assert_eq!(last.bgra[..4], [0, 0, 255, 255]);
-            assert_eq!(last.bgra[last.bgra.len() - 4..], [255, 0, 0, 255]);
         }
         assert!(
             news.try_iter()

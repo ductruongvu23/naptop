@@ -2,7 +2,12 @@
 
 use crate::coverage::Rect;
 use std::mem::size_of;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, LUID, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -11,11 +16,12 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
-    GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LWA_ALPHA, MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG,
+    SMTO_NORMAL, SendMessageTimeoutW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -26,6 +32,10 @@ pub struct Monitor {
     pub work: Rect,
     pub primary: bool,
     pub handle: HMONITOR,
+    /// How often it refreshes in a second, 0 when Windows does not say.
+    pub refresh: u32,
+    /// The graphics card that it hangs on.
+    pub card: Option<LUID>,
 }
 
 fn order(monitors: &mut [Monitor]) {
@@ -60,14 +70,56 @@ fn device_id(sz_device: &[u16; 32]) -> String {
     utf16_z(sz_device)
 }
 
+/// Refresh rate and graphics card of each display, by the name that Windows gives it.
+fn outputs() -> Vec<([u16; 32], u32, LUID)> {
+    let (mut paths, mut modes, mut path_count, mut mode_count) = (vec![], vec![], 0, 0);
+    // SAFETY: Windows gets the room of both lists, and tells how much of it was used.
+    unsafe {
+        let flags = QDC_ONLY_ACTIVE_PATHS;
+        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count).is_err() {
+            return Vec::new();
+        }
+        paths.resize(path_count as usize, Default::default());
+        modes.resize(mode_count as usize, Default::default());
+        let (p, m) = (paths.as_mut_ptr(), modes.as_mut_ptr());
+        if QueryDisplayConfig(flags, &mut path_count, p, &mut mode_count, m, None).is_err() {
+            return Vec::new();
+        }
+    }
+    paths.truncate(path_count as usize);
+    let one = |p: &windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO| {
+        let card = p.sourceInfo.adapterId;
+        let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: card,
+                id: p.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: The header is the first field and says how large the whole is.
+        let done = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+        let rate = p.targetInfo.refreshRate;
+        let rate = (f64::from(rate.Numerator) / f64::from(rate.Denominator.max(1))).round();
+        (done == 0).then_some((name.viewGdiDeviceName, rate as u32, card))
+    };
+    paths.iter().filter_map(one).collect()
+}
+
+struct Found {
+    outputs: Vec<([u16; 32], u32, LUID)>,
+    monitors: Vec<Monitor>,
+}
+
 unsafe extern "system" fn enum_monitor_proc(
     handle: HMONITOR,
     _hdc: HDC,
     _rect: *mut RECT,
     data: LPARAM,
 ) -> BOOL {
-    // SAFETY: `data` is a valid pointer to `Vec<Monitor>` passed by `monitors()`.
-    let out = unsafe { &mut *(data.0 as *mut Vec<Monitor>) };
+    // SAFETY: `data` is a valid pointer to the `Found` of `monitors()`.
+    let found = unsafe { &mut *(data.0 as *mut Found) };
     let mut info = MONITORINFOEXW {
         monitorInfo: MONITORINFO {
             cbSize: size_of::<MONITORINFOEXW>() as u32,
@@ -81,12 +133,15 @@ unsafe extern "system" fn enum_monitor_proc(
         let r = info.monitorInfo.rcMonitor;
         let w = info.monitorInfo.rcWork;
         let primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
-        out.push(Monitor {
+        let output = found.outputs.iter().find(|o| o.0 == info.szDevice);
+        found.monitors.push(Monitor {
             id: device_id(&info.szDevice),
             rect: Rect::new(r.left, r.top, r.right, r.bottom),
             work: Rect::new(w.left, w.top, w.right, w.bottom),
             primary,
             handle,
+            refresh: output.map_or(0, |o| o.1),
+            card: output.map(|o| o.2),
         });
     }
     BOOL(1)
@@ -105,12 +160,15 @@ pub fn work_area(handle: HMONITOR) -> Option<Rect> {
 }
 
 pub fn monitors() -> Vec<Monitor> {
-    let mut list = Vec::new();
-    let ptr = (&mut list as *mut Vec<Monitor>) as isize;
-    // SAFETY: `enum_monitor_proc` receives a live pointer to `list` for the synchronous duration of `EnumDisplayMonitors`.
+    let mut found = Found {
+        outputs: outputs(),
+        monitors: Vec::new(),
+    };
+    let ptr = (&raw mut found) as isize;
+    // SAFETY: `enum_monitor_proc` receives a live pointer to `found` for the synchronous duration of `EnumDisplayMonitors`.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(enum_monitor_proc), LPARAM(ptr)) };
-    order(&mut list);
-    list
+    order(&mut found.monitors);
+    found.monitors
 }
 
 unsafe extern "system" fn find_defview_worker(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -223,6 +281,17 @@ const SHELL_CLASSES: &[&str] = &[
 
 fn is_shell_surface(class: &str) -> bool {
     class.starts_with("XamlExplorerHostIslandWindow") || SHELL_CLASSES.contains(&class)
+}
+
+/// Whether a click at this place goes to the desktop.
+pub fn is_desktop_at(x: i32, y: i32) -> bool {
+    let mut class = [0; 32];
+    // SAFETY: Both calls take any handle, and the text gets the room that it is told about.
+    let len = unsafe {
+        let root = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        GetClassNameW(root, &mut class) as usize
+    };
+    matches!(utf16_z(&class[..len]).as_str(), "Progman" | "WorkerW")
 }
 
 pub fn hides_wallpaper(w: &TopWindow) -> bool {
@@ -387,6 +456,8 @@ mod tests {
             work: Rect::new(left, 0, left + 1920, 1040),
             primary,
             handle: HMONITOR::default(),
+            refresh: 60,
+            card: None,
         }
     }
 

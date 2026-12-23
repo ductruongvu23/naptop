@@ -309,7 +309,8 @@ fn sha256_digest(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn parse_release(json: &str, newer_than: Option<Version>) -> Result<Option<Release>, Trouble> {
+/// What GitHub says about the newest release. None when that is not newer than this version.
+fn parse_release(json: &str, now: Version) -> Result<Option<Release>, Trouble> {
     let v: Value = serde_json::from_str(json).map_err(|_| Trouble::NoRelease)?;
     if !v.is_object() {
         return Err(Trouble::NoRelease);
@@ -324,9 +325,7 @@ fn parse_release(json: &str, newer_than: Option<Version>) -> Result<Option<Relea
         .as_str()
         .and_then(version)
         .ok_or(Trouble::NoRelease)?;
-    if let Some(now) = newer_than
-        && ver <= now
-    {
+    if ver <= now {
         return Ok(None);
     }
     let page = v["html_url"]
@@ -396,11 +395,6 @@ pub fn current() -> Version {
     version(env!("CARGO_PKG_VERSION")).unwrap_or([0, 0, 0])
 }
 
-/// What GitHub says about the newest release.
-pub fn read(json: &str) -> Result<Release, Trouble> {
-    parse_release(json, None)?.ok_or(Trouble::NoRelease)
-}
-
 /// None when this is the newest.
 pub fn newer() -> Result<Option<Release>, Trouble> {
     newer_from(&Target::https(API_HOST, API_PATH), current())
@@ -427,7 +421,7 @@ fn newer_from(target: &Target<'_>, now: Version) -> Result<Option<Release>, Trou
         body.extend_from_slice(&chunk[..n]);
     }
     let text = String::from_utf8(body).map_err(|_| Trouble::NoRelease)?;
-    parse_release(&text, Some(now))
+    parse_release(&text, now)
 }
 
 /// `tell` hears how many bytes have arrived and answers false to cancel.
@@ -568,6 +562,10 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    fn read(json: &str) -> Result<Release, Trouble> {
+        parse_release(json, [0; 3])?.ok_or(Trouble::NoRelease)
     }
 
     fn sample_release(tag: &str, ver: &str, size: u64, digest: &str) -> Value {

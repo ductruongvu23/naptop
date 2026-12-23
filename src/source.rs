@@ -1470,25 +1470,20 @@ pub fn color(value: &Value) -> [u8; 3] {
     };
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6
-            && let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            )
-        {
-            return [r, g, b];
-        }
-        if hex.len() == 3
-            && let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..1], 16),
-                u8::from_str_radix(&hex[1..2], 16),
-                u8::from_str_radix(&hex[2..3], 16),
-            )
-        {
-            return [r * 17, g * 17, b * 17];
-        }
-        return [255, 255, 255];
+        // A stranger's file can hold anything here, also letters of several bytes.
+        let part = |from: usize, to: usize| {
+            let digits = hex.get(from..to)?;
+            u8::from_str_radix(digits, 16).ok()
+        };
+        let all = match hex.len() {
+            6 => [part(0, 2), part(2, 4), part(4, 6)],
+            3 => [part(0, 1), part(1, 2), part(2, 3)].map(|c| c.map(|c| c * 17)),
+            _ => [None; 3],
+        };
+        return match all {
+            [Some(r), Some(g), Some(b)] => [r, g, b],
+            _ => [255, 255, 255],
+        };
     }
     let mut nums = [0.0f64; 3];
     let mut parts = s.split_whitespace();
@@ -2048,6 +2043,9 @@ mod tests {
         for c in 0..=255u8 {
             let v = color_value(Maker::Engine, [c, c, c]);
             assert_eq!(color(&v), [c, c, c], "{c} -> {v}");
+            for junk in ["#aéaéa", "#ééé", "#", "#12345g"] {
+                assert_eq!(color(&json!(junk)), [255, 255, 255], "{junk}");
+            }
         }
     }
 

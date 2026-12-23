@@ -170,10 +170,6 @@ impl Puppet {
         })
     }
 
-    pub fn moves(&self) -> bool {
-        !self.moves.is_empty()
-    }
-
     /// The points at a moment. `layers` are the movements that the wallpaper turned on, one on top of
     /// the other.
     pub fn pose(&self, layers: &Value, time: f32) -> Vec<Vertex> {
@@ -304,6 +300,6 @@ mod tests {
         for n in (0..bones - 1).step_by(5) {
             assert!(Puppet::read(&b[..n]).is_none(), "{n}");
         }
-        assert!(!Puppet::read(&b[..bones + 60]).unwrap().moves());
+        assert!(Puppet::read(&b[..bones + 60]).unwrap().moves.is_empty());
     }
 }

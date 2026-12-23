@@ -95,6 +95,7 @@ pub enum Card {
     Id(LUID),
     Usual,
     /// Windows draws without a card. Slow, for tests.
+    #[cfg(test)]
     Software,
 }
 
@@ -154,6 +155,7 @@ impl Gpu {
         let (adapter, kind) = match card {
             Card::Id(id) => (adapter(id).ok(), D3D_DRIVER_TYPE_HARDWARE),
             Card::Usual => (None, D3D_DRIVER_TYPE_HARDWARE),
+            #[cfg(test)]
             Card::Software => (None, D3D_DRIVER_TYPE_WARP),
         };
         let kind = if adapter.is_some() {
@@ -653,12 +655,14 @@ impl Gpu {
     }
 
     /// Hands everything so far to the card.
+    #[cfg(test)]
     pub fn flush(&self) {
         // SAFETY: A plain call on a living object.
         unsafe { self.context.Flush() }
     }
 
     /// Bytes on the card that this process uses.
+    #[cfg(test)]
     pub fn memory(&self) -> Result<u64> {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: Fills in a local.

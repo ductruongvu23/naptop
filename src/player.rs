@@ -1,78 +1,211 @@
+//! One display: the two windows behind the icons, and the wallpaper that plays in them.
 #![allow(unsafe_code)]
 
+use crate::cage::{self, Cage, Canvas};
 use crate::desktop::Monitor;
-use crate::video::{
-    CMD_CLOSE, CMD_PAUSE, CMD_PLAY, CMD_STOP, EV_CLOSED, EV_FAILED, EV_SHOWN, Worker,
-};
+use crate::live::{EV_LIVE, EV_SONG, Inbox, Listener, Live, Way};
+use crate::look::{Adjust, Fit, Look};
+use crate::scene::Wants;
+use crate::source::{Kind, Source};
+use crate::still::Still;
+use crate::text::Lang;
+use crate::video::{CMD_CLOSE, CMD_PAUSE, CMD_PLAY, EV_CLOSED, EV_FAILED, EV_SHOWN, Worker, post};
+use crate::web::{self, Web};
 use std::ffi::c_void;
-use std::sync::Once;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_core::{IUnknown, PCWSTR, Result, w};
+use windows_core::{Interface, PCWSTR, Result, w};
 
 pub const WM_PLAYER: u32 = WM_APP + 1;
 pub(crate) const WM_WALLPAPER_DESTROYED: u32 = WM_APP + 5;
 
+/// The code in a message that says that a wallpaper left a note, next to those of `video.rs`.
+const EV_NOTE: u32 = 4;
+/// Read and write, for DCompositionCreateSurfaceHandle.
+const ALL_RIGHTS: u32 = 3;
+
 // Unique across all Player instances so a shared notify HWND can fan out WM_PLAYER safely.
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 
+fn next_token() -> usize {
+    NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A wallpaper, and how a display shows it.
+#[derive(Clone)]
+pub struct Show {
+    pub source: Source,
+    pub adjust: Adjust,
+    pub look: Look,
+    pub lang: Lang,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Nothing,
+    Change,
+    Reopen,
+}
+
+/// What it takes to get from one to the other.
+pub fn step(old: &Show, new: &Show) -> Step {
+    let (a, b) = (&old.adjust, &new.adjust);
+    let (from, to) = (&old.source, &new.source);
+    let other = (&from.path, from.kind, from.maker) != (&to.path, to.kind, to.maker);
+    let (reopen, change) = match to.kind {
+        Kind::Video => (a.fit != b.fit, false),
+        Kind::Scene => (
+            a.back != b.back || old.lang != new.lang,
+            a.fit != b.fit || a.set != b.set || old.look != new.look,
+        ),
+        Kind::Web => (
+            (&a.back, a.net, old.look.fps, old.look.size)
+                != (&b.back, b.net, new.look.fps, new.look.size)
+                || (b.back.is_some() && a.fit != b.fit),
+            a.set != b.set,
+        ),
+    };
+    match (other || reopen, change) {
+        (true, _) => Step::Reopen,
+        (_, true) => Step::Change,
+        _ => Step::Nothing,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signal {
     Shown,
     Failed(i32),
+    /// Something is wrong in the code of the wallpaper, or None when it was put right.
+    Trouble(Option<String>),
 }
 
-pub fn cover_crop(video: (u32, u32), screen: (u32, u32)) -> [f32; 4] {
-    if video.0 == 0 || video.1 == 0 || screen.0 == 0 || screen.1 == 0 {
-        return [0.0, 0.0, 1.0, 1.0];
-    }
-    let (lhs, rhs) = (
-        u64::from(video.0) * u64::from(screen.1),
-        u64::from(screen.0) * u64::from(video.1),
-    );
-    if lhs == rhs {
-        [0.0, 0.0, 1.0, 1.0]
-    } else if lhs > rhs {
-        let m = (1.0 - rhs as f64 / lhs as f64) * 0.5;
-        [m as f32, 0.0, (1.0 - m) as f32, 1.0]
-    } else {
-        let m = (1.0 - lhs as f64 / rhs as f64) * 0.5;
-        [0.0, m as f32, 1.0, (1.0 - m) as f32]
-    }
+/// What all displays share.
+pub struct Helpers {
+    pub web: Web,
+    pub live: Live,
+}
+
+enum Note {
+    Scene(cage::News),
+    Web(web::News),
+    /// What a page looks like, before it sleeps. None when it does not answer.
+    Picture(Option<Vec<u8>>),
+}
+
+/// Filled by any thread, emptied after a message.
+type Notes = Arc<Mutex<Vec<Note>>>;
+
+fn lock(notes: &Notes) -> MutexGuard<'_, Vec<Note>> {
+    notes.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn leave(notes: &Notes, notify: usize, token: usize, note: Note) {
+    lock(notes).push(note);
+    post(notify, token, EV_NOTE, 0);
+}
+
+/// A wallpaper that plays, or is about to.
+struct Act {
+    token: usize,
+    show: Show,
+    /// Goes onto the screen with the first picture.
+    visual: IDCompositionVisual2,
+    shown: bool,
+    wants: Wants,
+    notes: Notes,
+    what: What,
+}
+
+enum What {
+    Video(Worker),
+    Scene(Cage, OwnedHandle),
+    Web(Sheet),
+}
+
+/// A web page. It turns black when it is paused, so a picture of it has to be there before.
+struct Sheet {
+    page: web::Page,
+    inbox: Arc<Inbox>,
+    /// The video behind it.
+    back: Option<Back>,
+    state: State,
+    /// It draws. Otherwise it was only just asked to.
+    awake: bool,
+    /// The answer to the question what it looks like.
+    picture: Option<Option<Vec<u8>>>,
+    /// Something changed since that question.
+    stale: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Awake,
+    FallingAsleep,
+    Asleep,
+    WakingUp,
+}
+
+struct Back {
+    file: String,
+    visual: IDCompositionVisual2,
+    worker: Option<Worker>,
+    shown: bool,
+    at: f64,
+    last: Option<Still>,
+}
+
+/// The last picture of something that no longer plays.
+struct Old {
+    token: usize,
+    visual: IDCompositionVisual2,
+    /// It would turn black without them.
+    _page: Option<web::Page>,
+    _surface: Option<OwnedHandle>,
 }
 
 pub struct Player {
     hwnd: HWND,
     backdrop: HWND,
     backdrop_after: HWND,
-    backdrop_bmp: Option<HBITMAP>,
+    /// What the backdrop shows. It covers everything else.
+    still: Option<Still>,
     notify: HWND,
-    monitor_handle: HMONITOR,
-    screen_size: (u32, u32),
+    monitor: Monitor,
+    helpers: Rc<Helpers>,
     dcomp: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     root: IDCompositionVisual2,
-    current_surface: Option<IUnknown>,
-    visual_token: usize,
-    active: Option<Worker>,
+    act: Option<Act>,
+    /// On the screen until `act` has its first picture, or while it rests.
+    old: Option<Old>,
+    /// Videos that still have to hand over their last picture.
     closing: Vec<Worker>,
     paused: bool,
+    /// `act` ends as soon as its picture can stay without it.
+    resting: bool,
     last_position: f64,
+    /// A video that could not be played behind a page.
+    bad_back: Option<String>,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        if let Some(w) = self.active.take() {
-            w.send(CMD_STOP);
+        if let Some(act) = self.act.take() {
+            self.helpers.live.leave(act.token);
         }
-        for w in self.closing.drain(..) {
-            w.send(CMD_STOP);
-        }
-        self.current_surface = None;
+        // A page needs its window until it is closed.
+        self.old = None;
+        self.closing.clear();
         self.clear_backdrop();
         // SAFETY: Clearing GWLP_USERDATA marks this destroy as intentional so WM_NCDESTROY does not trigger reattach.
         // Explorer may have already destroyed these child windows when restarting; IsWindow guards both calls.
@@ -232,7 +365,8 @@ fn create_child(
     hi: HINSTANCE,
 ) -> Result<HWND> {
     let v = if vis { WS_VISIBLE } else { WINDOW_STYLE(0) };
-    let style = WS_CHILD | WS_CLIPSIBLINGS | v;
+    // Disabled, or a click on a web page takes the keyboard from the desktop's icons.
+    let style = WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED | v;
     if let Ok(h) = make_win(ex, cls, style, b, Some(parent), hi)
         && !h.is_invalid()
     {
@@ -316,7 +450,12 @@ fn create_windows(layer: HWND, mon: &Monitor) -> Result<(HWND, HWND, HWND)> {
 }
 
 impl Player {
-    pub fn new(layer: HWND, monitor: &Monitor, notify: HWND) -> Result<Player> {
+    pub fn new(
+        layer: HWND,
+        monitor: &Monitor,
+        notify: HWND,
+        helpers: &Rc<Helpers>,
+    ) -> Result<Player> {
         let (hwnd, backdrop, backdrop_after) = create_windows(layer, monitor)?;
         // SAFETY: Recording notify HWND on our wallpaper window so external destruction posts WM_WALLPAPER_DESTROYED.
         unsafe {
@@ -335,19 +474,20 @@ impl Player {
             hwnd,
             backdrop,
             backdrop_after,
-            backdrop_bmp: None,
+            still: None,
             notify,
-            monitor_handle: monitor.handle,
-            screen_size: monitor.rect.size(),
+            monitor: monitor.clone(),
+            helpers: Rc::clone(helpers),
             dcomp,
             _target,
             root,
-            current_surface: None,
-            visual_token: 0,
-            active: None,
+            act: None,
+            old: None,
             closing: Vec::new(),
             paused: false,
+            resting: false,
             last_position: 0.0,
+            bad_back: None,
         })
     }
 
@@ -355,134 +495,684 @@ impl Player {
         self.hwnd
     }
 
-    fn set_backdrop(&mut self, bmp: HBITMAP) {
-        let old = self.backdrop_bmp.replace(bmp);
+    fn set_backdrop(&mut self, still: Still) {
         // SAFETY: Showing the backdrop DIB at the Z-order given by `backdrop_after`.
         unsafe {
-            SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, bmp.0 as isize);
+            SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, still.handle().0 as isize);
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
             let _ = SetWindowPos(self.backdrop, Some(self.backdrop_after), 0, 0, 0, 0, flags);
             let _ = InvalidateRect(Some(self.backdrop), None, false);
             let _ = UpdateWindow(self.backdrop);
-            if let Some(o) = old {
-                let _ = DeleteObject(HGDIOBJ(o.0));
-            }
+            // Only waits, for one picture of the display. What lies below may go after that.
+            let _ = DwmFlush();
+        }
+        self.still = Some(still);
+    }
+
+    /// Waits, for two pictures of the display, until what was committed is on it.
+    fn wait_for_screen(&self) {
+        // SAFETY: Our own device. Both calls only wait.
+        unsafe {
+            let _ = self.dcomp.WaitForCommitCompletion();
+            let _ = DwmFlush();
         }
     }
 
     fn clear_backdrop(&mut self) {
-        if let Some(old) = self.backdrop_bmp.take() {
-            // SAFETY: Hiding the backdrop if still alive and clearing GWLP_USERDATA before deleting the bitmap.
-            unsafe {
-                if IsWindow(Some(self.backdrop)).as_bool() {
-                    let _ = ShowWindow(self.backdrop, SW_HIDE);
-                    SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, 0);
-                }
-                let _ = DeleteObject(HGDIOBJ(old.0));
+        if self.still.is_none() {
+            return;
+        }
+        self.wait_for_screen();
+        // SAFETY: Hiding the backdrop if still alive and clearing GWLP_USERDATA before the bitmap goes.
+        unsafe {
+            if IsWindow(Some(self.backdrop)).as_bool() {
+                let _ = ShowWindow(self.backdrop, SW_HIDE);
+                SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, 0);
             }
+        }
+        self.still = None;
+    }
+
+    /// Plays from this second on. What is on the screen stays until the first picture is there.
+    pub fn open(&mut self, show: &Show, at: f64) -> Result<()> {
+        self.retire();
+        (self.paused, self.resting) = (false, false);
+        self.last_position = at.max(0.0);
+        let at = self.last_position;
+
+        let token = next_token();
+        let notes = Notes::default();
+        let visual = self.visual()?;
+        let what = match show.source.kind {
+            Kind::Video => {
+                let file = show.source.main_file().to_string_lossy().into_owned();
+                What::Video(self.worker(token, file, show.adjust.fit, at)?)
+            }
+            Kind::Scene => {
+                // SAFETY: The new handle gets its owner at once, and `visual` is ours.
+                let surface = unsafe {
+                    let new = DCompositionCreateSurfaceHandle(ALL_RIGHTS, None)?;
+                    let surface = OwnedHandle::from_raw_handle(new.0);
+                    visual.SetContent(&self.dcomp.CreateSurfaceFromHandle(new)?)?;
+                    surface
+                };
+                let canvas = Canvas::Surface(HANDLE(surface.as_raw_handle()));
+                let (to, notify) = (Arc::clone(&notes), self.notify.0 as usize);
+                let tell = move |news| leave(&to, notify, token, Note::Scene(news));
+                What::Scene(Cage::start(&self.order(show, at), canvas, tell)?, surface)
+            }
+            Kind::Web => What::Web(self.sheet(show, at, token, &notes, &visual)?),
+        };
+        self.act = Some(Act {
+            token,
+            show: show.clone(),
+            visual,
+            shown: false,
+            wants: Wants {
+                mouse: matches!(what, What::Web(_)),
+                ..Default::default()
+            },
+            notes,
+            what,
+        });
+        Ok(())
+    }
+
+    fn visual(&self) -> Result<IDCompositionVisual2> {
+        // SAFETY: Our own device.
+        unsafe { self.dcomp.CreateVisual() }
+    }
+
+    fn worker(&self, token: usize, file: String, fit: Fit, at: f64) -> Result<Worker> {
+        let (handle, size) = (self.monitor.handle, self.monitor.rect.size());
+        Worker::spawn(token, self.notify, handle, size, file, fit, at)
+    }
+
+    /// The video that the person put behind a wallpaper, if it is still there.
+    /// shortcut: waits for a network drive that does not answer, ask on another thread when it matters
+    fn back(&self, show: &Show) -> Option<String> {
+        let file = show.adjust.back.clone();
+        file.filter(|f| self.bad_back.as_ref() != Some(f) && Path::new(f).is_file())
+    }
+
+    fn order(&self, show: &Show, at: f64) -> cage::Order {
+        cage::Order {
+            source: show.source.clone(),
+            adjust: Adjust {
+                back: self.back(show),
+                ..show.adjust.clone()
+            },
+            look: show.look,
+            size: self.monitor.rect.size(),
+            refresh: self.monitor.refresh,
+            at,
+            card: self.monitor.card,
+            lang: show.lang,
         }
     }
 
-    pub fn open(&mut self, path: &str, at: f64) -> Result<()> {
-        if let Some(old) = self.active.take() {
-            old.send(CMD_STOP);
+    fn sheet(
+        &self,
+        show: &Show,
+        at: f64,
+        token: usize,
+        notes: &Notes,
+        visual: &IDCompositionVisual2,
+    ) -> Result<Sheet> {
+        let back = match self.back(show) {
+            Some(file) => Some(Back {
+                visual: self.visual()?,
+                worker: Some(self.worker(next_token(), file.clone(), show.adjust.fit, at)?),
+                file,
+                shown: false,
+                at,
+                last: None,
+            }),
+            None => None,
+        };
+        let front = self.visual()?;
+        // SAFETY: All of them are our own. Next to nothing, "above" means below everything else.
+        unsafe {
+            visual.AddVisual(&front, true, None)?;
+            if let Some(b) = &back {
+                visual.AddVisual(&b.visual, true, None)?;
+            }
         }
-        self.paused = false;
-        self.last_position = at.max(0.0);
-        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-        self.active = Some(Worker::spawn(
-            token,
-            self.notify,
-            self.monitor_handle,
-            self.screen_size,
-            path.to_owned(),
-            self.last_position,
-            self.paused,
-        )?);
+        let order = web::Order {
+            source: show.source.clone(),
+            adjust: show.adjust.clone(),
+            fps: show.look.rate(self.monitor.refresh),
+            size: self.monitor.rect.size(),
+            percent: show.look.size,
+            over_video: back.is_some(),
+        };
+        let (to, notify) = (Arc::clone(notes), self.notify.0 as usize);
+        let tell = Box::new(move |news| leave(&to, notify, token, Note::Web(news)));
+        let page = self
+            .helpers
+            .web
+            .open(order, self.hwnd, &front.cast()?, tell);
+        Ok(Sheet {
+            page,
+            inbox: Arc::default(),
+            back,
+            state: State::Awake,
+            awake: false,
+            picture: None,
+            stale: false,
+        })
+    }
+
+    /// Other settings for the wallpaper that is open. Nothing happens while it rests.
+    pub fn change(&mut self, show: &Show) -> Result<()> {
+        let Some(act) = self.act.as_ref().filter(|_| self.plays()) else {
+            return Ok(());
+        };
+        match step(&act.show, show) {
+            Step::Nothing => {}
+            Step::Reopen => {
+                let (at, paused) = (self.position(), self.paused);
+                self.open(show, at)?;
+                if paused {
+                    self.pause();
+                }
+                return Ok(());
+            }
+            Step::Change => {
+                let order = self.order(show, 0.0);
+                match &mut self.act {
+                    Some(Act {
+                        what: What::Scene(cage, _),
+                        ..
+                    }) => cage.change(&order),
+                    Some(Act {
+                        what: What::Web(sheet),
+                        ..
+                    }) => {
+                        // It has to draw for that. `settle` puts it to sleep again.
+                        sheet.stale = sheet.state == State::FallingAsleep;
+                        if sheet.state == State::Asleep {
+                            self.wake_up();
+                        }
+                        if let Some(What::Web(sheet)) = self.act.as_ref().map(|a| &a.what) {
+                            sheet.page.set(&show.adjust);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(act) = &mut self.act {
+            act.show = show.clone();
+        }
+        self.listen();
         Ok(())
+    }
+
+    /// Shows this `naptop.json` instead of the one on the disk.
+    pub fn design(&self, naptop_json: &str) {
+        if let Some(What::Scene(cage, _)) = self.act.as_ref().map(|a| &a.what) {
+            cage.design(naptop_json);
+        }
     }
 
     pub fn play(&mut self) {
         self.paused = false;
-        if let Some(w) = &self.active {
-            w.send(CMD_PLAY);
+        match self.act.as_ref().map(|a| &a.what) {
+            Some(What::Video(worker)) => worker.send(CMD_PLAY),
+            Some(What::Scene(cage, _)) => cage.play(true),
+            _ => {}
         }
+        self.listen();
+        self.settle();
     }
 
+    /// The picture stands still. A wallpaper without one yet gets its first one.
     pub fn pause(&mut self) {
-        self.paused = true;
         self.last_position = self.position();
-        if let Some(w) = &self.active {
-            w.send(CMD_PAUSE);
+        self.paused = true;
+        match self.act.as_ref().map(|a| &a.what) {
+            Some(What::Video(worker)) => worker.send(CMD_PAUSE),
+            Some(What::Scene(cage, _)) => cage.play(false),
+            _ => {}
         }
+        self.listen();
+        self.settle();
     }
 
+    /// Ends everything but the picture.
     pub fn close(&mut self) {
         self.last_position = self.position();
-        if let Some(w) = self.active.take() {
-            w.send(CMD_CLOSE);
-            self.closing.push(w);
+        (self.paused, self.resting) = (true, true);
+        let Some(act) = &self.act else { return };
+        if !act.shown {
+            return; // `ready` comes back here.
         }
+        match &act.what {
+            What::Video(_) => {
+                let token = act.token;
+                if let Some(Act {
+                    visual,
+                    what: What::Video(worker),
+                    ..
+                }) = self.act.take()
+                {
+                    worker.send(CMD_CLOSE);
+                    self.closing.push(worker);
+                    self.old = Some(Old {
+                        token,
+                        visual,
+                        _page: None,
+                        _surface: None,
+                    });
+                }
+            }
+            // The surface keeps the last picture.
+            // shortcut: a reset of the graphics card loses it, copy it as videos do when that happens
+            What::Scene(..) => self.retire(),
+            What::Web(_) => self.settle(),
+        }
+    }
+
+    /// Something is open and does not rest.
+    pub fn plays(&self) -> bool {
+        self.act.is_some() && !self.resting
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     pub fn position(&self) -> f64 {
-        self.active
-            .as_ref()
-            .map(Worker::position)
-            .filter(|p| p.is_finite() && *p >= 0.0)
-            .unwrap_or(self.last_position)
+        let at = match self.act.as_ref().map(|a| &a.what) {
+            Some(What::Video(worker)) => worker.position(),
+            Some(What::Scene(cage, _)) => cage.position(),
+            Some(What::Web(Sheet { back: Some(b), .. })) => {
+                b.worker.as_ref().map_or(b.at, Worker::position)
+            }
+            _ => self.last_position,
+        };
+        if at.is_finite() && at >= 0.0 {
+            at
+        } else {
+            self.last_position
+        }
     }
 
-    pub fn on_message(&mut self, token: usize, lparam: isize) -> Option<Signal> {
-        let raw = lparam as u64;
-        let (event, code) = ((raw & 0xFFFF_FFFF) as u32, (raw >> 32) as u32 as i32);
-        if event == EV_CLOSED {
-            if let Some(idx) = self.closing.iter().position(|w| w.token == token) {
-                let worker = self.closing.swap_remove(idx);
-                if self.visual_token == token {
-                    if let Some(bmp) = worker.take_backdrop() {
-                        self.set_backdrop(bmp.into_raw());
-                    }
-                    // Unbind swap chain only after the backdrop is visible so GPU memory frees cleanly.
-                    // SAFETY: Clearing visual content and committing the DirectComposition tree.
-                    unsafe {
-                        let _ = self.root.SetContent(None);
-                        let _ = self.dcomp.Commit();
-                    }
-                    self.current_surface = None;
-                    self.visual_token = 0;
-                }
-            }
+    /// Stops what plays. Its last picture stays until there is a new one.
+    fn retire(&mut self) {
+        let Some(act) = self.act.take() else { return };
+        self.helpers.live.leave(act.token);
+        if !act.shown {
+            return;
+        }
+        let (mut page, mut surface) = (None, None);
+        match act.what {
+            What::Video(_) => {}
+            What::Scene(_, s) => surface = Some(s),
+            // The backdrop has the picture of one that sleeps.
+            What::Web(sheet) if sheet.state == State::Asleep => {}
+            What::Web(sheet) => page = Some(sheet.page),
+        }
+        self.old = Some(Old {
+            token: act.token,
+            visual: act.visual,
+            _page: page,
+            _surface: surface,
+        });
+    }
+
+    fn fail(&mut self, code: i32) -> Option<Signal> {
+        self.last_position = self.position();
+        self.retire();
+        Some(Signal::Failed(code))
+    }
+
+    /// The first picture is there.
+    fn ready(&mut self) -> Option<Signal> {
+        let act = self.act.as_mut()?;
+        if act.shown {
             return None;
         }
-        let active = self.active.as_ref()?;
-        if active.token != token {
-            return None;
+        if let What::Web(sheet) = &act.what
+            && !sheet.is_up()
+        {
+            return None; // It or the video behind it is still missing.
         }
-        match event {
-            EV_SHOWN => {
-                let surface = active.take_swapchain()?;
-                // SAFETY: Committing the new swap chain before hiding the backdrop avoids any flash.
-                if let Err(err) = unsafe {
-                    self.root
-                        .SetContent(&surface)
-                        .and_then(|()| self.dcomp.Commit())
-                } {
-                    return Some(Signal::Failed(err.code().0));
-                }
-                self.current_surface = Some(surface);
-                self.visual_token = token;
-                self.clear_backdrop();
-                Some(Signal::Shown)
+        // SAFETY: Both are our own.
+        let done = unsafe {
+            let added = self.root.AddVisual(&act.visual, false, None);
+            added.and_then(|()| self.dcomp.Commit())
+        };
+        act.shown = true;
+        if let Err(err) = done {
+            return self.fail(err.code().0);
+        }
+        // The new one covers the old one now, as soon as the graphics card has drawn it.
+        self.wait_for_screen();
+        if let Some(old) = self.old.take() {
+            // SAFETY: Both are our own.
+            unsafe {
+                let _ = self.root.RemoveVisual(&old.visual);
+                let _ = self.dcomp.Commit();
             }
-            EV_FAILED => {
-                // The worker has ended. Its last frame stays on screen until the next open or drop.
-                self.last_position = self.position();
-                self.active = None;
-                Some(Signal::Failed(code))
-            }
+        }
+        self.clear_backdrop();
+        self.listen();
+        if self.resting {
+            self.close();
+        } else {
+            self.settle();
+        }
+        Some(Signal::Shown)
+    }
+
+    /// Sound, mouse and song for the one that plays.
+    fn listen(&self) {
+        let Some(act) = &self.act else { return };
+        let live = &self.helpers.live;
+        let way = match &act.what {
+            What::Scene(cage, _) => Way::Scene(cage.live()),
+            What::Web(sheet) => Way::Web(Arc::clone(&sheet.inbox)),
+            What::Video(_) => return,
+        };
+        if self.paused || !act.shown || act.wants == Wants::default() {
+            return live.leave(act.token);
+        }
+        live.listen(Listener {
+            token: act.token,
+            wants: act.wants,
+            rate: act.show.look.rate(self.monitor.refresh),
+            area: self.monitor.rect,
+            way,
+        });
+    }
+
+    fn sheet_mut(&mut self) -> Option<(usize, &mut Sheet)> {
+        let act = self.act.as_mut().filter(|a| a.shown)?;
+        match &mut act.what {
+            What::Web(sheet) => Some((act.token, sheet)),
             _ => None,
         }
+    }
+
+    /// Brings a page one step nearer to sleep, or back from it.
+    fn settle(&mut self) {
+        let (paused, resting) = (self.paused, self.resting);
+        let (notify, size) = (self.notify.0 as usize, self.monitor.rect.size());
+        let Some((_, sheet)) = self.sheet_mut() else {
+            return;
+        };
+        match sheet.state {
+            State::Awake if paused => self.fall_asleep(notify),
+            State::Asleep if !paused => self.wake_up(),
+            State::Asleep if resting => self.retire(),
+            State::WakingUp if sheet.is_up() => {
+                sheet.state = State::Awake;
+                self.clear_backdrop();
+                self.settle();
+            }
+            State::FallingAsleep if sheet.is_down() => {
+                if !paused || sheet.stale {
+                    self.wake_up();
+                    return self.settle();
+                }
+                let still = sheet.last_picture(size);
+                if let Ok(still) = still {
+                    self.set_backdrop(still);
+                }
+                if let Some((_, sheet)) = self.sheet_mut() {
+                    sheet.page.pause();
+                    sheet.awake = false;
+                    sheet.state = State::Asleep;
+                }
+                self.settle();
+            }
+            _ => {}
+        }
+    }
+
+    fn fall_asleep(&mut self, notify: usize) {
+        let Some(act) = &mut self.act else { return };
+        let What::Web(sheet) = &mut act.what else {
+            return;
+        };
+        (sheet.state, sheet.stale, sheet.picture) = (State::FallingAsleep, false, None);
+        if let Some(b) = &mut sheet.back
+            && let Some(worker) = &b.worker
+        {
+            b.at = worker.position();
+            worker.send(CMD_CLOSE);
+        }
+        let (to, token) = (Arc::clone(&act.notes), act.token);
+        let done = move |png| leave(&to, notify, token, Note::Picture(png));
+        sheet.page.picture(Box::new(done));
+    }
+
+    /// Also when it was only about to sleep.
+    fn wake_up(&mut self) {
+        let Some(Act {
+            show,
+            what: What::Web(sheet),
+            ..
+        }) = &self.act
+        else {
+            return;
+        };
+        sheet.page.play();
+        let again = sheet.back.as_ref().filter(|b| b.worker.is_none());
+        // Without a new thread the wallpaper goes on without its video.
+        let worker = again.map(|b| {
+            self.worker(next_token(), b.file.clone(), show.adjust.fit, b.at)
+                .ok()
+        });
+        if let Some((_, sheet)) = self.sheet_mut() {
+            sheet.state = State::WakingUp;
+            if let (Some(b), Some(worker)) = (&mut sheet.back, worker) {
+                b.shown = worker.is_none();
+                b.worker = worker;
+            }
+        }
+    }
+
+    pub fn on_message(&mut self, token: usize, lparam: isize) -> Vec<Signal> {
+        let raw = lparam as u64;
+        let (event, code) = ((raw & 0xFFFF_FFFF) as u32, (raw >> 32) as u32 as i32);
+        if let Some(i) = self.closing.iter().position(|w| w.token == token) {
+            if event == EV_CLOSED || event == EV_FAILED {
+                let worker = self.closing.swap_remove(i);
+                self.closed(&worker);
+            }
+            return Vec::new();
+        }
+        let Some(act) = &mut self.act else {
+            return Vec::new();
+        };
+        if act.token != token {
+            return self.on_back(token, event).into_iter().collect();
+        }
+        match (event, &mut act.what) {
+            (EV_NOTE, _) => {
+                let notes = std::mem::take(&mut *lock(&act.notes));
+                let mut signals = Vec::new();
+                for note in notes {
+                    // One of them can be the end of it.
+                    if self.act.as_ref().is_some_and(|a| a.token == token) {
+                        signals.extend(self.hear(note));
+                    }
+                }
+                return signals;
+            }
+            (EV_LIVE, What::Web(sheet)) => {
+                let news = sheet.inbox.take();
+                if let Some(levels) = &news.levels {
+                    sheet.page.sound(levels);
+                }
+                if let Some((x, y, down)) = news.mouse {
+                    sheet.page.mouse(x, y, down);
+                }
+                None
+            }
+            (EV_SONG, what) => {
+                if let Some(song) = self.helpers.live.song() {
+                    match what {
+                        What::Scene(cage, _) => cage.song(&song),
+                        What::Web(sheet) => sheet.page.song(&song),
+                        What::Video(_) => {}
+                    }
+                }
+                None
+            }
+            (EV_SHOWN, What::Video(worker)) => {
+                let Some(picture) = worker.take_swapchain() else {
+                    return Vec::new();
+                };
+                // SAFETY: Our own visual, which is not on the screen yet.
+                match unsafe { act.visual.SetContent(&picture) } {
+                    Ok(()) => self.ready(),
+                    Err(err) => self.fail(err.code().0),
+                }
+            }
+            // The worker has ended. Its last frame stays on screen until the next open or drop.
+            (EV_FAILED, What::Video(_)) => self.fail(code),
+            _ => None,
+        }
+        .into_iter()
+        .collect()
+    }
+
+    /// A video that rests has handed over its last picture.
+    fn closed(&mut self, worker: &Worker) {
+        if self.old.as_ref().is_none_or(|o| o.token != worker.token) {
+            return; // Something else is on the screen by now.
+        }
+        if let Some(still) = worker.take_still() {
+            // Unbind swap chain only after the backdrop is visible so GPU memory frees cleanly.
+            self.set_backdrop(still);
+            if let Some(old) = self.old.take() {
+                // SAFETY: Both are our own.
+                unsafe {
+                    let _ = self.root.RemoveVisual(&old.visual);
+                    let _ = self.dcomp.Commit();
+                }
+            }
+        }
+    }
+
+    /// News of the video behind a page.
+    fn on_back(&mut self, token: usize, event: u32) -> Option<Signal> {
+        let act = self.act.as_mut()?;
+        let What::Web(sheet) = &mut act.what else {
+            return None;
+        };
+        let falling = sheet.state == State::FallingAsleep;
+        let is_it = |b: &&mut Back| b.worker.as_ref().is_some_and(|w| w.token == token);
+        let back = sheet.back.as_mut().filter(is_it)?;
+        match event {
+            EV_SHOWN => {
+                let picture = back.worker.as_ref()?.take_swapchain()?;
+                // SAFETY: Both are our own.
+                let shown = unsafe {
+                    let set = back.visual.SetContent(&picture);
+                    set.and_then(|()| self.dcomp.Commit())
+                };
+                back.shown = shown.is_ok();
+            }
+            EV_CLOSED => back.last = back.worker.take()?.take_still(),
+            EV_FAILED if falling => back.worker = None,
+            EV_FAILED => {
+                // As if there was none.
+                self.bad_back = Some(back.file.clone());
+                let show = act.show.clone();
+                let (paused, resting) = (self.paused, self.resting);
+                if let Err(err) = self.open(&show, 0.0) {
+                    return self.fail(err.code().0);
+                }
+                if paused {
+                    self.pause();
+                }
+                if resting {
+                    self.close();
+                }
+                return None;
+            }
+            _ => return None,
+        }
+        self.go_on()
+    }
+
+    /// A part of a page is there or gone.
+    fn go_on(&mut self) -> Option<Signal> {
+        if self.act.as_ref()?.shown {
+            self.settle();
+            return None;
+        }
+        self.ready()
+    }
+
+    fn hear(&mut self, note: Note) -> Option<Signal> {
+        let act = self.act.as_mut()?;
+        match (note, &mut act.what) {
+            (Note::Scene(cage::News::Shown), _) => return self.ready(),
+            (Note::Scene(cage::News::Failed(code)), _)
+            | (Note::Web(web::News::Failed(code)), _) => {
+                return self.fail(code);
+            }
+            (Note::Scene(cage::News::Gone), _) => {
+                return self.fail(ERROR_PROCESS_ABORTED.to_hresult().0);
+            }
+            (Note::Scene(cage::News::Wants(wants)), _) => {
+                act.wants = wants;
+                self.listen();
+            }
+            (Note::Web(web::News::Wants { sound, song }), _) => {
+                (act.wants.sound, act.wants.song) = (sound, song);
+                self.listen();
+            }
+            (Note::Scene(cage::News::Trouble(t)), _) => {
+                let text = match t.line {
+                    0 => format!("{}: {}", t.file, t.text),
+                    n => format!("{}:{n}: {}", t.file, t.text),
+                };
+                return Some(Signal::Trouble(Some(text)));
+            }
+            (Note::Web(web::News::Trouble(text)), _) => return Some(Signal::Trouble(Some(text))),
+            (Note::Scene(cage::News::Fixed), _) => return Some(Signal::Trouble(None)),
+            (Note::Web(web::News::Shown | web::News::Awake), What::Web(sheet)) => {
+                sheet.awake = true;
+                return self.go_on();
+            }
+            (Note::Picture(png), What::Web(sheet)) => {
+                sheet.picture = Some(png);
+                self.settle();
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+impl Sheet {
+    /// The page draws, and the video behind it too.
+    fn is_up(&self) -> bool {
+        self.awake && self.back.as_ref().is_none_or(|b| b.shown)
+    }
+
+    /// Everything for the last picture is there.
+    fn is_down(&self) -> bool {
+        self.picture.is_some() && self.back.as_ref().is_none_or(|b| b.worker.is_none())
+    }
+
+    /// The page on top of its video. Black where neither has anything.
+    fn last_picture(&mut self, size: (u32, u32)) -> Result<Still> {
+        let mut still = match self.back.as_mut().and_then(|b| b.last.take()) {
+            Some(still) => still,
+            None => Still::new(size)?,
+        };
+        if let Some(png) = self.picture.take().flatten() {
+            still.cover(&png)?;
+        }
+        Ok(still)
     }
 }
 
@@ -490,36 +1180,85 @@ impl Player {
 mod tests {
     use super::*;
     use crate::coverage::Rect;
+    use crate::look::Level;
+    use crate::source;
     use crate::video::LIVE_WORKERS;
+    use serde_json::json;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
-    #[test]
-    fn same_shape_is_not_cropped() {
-        assert_eq!(cover_crop((1920, 1080), (1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
+    fn sample() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/Cảnh biển #1 100%.mp4")
+    }
+
+    fn show(file: &Path) -> Show {
+        Show {
+            source: source::open(file, Lang::En).unwrap(),
+            adjust: Adjust::default(),
+            look: Level::Balanced.look(Look::default()),
+            lang: Lang::En,
+        }
+    }
+
+    fn helpers(notify: HWND) -> Rc<Helpers> {
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-web-it/player");
+        Rc::new(Helpers {
+            web: Web::new(data),
+            live: Live::new(notify),
+        })
+    }
+
+    /// Writes a wallpaper of its own for a test.
+    fn made(name: &str, file: &str, text: &str) -> Show {
+        let parts = ["target", "test-files", "player", name];
+        let folder: PathBuf = [env!("CARGO_MANIFEST_DIR")]
+            .into_iter()
+            .chain(parts)
+            .collect();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(file), text).unwrap();
+        show(&folder.join(file))
     }
 
     #[test]
-    fn wide_video_loses_equal_left_and_right() {
-        let [l, t, r, b] = cover_crop((1920, 1080), (1920, 1200));
-        assert!((l - 0.05).abs() < 1e-6 && (r - 0.95).abs() < 1e-6 && t == 0.0 && b == 1.0);
-    }
+    fn opens_again_only_when_there_is_no_other_way() {
+        let changed = |from: &Show, how: &dyn Fn(&mut Show)| {
+            let mut to = from.clone();
+            how(&mut to);
+            step(from, &to)
+        };
+        let set = |s: &mut Show| drop(s.adjust.set.insert("speed".into(), json!(2)));
+        let fit = |s: &mut Show| s.adjust.fit = Fit::Contain;
+        let look = |s: &mut Show| s.look = Level::Nice.look(s.look);
+        let back = |s: &mut Show| s.adjust.back = Some("D:\\sea.mp4".into());
+        let net = |s: &mut Show| s.adjust.net = true;
+        let lang = |s: &mut Show| s.lang = Lang::Vi;
+        let name = |s: &mut Show| s.source.path = "D:\\other.mp4".into();
+        let hows: [&dyn Fn(&mut Show); 8] = [&|_| {}, &set, &fit, &look, &back, &net, &lang, &name];
+        let steps = |from: &Show| hows.map(|how| changed(from, how));
 
-    #[test]
-    fn portrait_video_loses_equal_top_and_bottom() {
-        let [l, t, r, b] = cover_crop((1080, 1920), (1920, 1080));
-        assert!(
-            (t - 0.341_796_88).abs() < 1e-6
-                && (b - 0.658_203_1).abs() < 1e-6
-                && l == 0.0
-                && r == 1.0
-        );
-    }
-
-    #[test]
-    fn unknown_size_is_shown_whole() {
-        assert_eq!(cover_crop((0, 0), (1920, 1080)), [0.0, 0.0, 1.0, 1.0]);
+        use Step::{Change, Nothing, Reopen};
+        let video = steps(&made("step", "sea.mp4", ""));
+        let same = [
+            Nothing, Nothing, Reopen, Nothing, Nothing, Nothing, Nothing, Reopen,
+        ];
+        assert_eq!(video, same);
+        let mut page = made("step", "index.html", "");
+        page.source.kind = Kind::Scene;
+        let scene = [
+            Nothing, Change, Change, Change, Reopen, Nothing, Reopen, Reopen,
+        ];
+        assert_eq!(steps(&page), scene);
+        page.source.kind = Kind::Web;
+        let web = [
+            Nothing, Change, Nothing, Reopen, Reopen, Reopen, Nothing, Reopen,
+        ];
+        assert_eq!(steps(&page), web);
+        // The video behind a page has to cover the display in another way.
+        back(&mut page);
+        assert_eq!(changed(&page, &fit), Reopen);
     }
 
     #[test]
@@ -542,7 +1281,8 @@ mod tests {
             if msg.message == WM_PLAYER
                 && let Some(pl) = p.as_mut()
             {
-                got = got.or_else(|| pl.on_message(msg.wParam.0, msg.lParam.0));
+                let news = pl.on_message(msg.wParam.0, msg.lParam.0);
+                got = got.or(news.into_iter().next());
             } else {
                 // SAFETY: Passing on a message taken from this thread's queue.
                 unsafe { DispatchMessageW(&msg) };
@@ -601,92 +1341,136 @@ mod tests {
         px
     }
 
+    /// Stands in for the WorkerW of Windows 10: a plain window with no SHELLDLL_DefView beside it.
+    struct Desk {
+        layer: TestWindow,
+        monitor: Monitor,
+        player: Option<Player>,
+        helpers: Rc<Helpers>,
+        /// Something of the wallpaper has to be there all the time from now on.
+        watched: bool,
+    }
+
+    /// Its colour stands in for the picture Windows draws there. Blue, green and red.
+    const PICTURE: [u8; 3] = [20, 60, 120];
+
+    fn share(px: &[[u8; 4]], color: [u8; 3]) -> f64 {
+        let is = |p: &&[u8; 4]| (0..3).all(|c| p[c].abs_diff(color[c]) < 8);
+        px.iter().filter(is).count() as f64 / px.len() as f64
+    }
+
+    impl Desk {
+        fn new() -> Desk {
+            // On the last display, which is seldom the one a person is using.
+            let display = crate::desktop::monitors().pop().unwrap();
+            let (x, y) = (display.rect.left + 40, display.rect.top + 40);
+            let rect = Rect::new(x, y, x + 320, y + 200);
+            // SAFETY: Making a small window that stays on top for the length of this test. Pages and
+            // pictures need COM on this thread.
+            let layer = unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+                let [b, g, r] = PICTURE.map(u32::from);
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(backdrop_test_layer_proc),
+                    hInstance: hi,
+                    lpszClassName: w!("NaptopTestLayer"),
+                    hbrBackground: CreateSolidBrush(COLORREF(b << 16 | g << 8 | r)),
+                    ..Default::default()
+                });
+                TestWindow(
+                    make_win(
+                        WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        w!("NaptopTestLayer"),
+                        WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                        [x, y, 320, 200],
+                        None,
+                        hi,
+                    )
+                    .unwrap(),
+                )
+            };
+            let monitor = Monitor {
+                rect,
+                work: rect,
+                ..display
+            };
+            let mut desk = Desk {
+                helpers: helpers(layer.0),
+                layer,
+                monitor,
+                player: None,
+                watched: false,
+            };
+            desk.rest(Duration::from_millis(150));
+            assert!(share(&desk.look(), PICTURE) > 0.95, "test window hidden");
+            let (layer, helpers) = (desk.layer.0, desk.helpers.clone());
+            desk.player = Some(Player::new(layer, &desk.monitor, layer, &helpers).unwrap());
+            desk
+        }
+
+        fn look(&self) -> Vec<[u8; 4]> {
+            let px = screenshot(self.monitor.rect);
+            if self.watched {
+                for color in [PICTURE, [0; 3]] {
+                    let share = share(&px, color);
+                    assert!(share < 0.02, "{share} of the screen shows {color:?}");
+                }
+            }
+            px
+        }
+
+        fn p(&mut self) -> &mut Player {
+            self.player.as_mut().unwrap()
+        }
+
+        /// Waits for this, looking at the screen all the time.
+        fn until(&mut self, what: &str, done: &dyn Fn(&Player, Option<&Signal>) -> bool) {
+            let began = Instant::now();
+            loop {
+                let got = pump(&mut self.player);
+                assert!(!matches!(got, Some(Signal::Failed(_))), "{what}: {got:?}");
+                self.look();
+                if done(self.p(), got.as_ref()) {
+                    break;
+                }
+                assert!(began.elapsed() < Duration::from_secs(12), "{what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            eprintln!("{what}: {:?}", began.elapsed());
+            // A few frames for the desktop to be composed again.
+            self.rest(Duration::from_millis(150));
+        }
+
+        fn rest(&mut self, time: Duration) {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                pump(&mut self.player);
+                self.look();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn open(&mut self, what: &str, show: &Show) {
+            self.p().open(show, 0.0).unwrap();
+            self.until(what, &|_, got| got == Some(&Signal::Shown));
+        }
+    }
+
     #[test]
     #[ignore = "needs a desktop"]
     fn last_frame_stays_on_older_windows() {
-        // Stands in for the WorkerW of Windows 10: a plain window with no SHELLDLL_DefView beside it.
-        // Its colour stands in for the picture Windows draws there.
-        const PICTURE: [u8; 3] = [20, 60, 120]; // B, G, R
-        let sample =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/Cảnh biển #1 100%.mp4");
-        // On the last display, which is seldom the one a person is using.
-        let display = crate::desktop::monitors().pop().unwrap();
-        let (x, y) = (display.rect.left + 40, display.rect.top + 40);
-        let rect = Rect::new(x, y, x + 320, y + 200);
-        // SAFETY: Making a small window that stays on top for the length of this test.
-        let layer = unsafe {
-            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-            let [b, g, r] = PICTURE.map(u32::from);
-            RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(backdrop_test_layer_proc),
-                hInstance: hi,
-                lpszClassName: w!("NaptopTestLayer"),
-                hbrBackground: CreateSolidBrush(COLORREF(b << 16 | g << 8 | r)),
-                ..Default::default()
-            });
-            TestWindow(
-                make_win(
-                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                    w!("NaptopTestLayer"),
-                    WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                    [x, y, 320, 200],
-                    None,
-                    hi,
-                )
-                .unwrap(),
-            )
-        };
-        let mon = Monitor {
-            id: "t".into(),
-            rect,
-            work: rect,
-            primary: true,
-            handle: display.handle,
-        };
-        let picture_share = |px: &[[u8; 4]]| {
-            let hits = px
-                .iter()
-                .filter(|p| (0..3).all(|c| p[c].abs_diff(PICTURE[c]) < 8))
-                .count();
-            hits as f64 / px.len() as f64
-        };
-        let settle = |p: &mut Option<Player>, done: &dyn Fn(&Player, Option<Signal>) -> bool| {
-            let end = Instant::now() + Duration::from_secs(4);
-            loop {
-                let got = pump(p);
-                if p.as_ref().is_none_or(|pl| done(pl, got)) {
-                    break;
-                }
-                assert!(Instant::now() < end, "the player did not answer in time");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // A few frames for the desktop to be composed again.
-            std::thread::sleep(Duration::from_millis(150));
-            pump(p);
-        };
+        let mut desk = Desk::new();
+        desk.open("video", &show(&sample()));
+        assert!(share(&desk.look(), PICTURE) < 0.01, "video not visible");
 
-        let mut p = None;
-        settle(&mut p, &|_, _| true);
-        assert!(
-            picture_share(&screenshot(rect)) > 0.95,
-            "test window hidden"
-        );
-
-        p = Some(Player::new(layer.0, &mon, layer.0).unwrap());
-        p.as_mut()
-            .unwrap()
-            .open(sample.to_str().unwrap(), 0.0)
-            .unwrap();
-        settle(&mut p, &|_, got| got == Some(Signal::Shown));
-        assert!(picture_share(&screenshot(rect)) < 0.01, "video not visible");
-
-        p.as_mut().unwrap().pause();
-        settle(&mut p, &|_, _| true);
-        let paused = screenshot(rect);
-        p.as_mut().unwrap().close();
-        settle(&mut p, &|pl, _| pl.visual_token == 0);
-        let resting = screenshot(rect);
-        assert!(picture_share(&resting) < 0.01, "last frame not visible");
+        desk.p().pause();
+        desk.rest(Duration::from_millis(150));
+        let paused = desk.look();
+        desk.p().close();
+        desk.until("rest", &|p, _| p.old.is_none());
+        let resting = desk.look();
+        assert!(share(&resting, PICTURE) < 0.01, "last frame not visible");
         let sum: u64 = paused
             .iter()
             .zip(&resting)
@@ -695,6 +1479,96 @@ mod tests {
         let mean = sum as f64 / (paused.len() * 3) as f64;
         eprintln!("mean difference between paused and resting: {mean:.2}");
         assert!(mean < 4.0, "resting shows another picture: {mean:.2}");
+    }
+
+    #[test]
+    #[ignore = "needs a desktop"]
+    fn all_kinds_play_rest_and_follow_each_other_without_a_flash() {
+        const RED: [u8; 3] = [60, 60, 200];
+        const GREEN: [u8; 3] = [60, 200, 60];
+        let layers = |color| {
+            let layer = json!({ "name": "a", "type": "color", "color": color });
+            json!({ "naptop": 1, "title": "t", "layers": [layer] }).to_string()
+        };
+        let scene = made("scene", "naptop.json", &layers("#C83C3C"));
+        let html = "<body style='background:#3CC83C'>";
+        let page = made("page", "index.html", html);
+        let half =
+            "<body style='margin:0'><div style='width:50vw;height:100vh;background:#3CC83C'>";
+        let mut over = made("over", "index.html", half);
+        over.adjust.back = Some(sample().to_string_lossy().into());
+        let (video, sleeps) = (show(&sample()), |p: &Player, _: Option<&Signal>| {
+            let sheet = p.act.as_ref().map(|a| &a.what);
+            matches!(sheet, Some(What::Web(s)) if s.state == State::Asleep)
+        });
+        let awake = |p: &Player, _: Option<&Signal>| {
+            let sheet = p.act.as_ref().map(|a| &a.what);
+            matches!(sheet, Some(What::Web(s)) if s.state == State::Awake)
+        };
+        let rests = |p: &Player, _: Option<&Signal>| p.act.is_none() && p.closing.is_empty();
+
+        let mut desk = Desk::new();
+        desk.open("video", &video);
+        desk.watched = true;
+
+        desk.open("scene", &scene);
+        assert!(share(&desk.look(), RED) > 0.99);
+        desk.p().pause();
+        desk.rest(Duration::from_millis(300));
+        let mut other = scene.clone();
+        other.look.size = 50;
+        desk.p().change(&other).unwrap();
+        desk.rest(Duration::from_millis(300));
+        desk.p().close();
+        desk.until("scene rests", &rests);
+        desk.rest(Duration::from_millis(500));
+        assert!(share(&desk.look(), RED) > 0.99);
+        desk.open("scene again", &scene);
+        assert!(share(&desk.look(), RED) > 0.99);
+
+        desk.open("page", &page);
+        assert!(share(&desk.look(), GREEN) > 0.99);
+        desk.p().pause();
+        desk.until("page sleeps", &sleeps);
+        assert!(share(&desk.look(), GREEN) > 0.99);
+        desk.p().play();
+        desk.until("page wakes up", &awake);
+        assert!(share(&desk.look(), GREEN) > 0.99);
+        // Paused again while it still wakes up, and played while it falls asleep.
+        desk.p().pause();
+        desk.rest(Duration::from_millis(20));
+        desk.p().play();
+        desk.rest(Duration::from_millis(5));
+        desk.p().pause();
+        desk.until("page sleeps after all", &sleeps);
+        assert!(share(&desk.look(), GREEN) > 0.99);
+        desk.p().close();
+        desk.until("page rests", &rests);
+        assert!(share(&desk.look(), GREEN) > 0.99);
+
+        desk.open("page over a video", &over);
+        let green = share(&desk.look(), GREEN);
+        assert!((0.48..0.52).contains(&green), "{green}");
+        desk.p().pause();
+        desk.until("both sleep", &sleeps);
+        let green = share(&desk.look(), GREEN);
+        assert!((0.48..0.52).contains(&green), "{green}");
+        desk.p().play();
+        desk.until("both wake up", &awake);
+        desk.p().close();
+        desk.until("both rest", &rests);
+        let green = share(&desk.look(), GREEN);
+        assert!((0.48..0.52).contains(&green), "{green}");
+
+        // A video that cannot be played counts as none.
+        let bad = made("bad", "video.mp4", "no video");
+        over.adjust.back = Some(bad.source.path.to_string_lossy().into());
+        desk.watched = false;
+        desk.open("page without its video", &over);
+        assert!(desk.p().bad_back.is_some());
+        desk.open("video again", &video);
+        desk.watched = true;
+        desk.rest(Duration::from_millis(300));
     }
 
     unsafe extern "system" fn backdrop_test_layer_proc(
@@ -710,9 +1584,7 @@ mod tests {
     #[test]
     #[ignore]
     fn rapid_open_close_drop_leaks_nothing() {
-        let sample =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/Cảnh biển #1 100%.mp4");
-        let path = sample.to_str().unwrap();
+        let video = show(&sample());
         // SAFETY: Creating hidden test parent and notify windows.
         let hi: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
         register_classes(hi).unwrap();
@@ -740,7 +1612,10 @@ mod tests {
             work: Rect::new(0, 0, 320, 200),
             primary: true,
             handle: HMONITOR::default(),
+            refresh: 60,
+            card: None,
         };
+        let helpers = helpers(notify);
         let handles = || -> u32 {
             let mut n = 0u32;
             // SAFETY: Querying process handle count.
@@ -750,8 +1625,8 @@ mod tests {
 
         // Warm up DComp/DXGI/MF process pools once before recording baseline handles.
         {
-            let mut p = Some(Player::new(parent, &mon, notify).unwrap());
-            p.as_mut().unwrap().open(path, 0.0).unwrap();
+            let mut p = Some(Player::new(parent, &mon, notify, &helpers).unwrap());
+            p.as_mut().unwrap().open(&video, 0.0).unwrap();
             let end = Instant::now() + Duration::from_secs(3);
             while Instant::now() < end && pump(&mut p) != Some(Signal::Shown) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -767,11 +1642,11 @@ mod tests {
         assert_eq!(LIVE_WORKERS.load(Ordering::SeqCst), 0);
 
         for i in 0..50 {
-            let mut p = Some(Player::new(parent, &mon, notify).unwrap());
-            p.as_mut().unwrap().open(path, (i % 5) as f64).unwrap();
+            let mut p = Some(Player::new(parent, &mon, notify, &helpers).unwrap());
+            p.as_mut().unwrap().open(&video, (i % 5) as f64).unwrap();
             if i % 3 == 0 {
                 p.as_mut().unwrap().close();
-                p.as_mut().unwrap().open(path, 0.0).unwrap();
+                p.as_mut().unwrap().open(&video, 0.0).unwrap();
             } else if i % 3 == 1 {
                 std::thread::sleep(Duration::from_millis(10));
                 pump(&mut p);
