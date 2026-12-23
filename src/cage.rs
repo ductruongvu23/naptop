@@ -3,7 +3,7 @@
 //! only read. Both sides write lines of JSON to each other, each with one key that says what it is.
 #![allow(unsafe_code)]
 
-use crate::library;
+use crate::library::{self, is_remote};
 use crate::look::{Adjust, Look};
 use crate::scene::files::{Ask, from_folders, plain};
 use crate::scene::native::{self, Design};
@@ -399,12 +399,6 @@ fn launch(
     }
 }
 
-/// Whether opening it could make Windows log in at another computer.
-fn is_remote(name: &str) -> bool {
-    let start: Vec<char> = name.chars().take(2).collect();
-    start.len() == 2 && start.iter().all(|c| matches!(c, '\\' | '/'))
-}
-
 /// Opens what the wallpaper asks for: a file of its own, or one that the person picked.
 fn open(name: &str, own: &Ask, picks: &HashSet<String>) -> Option<File> {
     if picks.contains(name) && Path::new(name).is_absolute() {
@@ -709,7 +703,7 @@ impl Cage {
             return None;
         }
         let count = self.size.0 as usize * self.size.1 as usize;
-        let from = PICTURES + (last as usize - 1) % 2 * count;
+        let from = PICTURES + last.wrapping_sub(1) as usize % 2 * count;
         let pixels = all[from..from + count].iter();
         Some(Picture {
             size: self.size,

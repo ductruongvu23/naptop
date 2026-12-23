@@ -443,7 +443,7 @@ fn open_engine(
         let is_2d = scene_json
             .get("general")
             .and_then(|g| g.get("orthogonalprojection"))
-            .is_some_and(|v| !v.is_null());
+            .is_some_and(|v| !v.is_null() && *v != false);
         if !is_2d {
             return Err(Problem::ThreeD);
         }
@@ -1678,20 +1678,24 @@ mod tests {
         assert_eq!((s.kind, s.maker), (Kind::Scene, Maker::Engine));
         assert_eq!(open_err(&sc, Lang::En, false), Problem::NeedsEngine);
 
-        // 3D scene: orthogonalprojection null or missing
+        // 3D scene: orthogonalprojection null, false or missing
         let sc3d = dir.join("scene3d");
         fs::create_dir_all(&sc3d).unwrap();
-        fs::write(
-            sc3d.join("scene.json"),
-            r#"{"general":{"orthogonalprojection":null}}"#,
-        )
-        .unwrap();
         fs::write(
             sc3d.join("project.json"),
             r#"{"title":"3D","type":"scene","file":"scene.json"}"#,
         )
         .unwrap();
-        assert_eq!(open_err(&sc3d, Lang::En, true), Problem::ThreeD);
+        for general in [
+            r#"{"orthogonalprojection":null}"#,
+            r#"{"orthogonalprojection":false}"#,
+            "{}",
+        ] {
+            let json = format!(r#"{{"general":{general}}}"#);
+            fs::write(sc3d.join("scene.json"), json).unwrap();
+            let problem = open_err(&sc3d, Lang::En, true);
+            assert_eq!(problem, Problem::ThreeD, "{general}");
+        }
 
         // Program & unsupported
         let app = dir.join("app");

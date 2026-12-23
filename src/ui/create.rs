@@ -982,7 +982,10 @@ fn edit_code(ctrl: &Rc<RefCell<Controller>>) {
         let c = ctrl.borrow();
         let Some(w) = &c.create else { return };
         let shader = w.editor.chosen().filter(|l| l.kind() == "shader");
-        let shader = shader.map(|l| w.folder.join(l.text("file")));
+        // A stranger's wallpaper can name any file.
+        let fine = |f: &&str| files::is_own(&w.folder) || !files::is_remote(f);
+        let shader = shader.map(|l| l.text("file")).filter(fine);
+        let shader = shader.map(|f| w.folder.join(f));
         let design = w.editor.design.clone();
         (c.lang, w.folder.clone(), design, shader)
     };

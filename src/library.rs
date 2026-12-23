@@ -1,6 +1,7 @@
 //! Finds the wallpapers of Wallpaper Engine on this PC, and unpacks, packs and deletes wallpapers.
 #![allow(unsafe_code)]
 
+use crate::dialogs::{PICTURES, VIDEOS, is_one_of};
 use crate::scene::files::{clean, plain};
 use crate::zip;
 use serde_json::Value;
@@ -12,6 +13,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Duration;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
@@ -121,6 +123,12 @@ pub fn data() -> Option<PathBuf> {
 /// Whether Naptop made the folder of a wallpaper itself, or has looked through it.
 pub fn is_own(folder: &Path) -> bool {
     data().is_some_and(|d| folder.starts_with(d.join("Wallpapers")))
+}
+
+/// Whether opening it could make Windows log in at another computer.
+pub fn is_remote(name: &str) -> bool {
+    let start: Vec<char> = name.chars().take(2).collect();
+    start.len() == 2 && start.iter().all(|c| matches!(c, '\\' | '/'))
 }
 
 fn path_key(path: &Path) -> String {
@@ -276,7 +284,7 @@ fn check_naptop_layers(folder: &Path) -> Result<(), Trouble> {
                 let Some(s) = file_val.as_str() else {
                     return Err(Trouble::Unsafe("file".into()));
                 };
-                if clean(s).is_none() {
+                if !s.trim().is_empty() && clean(s).is_none() {
                     return Err(Trouble::Unsafe(s.to_string()));
                 }
             }
@@ -319,7 +327,16 @@ fn unpack_with_limit(
         .and_then(|s| s.to_str())
         .unwrap_or("Naptop");
     let dest = free_folder(wallpapers, title);
-    fs::rename(&content, &dest).map_err(|e| Trouble::Tool(e.to_string()))?;
+    // A virus scanner may still look into the new files, and Windows moves no folder in use.
+    let mut moved = fs::rename(&content, &dest);
+    for _ in 0..20 {
+        if moved.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+        moved = fs::rename(&content, &dest);
+    }
+    moved.map_err(|e| Trouble::Tool(e.to_string()))?;
     if !unwrapped {
         temp.keep();
     }
@@ -361,7 +378,9 @@ impl PackState {
         } else {
             self.folder.join(raw)
         };
-        if !src.is_file() {
+        // A stranger's wallpaper can name any file of this PC, and the package goes to others.
+        let shown = is_one_of(&src, VIDEOS) || is_one_of(&src, PICTURES);
+        if !is_own(&self.folder) && (is_remote(raw) || !shown) || !src.is_file() {
             return Err(Trouble::Tool(raw.to_string()));
         }
         let canon = src.canonicalize().unwrap_or(src);
@@ -1005,7 +1024,8 @@ mod tests {
                 { "name": "vid", "type": "video", "file": ext_vid.to_string_lossy() },
                 { "name": "pic", "type": "image", "file": "ảnh nền.png" },
                 { "name": "clk", "type": "clock", "font": "chu.ttf" },
-                { "name": "sys", "type": "clock", "font": "Segoe UI Light" }
+                { "name": "sys", "type": "clock", "font": "Segoe UI Light" },
+                { "name": "new", "type": "picture", "file": "" }
             ],
             "script": "script.js"
         })
@@ -1059,6 +1079,15 @@ mod tests {
             matches!(pack(&broken, &bad_out), Err(Trouble::Tool(msg)) if msg.contains("gone.mp4"))
         );
         assert!(!bad_out.exists());
+
+        // A stranger's wallpaper that wants a private file, or one on another computer
+        let secret = ext.join("secret.txt");
+        fs::write(&secret, b"secret").unwrap();
+        for file in [secret.to_str().unwrap(), "\\\\naptop.invalid\\a\\b.mp4"] {
+            let json = serde_json::json!({ "layers": [{ "type": "picture", "file": file }] });
+            fs::write(broken.join("naptop.json"), json.to_string()).unwrap();
+            assert_eq!(pack(&broken, &bad_out), Err(Trouble::Tool(file.into())));
+        }
 
         // Lively folder packed whole
         let lively = dir.join("lively");
