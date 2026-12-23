@@ -125,6 +125,9 @@ pub enum Card {
     /// Windows draws without a card. Slow, for tests.
     #[cfg(test)]
     Software,
+    /// As DXGI counts them, to see how a weaker one does.
+    #[cfg(test)]
+    Number(u32),
 }
 
 struct Growing {
@@ -178,6 +181,12 @@ fn adapter(id: LUID) -> Result<IDXGIAdapter> {
     }
 }
 
+#[cfg(test)]
+fn numbered(n: u32) -> Result<IDXGIAdapter> {
+    // SAFETY: As above.
+    unsafe { CreateDXGIFactory1::<IDXGIFactory4>()?.EnumAdapters(n) }
+}
+
 impl Gpu {
     pub fn new(card: Card) -> Result<Gpu> {
         let (adapter, kind) = match card {
@@ -185,6 +194,8 @@ impl Gpu {
             Card::Usual => (None, D3D_DRIVER_TYPE_HARDWARE),
             #[cfg(test)]
             Card::Software => (None, D3D_DRIVER_TYPE_WARP),
+            #[cfg(test)]
+            Card::Number(n) => (Some(numbered(n)?), D3D_DRIVER_TYPE_HARDWARE),
         };
         let kind = if adapter.is_some() {
             D3D_DRIVER_TYPE_UNKNOWN

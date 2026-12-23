@@ -1682,6 +1682,7 @@ mod tests {
 
     /// Plays the scenes of the Wallpaper Engine on this PC and saves a picture of each. Set
     /// NAPTOP_SCENES to a file with one line for each: folder, preset folder or -, picture to write.
+    /// NAPTOP_CARD picks another card than the usual one, 0 is the first.
     #[test]
     #[ignore = "needs Wallpaper Engine, its wallpapers and a graphics card"]
     fn plays_local_scenes() {
@@ -1730,7 +1731,8 @@ mod tests {
             let main = project["file"].as_str().unwrap_or("scene.json");
             let _ = files.mount(&main.replace(".json", ".pkg"));
             let begun = Instant::now();
-            let gpu = Gpu::new(Card::Usual).unwrap();
+            let card = var("NAPTOP_CARD").map(|n| Card::Number(n.parse().unwrap()));
+            let gpu = Gpu::new(card.unwrap_or(Card::Usual)).unwrap();
             let start = Start {
                 main: main.into(),
                 values,
