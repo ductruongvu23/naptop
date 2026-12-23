@@ -14,6 +14,7 @@ mod pace;
 mod particle;
 mod plan;
 mod puppet;
+pub mod run;
 mod script;
 mod setting;
 mod shader;

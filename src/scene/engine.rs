@@ -611,18 +611,26 @@ impl Scene {
     }
 
     pub fn picture(&self, name: &Name) -> Option<Rc<Picture>> {
-        if let Some(p) = self.pictures.borrow().get(name) {
-            return p.clone();
+        let held = self.pictures.borrow().get(name).cloned();
+        let p = held.unwrap_or_else(|| {
+            let p = self.open_picture(name);
+            self.pictures.borrow_mut().insert(name.clone(), p.clone());
+            p
+        });
+        match name {
+            // The author's own when nothing was picked. It is not kept under both names: a video only
+            // goes on when its picture has a single owner.
+            Name::Picked(key, Some(old)) if p.is_none() && !key.starts_with("$media") => {
+                self.picture(old)
+            }
+            _ => p,
         }
-        let p = self.open_picture(name);
-        self.pictures.borrow_mut().insert(name.clone(), p.clone());
-        p
     }
 
     fn open_picture(&self, name: &Name) -> Option<Rc<Picture>> {
         let (file, picture) = match name {
             Name::File(file) => (&**file, self.open_file(file, self.guards.contains(name))),
-            Name::Picked(key, old) => {
+            Name::Picked(key, _) => {
                 let song = match &**key {
                     "$mediaThumbnail" => self.covers[0].clone(),
                     "$mediaPreviousThumbnail" => self.covers[1].clone(),
@@ -631,14 +639,11 @@ impl Scene {
                 let value = self.user.get(&**key).and_then(Value::as_str);
                 let own = match value.filter(|v| !v.is_empty()) {
                     Some(v) if song.is_none() => self.open_picked(v),
-                    _ if self.own.is_some() || key.starts_with("$") && song.is_none() => {
-                        return None;
-                    }
-                    _ => return song.or_else(|| self.picture(old.as_deref()?)),
+                    _ => return song,
                 };
                 if own.is_err() {
                     self.notes.add(key, "the picked file cannot be opened");
-                    return self.picture(old.as_deref()?);
+                    return None;
                 }
                 (&**key, own)
             }
@@ -860,12 +865,26 @@ impl Scene {
         self.shown = 0;
     }
 
-    pub fn resize(&mut self, size: (u32, u32), smooth: u32) {
+    /// Nothing holds the picture that was drawn on any more after this.
+    pub fn resize(&mut self, size: (u32, u32), smooth: u32, fit: Fit) {
+        self.screen = None;
         self.view.size = size;
         self.smooth = smooth;
+        self.fit = fit;
         self.look();
         self.studio.empty();
         self.again();
+    }
+
+    /// The last picture once more, blue first.
+    pub fn snapshot(&mut self) -> Result<Vec<u8>> {
+        let (w, h) = self.view.size;
+        let to = Rc::new(self.gpu.target(w, h, 1, DXGI_FORMAT_R8G8B8A8_UNORM)?);
+        self.plan().renew(&to.view);
+        self.again();
+        self.paint(&to)?;
+        self.screen = None;
+        self.gpu.read(&to.texture)
     }
 
     /// Lets everything that moves by itself go on or stand still.
@@ -1192,6 +1211,12 @@ mod tests {
             "materials/pic.json",
             r#"{"passes":[{"shader":"naptop_copy","blending":"translucent","textures":["file:pic.bmp"]}]}"#,
         ),
+        ("models/mine.json", r#"{"material":"materials/mine.json"}"#),
+        (
+            "materials/mine.json",
+            r#"{"passes":[{"shader":"naptop_copy","blending":"translucent","textures":["file:pic.bmp"],
+                "usertextures":[{"name":"mine","type":"scenetexture"}]}]}"#,
+        ),
         (
             "models/color.json",
             r#"{"material":"materials/color.json","solidlayer":true}"#,
@@ -1362,6 +1387,32 @@ mod tests {
     }
 
     #[test]
+    fn the_picture_of_the_author_stays_until_one_is_picked() {
+        let scene = r#"{"general":{"orthogonalprojection":{"width":32,"height":32}},"objects":[
+            {"id":1,"image":"models/mine.json","origin":"16 16 0","size":"32 32"}]}"#;
+        let folder = wallpaper("mine", scene);
+        bmp(&folder.join("blue.bmp"), &[255, 0, 0, 255], 1, 1);
+        let (mut s, to) = load(folder, &start((32, 32), 1));
+        for (value, color) in [
+            (None, [255, 0, 0]),
+            (Some("nothing.png"), [255, 0, 0]),
+            (Some("blue.bmp"), [0, 0, 255]),
+            (Some(""), [255, 0, 0]),
+        ] {
+            if let Some(v) = value {
+                s.set("mine", json!(v));
+                s.again();
+            }
+            assert!(s.frame(&at(0.), &to).unwrap());
+            assert_eq!(pixel(&s, &to, 4, 4), color, "{value:?}");
+            // Or else no video would go on.
+            let all = s.pictures.borrow();
+            assert!(all.values().flatten().all(|p| Rc::strong_count(p) == 1));
+        }
+        assert_eq!(s.troubles().len(), 1, "{:?}", s.troubles());
+    }
+
+    #[test]
     fn work_that_is_left_out_changes_nothing() {
         let shift = |by: &str, moves: u8| {
             format!(
@@ -1395,7 +1446,7 @@ mod tests {
         let mut last = Vec::new();
         for i in 0..40 {
             if i == 20 {
-                s.resize((120, 68), 4);
+                s.resize((120, 68), 4, Fit::Cover);
                 to = target(&s, (120, 68));
             }
             assert!(s.frame(&at(f64::from(i) * 0.1), &to).unwrap(), "{i}");

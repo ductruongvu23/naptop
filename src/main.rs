@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 mod background;
+mod cage;
 mod coverage;
 mod desktop;
 mod dialogs;
@@ -13,6 +14,7 @@ mod player;
 mod probe;
 mod scene;
 mod settings;
+mod shared;
 mod song;
 mod sound;
 mod source;
@@ -126,6 +128,7 @@ fn main() {
             }
             let _ = ui::run();
         }
+        Some("--scene") => scene::run::run(),
         Some(_) => {}
     }
 }
