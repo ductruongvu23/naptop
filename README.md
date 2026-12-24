@@ -8,7 +8,7 @@
 
 - **Ba loại nền:** video, nền hiệu ứng và trang web. Đồng hồ chạy theo giờ máy, hình chuyển động theo nhạc và theo chuột.
 - **Dùng được nền có sẵn:** nền của Wallpaper Engine trên máy bạn, và file xuất từ Lively.
-- **Tự tạo hình nền:** ghép đồng hồ, ngày, chữ, ảnh, video và thanh nhạc ngay trong app. Biết code thì sửa sâu hơn được.
+- **Tự tạo hình nền:** ghép đồng hồ, ngày, chữ, ảnh, video và thanh nhạc ngay trong app, hoặc đặt chúng lên một nền có sẵn. Biết code thì sửa sâu hơn được.
 - **Nhẹ:** video 1080p tốn khoảng 40 MB RAM và chưa tới 1% CPU. Trong 16 nền hiệu ứng thật đã thử, nền nặng nhất tốn 2,5% CPU.
 - **Tự nghỉ:** cửa sổ che kín, chơi game hoặc khóa máy thì hình nền dừng và trả lại bộ nhớ cho máy.
 - **Nhiều màn hình:** mỗi màn hình một nền, hoặc dùng chung một nền.
@@ -33,7 +33,7 @@ Từ đó về sau Naptop tự báo khi có bản mới. Bấm **Cài bản mớ
 Muốn chắc file đó được build từ đúng mã nguồn ở đây thì dùng [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify Naptop-Setup-0.3.0.exe --repo ductruongvu23/naptop
+gh attestation verify Naptop-Setup-0.4.0.exe --repo ductruongvu23/naptop
 ```
 
 ## Cách dùng
@@ -62,20 +62,21 @@ Naptop không phát tiếng.
 
 - Có nhiều màn hình thì chọn **Màn hình 1**, **Màn hình 2** hoặc **Cả hai** ở góc trên bên trái.
 - Bấm vào một ô để dùng nền đó. Ô **Hình nền Windows** đưa bạn về hình nền cũ.
-- Rê chuột vào một ô rồi bấm dấu **✕** để bỏ nền khỏi thư viện. File gốc vẫn còn nguyên. Riêng nền nằm trong thư mục của Naptop thì app hỏi bạn muốn giữ file hay đưa vào Thùng rác.
+- Rê chuột vào một ô rồi bấm dấu **✕** để bỏ nền khỏi thư viện. File gốc vẫn còn nguyên. Riêng nền nằm trong thư mục của Naptop thì app hỏi bạn muốn giữ file hay đưa vào Thùng rác. Các lớp bạn thêm lên nền đó cũng vào Thùng rác.
 - Dùng bàn phím cũng được: Tab để tới các ô, phím mũi tên để di chuyển, Enter để chọn, Delete để bỏ.
 
 ### 3. Chỉnh từng nền
 
-<img src="docs/adjust.png" width="600" alt="Bảng chỉnh của một nền: nền động phía sau, hiện giây, cỡ chữ, kiểu giờ, màu chữ, lời chào, ảnh lá rơi">
+<img src="docs/adjust.png" width="600" alt="Bảng chỉnh của một nền: nút Thêm lớp, nền động phía sau, hiện giây, cỡ chữ, kiểu giờ, màu chữ">
 
 Bấm **Chỉnh** trên ô đang chạy. Bạn đổi được những gì tác giả của nền cho phép, như màu, cỡ chữ hay kiểu giờ. Kéo tới đâu hình nền đổi tới đó.
 
+- **Lớp phía trước:** bấm **Thêm lớp** để đặt đồng hồ, ngày, chữ, ảnh, thanh nhạc hay tuyết lên nền này. File của nền không bị sửa.
 - **Nền động phía sau:** đặt video của bạn ở sau đồng hồ hoặc hiệu ứng.
 - **Kiểu phủ:** phủ kín, hiện trọn hoặc kéo giãn.
 - **Mức đồ họa:** cho riêng nền này nhẹ hơn hoặc đẹp hơn mức chung.
 - **Card đồ họa:** máy có từ hai card trở lên thì chọn được card chạy riêng nền này.
-- **Về mặc định:** bỏ mọi thay đổi.
+- **Về mặc định:** bỏ mọi thay đổi, trừ các lớp bạn đã thêm.
 
 ### 4. Tự tạo hình nền
 
@@ -92,7 +93,7 @@ Muốn sửa sâu hơn thì bấm **Sửa bằng mã**. Lưu file là hình nề
 Bấm **Cài đặt** ở góc dưới bên trái để đổi:
 
 - **Đồ họa:** từ **Tiết kiệm** tới **Tối đa**, hoặc tự chọn tốc độ hình, độ nét và khử răng cưa. Mức có sẵn là **Cân bằng**, chạy 30 hình mỗi giây và tự giảm độ nét nếu card yếu. Quầng sáng rực của một số nền chỉ có ở **Đẹp** và **Tối đa**. Video luôn giữ nguyên bản.
-- **Tài nguyên máy:** chọn card đồ họa chạy hình nền, và đặt mức CPU, RAM, GPU tối đa. CPU tính chung cho mọi nền. RAM và GPU tính cho từng nền hiệu ứng hoặc nền web: nền cần nhiều RAM hơn sẽ dừng, nền nặng sẽ vẽ ít hình hơn mỗi giây. Video chỉ theo mức CPU. Trong nền web, mức GPU không làm chậm được video và hiệu ứng CSS của trang.
+- **Tài nguyên máy:** chọn card đồ họa chạy hình nền, và đặt mức CPU, RAM, GPU tối đa. CPU tính chung cho mọi nền. RAM và GPU tính cho từng nền hiệu ứng hoặc nền web: nền cần nhiều RAM hơn sẽ dừng, nền nặng sẽ vẽ ít hình hơn mỗi giây. Các lớp thêm lên một nền được tính như một nền hiệu ứng riêng. Video chỉ theo mức CPU. Trong nền web, mức GPU không làm chậm được video và hiệu ứng CSS của trang.
 - **Khi nào dừng:** lúc có app toàn màn hình, lúc dùng pin.
 - **Âm thanh:** có chuyển động theo nhạc hay không, và độ nhạy.
 - **Chung:** khởi động cùng Windows, ngôn ngữ.
@@ -124,6 +125,7 @@ Lúc nghỉ, khung hình cuối vẫn nằm yên trên màn hình. Nghỉ quá 1
 | Nền hiệu ứng: 16 nền thật của Wallpaper Engine | 0,3–2,5% | 23–127 MB, một nền 176 MB | 0–20% | 32–348 MB |
 | Nền tự tạo | 0,1–0,8% | 20–47 MB | 0–13% | 20–65 MB |
 | Nền web | 1% | 88 MB | 1% | 149 MB |
+| Các lớp thêm lên một nền, cộng vào số của nền đó | 0–0,4% | 14–22 MB | 0–1% | 20–30 MB |
 | Nghỉ quá 10 giây, loại nào cũng vậy | 0% | 7–15 MB | 0% | 0 MB |
 
 Đo ngày 23 và 24/12/2026 trên laptop Core i7-13620H, RTX 5050, một màn hình 1920×1200, mức **Cân bằng**. Nền tốn 176 MB có nhiều video 4K bên trong. Máy khác và nền khác sẽ cho số khác.
@@ -155,7 +157,7 @@ Vẫn chưa được thì [báo lỗi ở đây](../../issues), kèm bản Windo
 - Nền web hiện bằng [WebView2](https://learn.microsoft.com/microsoft-edge/webview2/concepts/data-privacy) của Microsoft. Naptop đã tắt SmartScreen và việc gửi báo cáo lỗi của nó. WebView2 vẫn có thể gửi dữ liệu chẩn đoán cho Microsoft. Phần không bắt buộc thì theo mục **Diagnostics & feedback** trong Settings của Windows.
 - Khi hình nền chuyển động theo nhạc, Naptop chỉ đo độ to nhỏ của tiếng máy đang phát. Nó không ghi âm và không dùng micro.
 - Trước khi cài bản mới, Naptop so file tải về với mã kiểm tra trên GitHub. Không khớp thì xóa.
-- Danh sách nền và cài đặt nằm trong `HKCU\Software\Naptop`. Nền tự tạo và nền giải nén nằm trong `%LOCALAPPDATA%\Naptop\Wallpapers`.
+- Danh sách nền và cài đặt nằm trong `HKCU\Software\Naptop`. Nền tự tạo, nền giải nén và các lớp thêm lên nền khác nằm trong `%LOCALAPPDATA%\Naptop\Wallpapers`.
 - Gỡ cài đặt thì Naptop hỏi bạn có muốn giữ các nền tự tạo không. Video và nền ở chỗ khác không bị đụng tới.
 
 ## Tự build

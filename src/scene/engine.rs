@@ -50,6 +50,9 @@ pub struct Start {
     pub colors: Vec<String>,
     /// A video to play in place of the picture at the back.
     pub back: Option<String>,
+    /// Lies on top of another wallpaper, so nothing of it is black where it has no layers. Then `back`
+    /// is a picture or video of that wallpaper.
+    pub over: bool,
     pub fit: Fit,
     /// Of the picture to draw, and of the display.
     pub size: (u32, u32),
@@ -835,7 +838,9 @@ impl Scene {
             return Err(broken("no room for the picture"));
         };
         let [r, g, b] = self.about_three("clearcolor", 0.);
-        self.plan().clear(&screen, [r, g, b, 1.]);
+        let over = self.own.as_ref().is_some_and(Stage::is_over);
+        let empty = if over { [0.; 4] } else { [r, g, b, 1.] };
+        self.plan().clear(&screen, empty);
         for l in &self.layers {
             // What it has to give is the screen as it is at its turn, not when others ask for it.
             if l.behind && self.lends(l.id, 0) {
@@ -1377,6 +1382,7 @@ mod tests {
             values: User::new(),
             colors: Vec::new(),
             back: None,
+            over: false,
             fit: Fit::Cover,
             size,
             display: size,

@@ -17,7 +17,7 @@ use crate::web::Web;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -383,6 +383,8 @@ struct Slot {
     saved_pos: f64,
     /// Of a wallpaper that a person may be writing.
     watch: Option<Watch>,
+    /// The same for the layers on top of a wallpaper, with their folder.
+    watch_top: Option<(PathBuf, Watch)>,
 }
 
 impl Slot {
@@ -398,8 +400,30 @@ impl Slot {
             player: None,
             saved_pos,
             watch: None,
+            watch_top: None,
         }
     }
+
+    /// Notices changes of the layers on top from now on, also when their file is broken.
+    fn follow_top(&mut self, hwnd: HWND, idx: usize, file: Option<&str>) {
+        let dir = file.and_then(|f| Path::new(f).parent());
+        if self.watch_top.as_ref().map(|(old, _)| old.as_path()) != dir {
+            let new = dir.and_then(|d| Some((d.to_path_buf(), follow(hwnd, idx, true, d)?)));
+            self.watch_top = new;
+        }
+    }
+}
+
+/// Tells this window when somebody changes the files of the wallpaper of a display, or with `top`
+/// those of the layers on top of it.
+fn follow(hwnd: HWND, idx: usize, top: bool, folder: &Path) -> Option<Watch> {
+    let hwnd = hwnd.0 as usize;
+    let tell = move || {
+        let to = Some(HWND(hwnd as *mut c_void));
+        // SAFETY: Posting plain numbers.
+        let _ = unsafe { PostMessageW(to, WM_FILES, WPARAM(idx), LPARAM(isize::from(top))) };
+    };
+    Watch::new(folder, tell).ok()
 }
 
 struct App {
@@ -608,7 +632,7 @@ impl App {
         }
         for slot in &mut self.slots {
             slot.player = None;
-            slot.watch = None;
+            (slot.watch, slot.watch_top) = (None, None);
         }
         self.layer = None;
         self.unsupported = false;
@@ -711,15 +735,7 @@ impl App {
             Ok(source) => is_own(source).then_some(source.dir.as_path()),
             Err(_) => Path::new(path).parent().filter(|dir| library::is_own(dir)),
         };
-        slot.watch = folder.and_then(|dir| {
-            let hwnd = self.hwnd.0 as usize;
-            let tell = move || {
-                let to = Some(HWND(hwnd as *mut c_void));
-                // SAFETY: Posting a plain number.
-                let _ = unsafe { PostMessageW(to, WM_FILES, WPARAM(idx), LPARAM(0)) };
-            };
-            Watch::new(dir, tell).ok()
-        });
+        slot.watch = folder.and_then(|dir| follow(self.hwnd, idx, false, dir));
         if folder.is_some() {
             let trouble = match &source {
                 Err(Problem::Broken(file)) => Some(file.as_str()),
@@ -730,6 +746,7 @@ impl App {
 
         let settings = Settings::open(windows_registry::CURRENT_USER);
         let adjust = settings.map(|s| s.adjust(path)).unwrap_or_default();
+        slot.follow_top(self.hwnd, idx, adjust.top.as_deref());
         let show = Show::new(source?, adjust, &self.general, self.lang);
         let player = match &mut slot.player {
             Some(player) => player,
@@ -746,9 +763,14 @@ impl App {
         let (Some(path), Some(old)) = (&slot.wallpaper, &slot.show) else {
             return;
         };
-        let adjust = settings.adjust(path);
-        let new = Show::new(old.source.clone(), adjust, &self.general, self.lang);
-        if step(old, &new) == Step::Nothing {
+        let (adjust, source) = (settings.adjust(path), old.source.clone());
+        slot.follow_top(self.hwnd, idx, adjust.top.as_deref());
+        let new = Show::new(source, adjust, &self.general, self.lang);
+        if slot
+            .show
+            .as_ref()
+            .is_none_or(|old| step(old, &new) == Step::Nothing)
+        {
             return;
         }
         slot.machine.renew();
@@ -757,6 +779,30 @@ impl App {
         if let Err(err) = changed {
             self.fail(idx, err.into(), now);
         }
+    }
+
+    /// Somebody changed the files of the layers on top of a wallpaper.
+    fn on_top_files(&mut self, idx: usize) {
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return;
+        };
+        match (slot.show.as_ref().map(|s| &s.top), &slot.player) {
+            // They go on as they were when something is wrong now.
+            (Some(Some(top)), Some(player)) => {
+                if let Ok(text) = std::fs::read_to_string(top.source.main_file()) {
+                    player.design_top(&text);
+                    slot.machine.renew();
+                }
+            }
+            // Something was wrong until now.
+            (Some(None), _) => {
+                if let Ok(settings) = Settings::open(windows_registry::CURRENT_USER) {
+                    self.tune(idx, &settings, Instant::now());
+                }
+            }
+            _ => {}
+        }
+        self.eval();
     }
 
     /// Somebody changed the files of a wallpaper.
@@ -894,7 +940,7 @@ impl App {
                 );
             if changed || retry {
                 let slot = &mut self.slots[idx];
-                (slot.show, slot.watch) = (None, None);
+                (slot.show, slot.watch, slot.watch_top) = (None, None, None);
                 slot.wallpaper = desired;
                 slot.saved_pos = 0.0;
                 let action = slot.machine.set_video(slot.wallpaper.is_some());
@@ -1285,6 +1331,7 @@ impl App {
             WM_WALLPAPER_DESTROYED => self.on_wallpaper_destroyed(wp.0),
             WM_RELOAD => self.reload(),
             WM_SET_PAUSED => self.set_paused(wp.0 != 0),
+            WM_FILES if lp.0 != 0 => self.on_top_files(wp.0),
             WM_FILES => self.on_files(wp.0),
             WM_UPDATE => self.tell_about_update(wp.0),
             WM_STATUS => return Some(LRESULT(self.query_status(wp.0))),

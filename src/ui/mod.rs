@@ -69,6 +69,7 @@ fn plays(source: &Source, lang: Lang) -> Result<(), Problem> {
         Kind::Web => web::available().then_some(()).ok_or(Problem::NeedsWebView),
         Kind::Scene => {
             let order = Order {
+                over: false,
                 source: source.clone(),
                 adjust: Adjust::default(),
                 look: Look::default(),
@@ -1620,6 +1621,7 @@ pub(super) mod tests {
         state.on_pick_back(note("pick"));
         state.on_clear_back(note("clear"));
         state.on_reset(note("reset"));
+        state.on_edit_layers(note("layers"));
         {
             let log = log.clone();
             state.on_set_on(move |i, on| log.borrow_mut().push(format!("{i}={on}")));
@@ -1636,10 +1638,11 @@ pub(super) mod tests {
             "back",
             "the panel has the keyboard as soon as it opens"
         );
-        // Close, remove the video, choose another one, the switch, the slider.
-        go(&[K::Tab, K::Return, K::Tab, K::Return, K::Tab, K::Return]);
+        // Close, add a layer, remove the video, choose another one, the switch, the slider.
+        go(&[K::Tab, K::Return, K::Tab, K::Return]);
+        go(&[K::Tab, K::Return, K::Tab, K::Return]);
         go(&[K::Tab, K::Space, K::Tab, K::RightArrow]);
-        assert_eq!(taken(), "back clear pick 1=false 2=73");
+        assert_eq!(taken(), "back layers clear pick 1=false 2=73");
 
         // --- A wallpaper far down is scrolled to ---
         let seen = Rc::new(RefCell::new((0, 0)));

@@ -8,7 +8,7 @@
 
 - **Three kinds of wallpapers:** videos, effect wallpapers and web pages. Clocks show your PC's time, and pictures move with your music and your mouse.
 - **Uses what you have:** wallpapers of Wallpaper Engine on your PC, and files exported from Lively.
-- **Make your own:** put clocks, dates, text, pictures, videos and music bars together in the app. If you can code, you can go further.
+- **Make your own:** put clocks, dates, text, pictures, videos and sound bars together in the app, or on top of a wallpaper that you have. If you can code, you can go further.
 - **Light:** a 1080p video takes about 40 MB of memory and less than 1% of the processor. The heaviest of 16 real effect wallpapers takes 2.5%.
 - **Rests by itself:** the wallpaper stops and gives its memory back when windows cover it, when you play a game, and when the PC is locked.
 - **Several displays:** a wallpaper for each display, or one for all of them.
@@ -33,7 +33,7 @@ From then on Naptop tells you when there is a new version. Click **Install updat
 To make sure it was built from the source code here, use the [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify Naptop-Setup-0.3.0.exe --repo ductruongvu23/naptop
+gh attestation verify Naptop-Setup-0.4.0.exe --repo ductruongvu23/naptop
 ```
 
 ## How to use it
@@ -62,20 +62,21 @@ Naptop does not play sound.
 
 - With more than one display, pick **Display 1**, **Display 2** or **Both** at the top left.
 - Click a tile to use that wallpaper. **Windows wallpaper** brings your old wallpaper back.
-- Point at a tile and click **✕** to take it out of the library. The file itself stays where it is. For a wallpaper in Naptop's own folder, the app asks whether to keep the files or move them to the Recycle Bin.
+- Point at a tile and click **✕** to take it out of the library. The file itself stays where it is. For a wallpaper in Naptop's own folder, the app asks whether to keep the files or move them to the Recycle Bin. Layers that you added on top go to the Recycle Bin too.
 - The keyboard works too: Tab goes to the tiles, the arrow keys move between them, Enter chooses and Delete removes.
 
 ### 3. Adjust a wallpaper
 
-<img src="docs/adjust-en.png" width="600" alt="The panel of one wallpaper: a video behind it, show seconds, text size, clock style, text color, greeting, and a picture for the leaves">
+<img src="docs/adjust-en.png" width="600" alt="The panel of one wallpaper: the button Add layer, a video behind it, show seconds, text size, clock style and text color">
 
 Click **Adjust** on the running tile. You can change what the author of the wallpaper left open, such as colors, text size or the clock style. The wallpaper follows while you move a slider.
 
+- **Layers on top:** click **Add layer** to put a clock, the date, text, pictures, sound bars or snow on top of this wallpaper. Its own files do not change.
 - **Video behind it:** puts a video of yours behind a clock or an effect.
 - **Fit:** fill the display, show all of it, or stretch.
 - **Graphics level:** makes this one wallpaper lighter or nicer than the rest.
 - **Graphics card:** with two or more cards in the PC, picks the one that runs this wallpaper.
-- **Back to defaults:** takes back all changes.
+- **Back to defaults:** takes back all changes, but keeps the layers that you added.
 
 ### 4. Make your own
 
@@ -92,7 +93,7 @@ To go further, click **Edit code**. The wallpaper follows as soon as you save a 
 Click **Settings** at the bottom left to change:
 
 - **Graphics:** from **Saving** to **Max**, or your own choice of frame rate, resolution and anti-aliasing. The default is **Balanced**: 30 frames per second, and a lower resolution by itself when the graphics card is weak. The bright glow of some wallpapers only runs at **Nice** and **Max**. Videos always play as they are.
-- **PC resources:** the graphics card that runs wallpapers, and the most CPU, RAM and GPU they may take. The CPU limit is for all wallpapers together. Those for RAM and GPU are for each effect or web wallpaper: one that needs more RAM stops, and a heavy one draws fewer pictures per second. Videos only follow the CPU limit. In a web wallpaper, the GPU limit cannot slow down the videos and CSS effects of the page.
+- **PC resources:** the graphics card that runs wallpapers, and the most CPU, RAM and GPU they may take. The CPU limit is for all wallpapers together. Those for RAM and GPU are for each effect or web wallpaper: one that needs more RAM stops, and a heavy one draws fewer pictures per second. Layers on top of a wallpaper count as an effect wallpaper of their own. Videos only follow the CPU limit. In a web wallpaper, the GPU limit cannot slow down the videos and CSS effects of the page.
 - **When to pause:** for full-screen apps and on battery.
 - **Sound:** whether wallpapers move with your music, and how much.
 - **General:** start with Windows, and the language.
@@ -124,6 +125,7 @@ At rest, the last frame stays on the screen. After 10 seconds Naptop gives almos
 | Effect wallpapers: 16 real ones of Wallpaper Engine | 0.3–2.5% | 23–127 MB, one 176 MB | 0–20% | 32–348 MB |
 | Wallpapers made in Naptop | 0.1–0.8% | 20–47 MB | 0–13% | 20–65 MB |
 | Web wallpapers | 1% | 88 MB | 1% | 149 MB |
+| Layers on top of a wallpaper, added to what that one takes | 0–0.4% | 14–22 MB | 0–1% | 20–30 MB |
 | At rest for over 10 seconds, any kind | 0% | 7–15 MB | 0% | 0 MB |
 
 Measured on 23 and 24 December 2026 on a laptop with a Core i7-13620H and an RTX 5050, one 1920×1200 display, at the **Balanced** level. The one that takes 176 MB has several 4K videos inside. Other PCs and wallpapers give other numbers.
@@ -155,7 +157,7 @@ Still stuck? [Report it here](../../issues) with your version of Windows and wha
 - Web wallpapers are shown by Microsoft's [WebView2](https://learn.microsoft.com/microsoft-edge/webview2/concepts/data-privacy). Naptop turns off its SmartScreen and its crash reports. WebView2 may still send diagnostic data to Microsoft. The optional part follows **Diagnostics & feedback** in the Windows settings.
 - When a wallpaper moves with your music, Naptop only measures how loud the sound of the PC is. It records nothing and does not use the microphone.
 - Before it installs an update, Naptop compares the file with the checksum on GitHub. If they differ, it deletes the file.
-- Your library and settings are in `HKCU\Software\Naptop`. Wallpapers that you made or unpacked are in `%LOCALAPPDATA%\Naptop\Wallpapers`.
+- Your library and settings are in `HKCU\Software\Naptop`. Wallpapers that you made or unpacked, and layers on top of others, are in `%LOCALAPPDATA%\Naptop\Wallpapers`.
 - When you uninstall, Naptop asks whether to keep the wallpapers you made. Videos and wallpapers in other places are never touched.
 
 ## Build it yourself

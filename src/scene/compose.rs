@@ -1140,10 +1140,9 @@ impl Scene {
             return None;
         }
         let part = self.covered(&sh);
-        let blend = if m.blend == Blend::Add {
-            Blend::Add
-        } else {
-            Blend::Alpha
+        let blend = match m.blend {
+            Blend::Add | Blend::Under => m.blend,
+            _ => Blend::Alpha,
         };
         let screen = self.screen()?;
         if !changed && l.mode == 0 && !l.behind && !l.full {

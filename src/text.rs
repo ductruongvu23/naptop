@@ -102,6 +102,8 @@ pub struct Strings {
     pub artist: &'static str,
     /// The first words of a new layer.
     pub words: &'static str,
+    /// What layers on top of a wallpaper are called, and their folder.
+    pub layers_on: &'static str,
 }
 
 pub fn strings(lang: Lang) -> Strings {
@@ -138,6 +140,7 @@ pub fn strings(lang: Lang) -> Strings {
             song: "Tên bài hát",
             artist: "Ca sĩ",
             words: "Chữ của bạn",
+            layers_on: "Lớp trên {title}",
         },
         Lang::En => Strings {
             playing: "Playing",
@@ -171,6 +174,7 @@ pub fn strings(lang: Lang) -> Strings {
             song: "Name of the song",
             artist: "Artist",
             words: "Your text",
+            layers_on: "Layers on {title}",
         },
     }
 }

@@ -224,6 +224,8 @@ pub struct Adjust {
     /// Another graphics card than for all wallpapers. An empty one is that of the display.
     pub card: Option<String>,
     pub back: Option<String>,
+    /// The `naptop.json` with the layers that lie on top of it.
+    pub top: Option<String>,
     pub net: bool,
     pub set: Map<String, Value>,
 }
@@ -231,11 +233,13 @@ pub struct Adjust {
 impl Adjust {
     pub fn read(text: &str) -> Adjust {
         let v: Value = serde_json::from_str(text).unwrap_or_default();
+        let file = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(Into::into);
         Adjust {
             fit: Fit::from_name(v["fit"].as_str().unwrap_or_default()),
             level: v["level"].as_u64().map(|n| Level::from_number(n as u32)),
             card: v["card"].as_str().map(Into::into),
-            back: v["back"].as_str().filter(|s| !s.is_empty()).map(Into::into),
+            back: file(&v["back"]),
+            top: file(&v["top"]),
             net: v["net"].as_bool().unwrap_or(false),
             set: v["set"].as_object().cloned().unwrap_or_default(),
         }
@@ -255,6 +259,9 @@ impl Adjust {
         }
         if let Some(back) = &self.back {
             o.insert("back".into(), json!(back));
+        }
+        if let Some(top) = &self.top {
+            o.insert("top".into(), json!(top));
         }
         if self.net {
             o.insert("net".into(), json!(true));
@@ -379,6 +386,7 @@ mod tests {
             level: Some(Level::Max),
             card: Some(String::new()),
             back: Some(r"D:\Video\Biển #1.mp4".into()),
+            top: Some(r"D:\Lớp #1\naptop.json".into()),
             net: true,
             set: Map::new(),
         };

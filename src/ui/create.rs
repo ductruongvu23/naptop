@@ -56,6 +56,7 @@ const SHADERS: &str = "*.hlsl";
 pub(super) struct Work {
     folder: PathBuf,
     editor: Editor,
+    below: Option<Below>,
     /// Just made from a template. The person can still go back as if nothing had happened.
     fresh: bool,
     /// When something was changed that the file does not have yet.
@@ -83,6 +84,14 @@ pub(super) struct Work {
     live: Option<Live>,
     _watch: Option<Watch>,
     _timer: Timer,
+}
+
+/// Another wallpaper, when the layers of the page lie on top of that.
+struct Below {
+    /// As the library writes it.
+    path: String,
+    /// What the preview shows of it, a picture or a video.
+    picture: Option<String>,
 }
 
 /// The preview. A process of its own draws it.
@@ -224,10 +233,99 @@ pub(super) fn open(ctrl: &Rc<RefCell<Controller>>, wallpaper: Option<&Path>) {
         Err(_) => Err(text::reason(&Problem::Missing, lang).long),
     };
     match (design, file.parent()) {
-        (Ok(design), Some(folder)) => begin(ctrl, folder, design, false),
+        (Ok(design), Some(folder)) => begin(ctrl, folder, design, false, None),
         (Err(why), _) => adjust::tell(ctrl, why),
         _ => {}
     }
+}
+
+/// Shows the page for the layers that lie on top of a wallpaper that was not made in Naptop. At first
+/// there are none.
+pub(super) fn open_on_top(
+    ctrl: &Rc<RefCell<Controller>>,
+    path: String,
+    source: Source,
+    adjust: Adjust,
+) {
+    let lang = ctrl.borrow().lang;
+    let read = |file: &String| Some((PathBuf::from(file), fs::read_to_string(file).ok()?));
+    let (folder, design, fresh) = match adjust.top.as_ref().and_then(read) {
+        Some((file, text)) => match (Design::read(&text), file.parent()) {
+            (Ok(design), Some(folder)) => (folder.to_path_buf(), design, false),
+            (Err(t), _) => return adjust::tell(ctrl, text::in_code(&t.to_string(), lang)),
+            _ => return,
+        },
+        None => {
+            let title = text::strings(lang).layers_on;
+            let design = Design {
+                title: title.replace("{title}", &source.title),
+                layers: Vec::new(),
+                script: None,
+            };
+            match write_new(ctrl, &design) {
+                Ok(folder) => (folder, design, true),
+                Err(err) => return adjust::tell(ctrl, not_saved(err, lang)),
+            }
+        }
+    };
+    // The panel would write the settings of the wallpaper again as it knows them.
+    adjust::close(ctrl);
+    let still = folder.join(watch::PREVIEW);
+    let picture = match source.kind {
+        Kind::Video => Some(source.main_file()),
+        Kind::Scene if still.is_file() => Some(still.clone()), // From the last time.
+        _ => source.preview.clone(),
+    };
+    let below = Below {
+        path,
+        picture: picture.map(|p| p.to_string_lossy().into_owned()),
+    };
+    begin(ctrl, &folder, design, fresh, Some(below));
+    if source.kind != Kind::Scene {
+        return;
+    }
+    let (size, card) = ctrl.borrow().display();
+    std::thread::spawn(move || {
+        if let Some(picture) = first_picture(source, adjust, size, card, lang)
+            && let Ok(_com) = ComScope::init_sta()
+            && still::save_jpeg(&still, picture.size, &picture.bgra).is_ok()
+        {
+            on_ui(move |ctrl| {
+                let mut c = ctrl.borrow_mut();
+                if let Some(w) = c.create.as_mut().filter(|w| w.folder == folder)
+                    && let Some(below) = &mut w.below
+                {
+                    below.picture = Some(still.to_string_lossy().into_owned());
+                    w.view.end(); // The next one shows it.
+                    w.view.failed = false;
+                }
+            });
+        }
+    });
+}
+
+/// What a wallpaper with effects looks like on a display. Takes a second or so.
+fn first_picture(
+    source: Source,
+    adjust: Adjust,
+    (w, h): (u32, u32),
+    card: Option<LUID>,
+    lang: Lang,
+) -> Option<Picture> {
+    let scale = (WIDEST / w as f32).min(1.);
+    let order = cage::Order {
+        source,
+        adjust,
+        over: false,
+        look: Look::default(),
+        size: ((w as f32 * scale) as u32, (h as f32 * scale) as u32),
+        refresh: 60,
+        at: 5., // Some of them start in the dark.
+        card,
+        memory: 0,
+        lang,
+    };
+    cage::try_out(&order).ok()
 }
 
 fn show_templates(ctrl: &Rc<RefCell<Controller>>, message: &str) {
@@ -282,17 +380,20 @@ fn not_saved(err: io::Error, lang: Lang) -> String {
     Banner::NotSaved(code).words(lang).0
 }
 
+fn write_new(ctrl: &Rc<RefCell<Controller>>, design: &Design) -> io::Result<PathBuf> {
+    let folder = new_folder(ctrl, &design.title)?;
+    fs::create_dir(&folder)?;
+    store(&folder, &design.text())?;
+    Ok(folder)
+}
+
 fn make(ctrl: &Rc<RefCell<Controller>>, design: Design) {
-    let made = new_folder(ctrl, &design.title).and_then(|folder| {
-        fs::create_dir(&folder)?;
-        store(&folder, &design.text())?;
-        Ok(folder)
-    });
+    let made = write_new(ctrl, &design);
     let lang = ctrl.borrow().lang;
     // With a video of the person it is theirs already.
     let fresh = design.files().is_empty();
     match made {
-        Ok(folder) => begin(ctrl, &folder, design, fresh),
+        Ok(folder) => begin(ctrl, &folder, design, fresh, None),
         Err(err) => return show_templates(ctrl, &not_saved(err, lang)),
     }
     if let Some(w) = ctrl.borrow_mut().create.as_mut().filter(|_| !fresh) {
@@ -324,7 +425,13 @@ fn start_page(ctrl: &Rc<RefCell<Controller>>) {
     }
 }
 
-fn begin(ctrl: &Rc<RefCell<Controller>>, folder: &Path, design: Design, fresh: bool) {
+fn begin(
+    ctrl: &Rc<RefCell<Controller>>,
+    folder: &Path,
+    design: Design,
+    fresh: bool,
+    below: Option<Below>,
+) {
     close(ctrl);
     let weak = Rc::downgrade(ctrl);
     let timer = Timer::default();
@@ -339,6 +446,7 @@ fn begin(ctrl: &Rc<RefCell<Controller>>, folder: &Path, design: Design, fresh: b
         folder: folder.into(),
         stored: design.text(),
         editor: Editor::new(design),
+        below,
         fresh,
         changed: None,
         wrong: String::new(),
@@ -386,15 +494,25 @@ pub(super) fn close(ctrl: &Rc<RefCell<Controller>>) {
         let kept = c.keep_work();
         let Some(mut w) = c.create.take() else { return };
         w.view.end();
+        let kept = kept.map_err(|err| c.record_save_error(err.into())).is_ok();
+        let no_layers = w.below.is_some() && w.editor.design.layers.is_empty();
         if w.fresh {
             drop(w._watch.take());
             let _ = fs::remove_file(w.folder.join(native::FILE));
+            if w.below.is_some() {
+                let _ = fs::remove_file(w.folder.join(watch::PREVIEW));
+            }
             let _ = fs::remove_dir(&w.folder); // Only when nobody put anything into it.
             None
-        } else {
-            if let Err(err) = kept {
-                c.record_save_error(err.into());
+        } else if no_layers && kept {
+            drop(w._watch.take());
+            if let Err(err) = (c.services.recycle)(&w.folder) {
+                c.record_save_error(err);
             }
+            None
+        } else if w.below.is_some() {
+            None
+        } else {
             w.save_picture();
             Some(w.path())
         }
@@ -448,7 +566,11 @@ impl Work {
                 preview: None,
                 items: Vec::new(),
             },
-            adjust: Adjust::default(),
+            adjust: Adjust {
+                back: self.below.as_ref().and_then(|b| b.picture.clone()),
+                ..Adjust::default()
+            },
+            over: self.below.is_some(),
             look: Look {
                 fps: 30,
                 size: 100,
@@ -650,6 +772,7 @@ impl Controller {
         state.set_at(design.layers.len() as i32 - 1 - w.editor.at as i32);
         state.set_name(w.editor.chosen().map_or("", |l| &l.name).into());
         state.set_title(design.title.as_str().into());
+        state.set_on_top(w.below.is_some());
         state.set_full(w.editor.is_full());
         state.set_can_undo(w.editor.can_undo());
 
@@ -669,7 +792,8 @@ impl Controller {
         w.view.again = true;
     }
 
-    /// Stores what the file does not have yet. The first time, the wallpaper goes into the library.
+    /// Stores what the file does not have yet. The first time, the wallpaper goes into the library, or
+    /// the layers go on top of theirs.
     fn keep_work(&mut self) -> io::Result<()> {
         let Some(w) = &mut self.create else {
             return Ok(());
@@ -681,7 +805,15 @@ impl Controller {
         store(&w.folder, &text)?;
         (w.stored, w.changed) = (text, None);
         let path = w.path();
-        if self.tile_of(&path).is_none() {
+        if let Some(below) = &w.below {
+            let mut adjust = self.settings.adjust(&below.path);
+            let top = (!w.editor.design.layers.is_empty()).then_some(path);
+            if adjust.top != top {
+                adjust.top = top;
+                self.settings.set_adjust(&below.path, &adjust)?;
+                (self.services.notify_reload)();
+            }
+        } else if self.tile_of(&path).is_none() {
             self.settings.add(&path)?;
             self.lib.items = self.settings.library();
         }
@@ -866,8 +998,17 @@ fn pick(owner: dialogs::Owner, kind: &str, lang: Lang) -> Option<Result<String, 
     Some(check(&path, kind, lang).map(|()| path))
 }
 
+/// A layer as it starts. On top of another wallpaper it must not hide all of that.
+fn new_layer(kind: &str, over: bool) -> Value {
+    match kind {
+        "video" | "picture" if over => json!({ "type": kind, "width": 40, "size": 40 }),
+        "color" if over => json!({ "type": kind, "width": 40, "size": 40, "opacity": 60 }),
+        _ => json!({ "type": kind }),
+    }
+}
+
 /// Puts a file into the layer that still waits for one of its kind, or into a new one.
-fn add_file(editor: &mut Editor, kind: &str, name: &str, path: &str) {
+fn add_file(editor: &mut Editor, kind: &str, name: &str, path: &str, over: bool) {
     let mut all = editor.design.layers.iter();
     match all.position(|l| l.kind() == kind && l.text("file").is_empty()) {
         Some(at) => {
@@ -875,7 +1016,9 @@ fn add_file(editor: &mut Editor, kind: &str, name: &str, path: &str) {
             editor.set("file", json!(path), Instant::now());
         }
         None => {
-            editor.add(name, json!({ "type": kind, "file": path }));
+            let mut layer = new_layer(kind, over);
+            layer["file"] = json!(path);
+            editor.add(name, layer);
         }
     }
 }
@@ -890,6 +1033,7 @@ pub(super) fn take_files(ctrl: &Rc<RefCell<Controller>>, paths: &[String]) -> bo
     let c = ctrl.borrow();
     let Some(w) = &c.create else { return false };
     let (folder, lang, paths) = (w.folder.clone(), c.lang, paths.to_vec());
+    let over = w.below.is_some();
     std::thread::spawn(move || {
         for path in paths {
             let kind = kind_of(&path).unwrap_or("");
@@ -901,7 +1045,9 @@ pub(super) fn take_files(ctrl: &Rc<RefCell<Controller>>, paths: &[String]) -> bo
                     return;
                 }
                 match usable {
-                    Ok(()) => change(&ctrl, |e| add_file(e, kind, kind_name(kind, lang), &path)),
+                    Ok(()) => change(&ctrl, |e| {
+                        add_file(e, kind, kind_name(kind, lang), &path, over);
+                    }),
                     Err(why) => say(&ctrl, why),
                 }
             });
@@ -912,10 +1058,10 @@ pub(super) fn take_files(ctrl: &Rc<RefCell<Controller>>, paths: &[String]) -> bo
 
 /// Adds a layer. Those that show a file ask for it first.
 fn add(ctrl: &Rc<RefCell<Controller>>, kind: &'static str) {
-    let (lang, owner, folder) = {
+    let (lang, owner, folder, over) = {
         let c = ctrl.borrow();
         let Some(w) = &c.create else { return };
-        (c.lang, c.owner(), w.folder.clone())
+        (c.lang, c.owner(), w.folder.clone(), w.below.is_some())
     };
     let name = match (kind, lang) {
         // What it starts with.
@@ -928,11 +1074,11 @@ fn add(ctrl: &Rc<RefCell<Controller>>, kind: &'static str) {
             owner,
             move |owner| pick(owner, kind, lang),
             move |ctrl, picked| match picked {
-                Ok(path) => change(&ctrl, |e| add_file(e, kind, name, &path)),
+                Ok(path) => change(&ctrl, |e| add_file(e, kind, name, &path, over)),
                 Err(why) => say(&ctrl, why),
             },
         ),
-        "shader" => match new_file(&folder, "shader", "hlsl", native::sample_shader(lang)) {
+        "shader" => match new_file(&folder, "shader", "hlsl", native::sample_shader(lang, over)) {
             Ok(file) => change(ctrl, |e| {
                 e.add(name, json!({ "type": kind, "file": file }));
             }),
@@ -945,7 +1091,7 @@ fn add(ctrl: &Rc<RefCell<Controller>>, kind: &'static str) {
             );
         }),
         _ => change(ctrl, |e| {
-            e.add(name, json!({ "type": kind }));
+            e.add(name, new_layer(kind, over));
         }),
     }
 }
@@ -1137,12 +1283,23 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
     {
         let (weak, c) = (window.as_weak(), ctrl.clone());
         state.on_back(move || {
-            let fresh = c.borrow().create.as_ref().is_some_and(|w| w.fresh);
-            if fresh {
+            let (fresh, below) = {
+                let c = c.borrow();
+                let w = c.create.as_ref();
+                let below = w.and_then(|w| Some(w.below.as_ref()?.path.clone()));
+                (w.is_some_and(|w| w.fresh), below)
+            };
+            if fresh && below.is_none() {
                 close(&c);
                 show_templates(&c, "");
             } else if let Some(w) = weak.upgrade() {
                 w.set_page(Page::Library);
+            }
+            // Back to the panel that it was opened from. That reads what is stored here.
+            if let Some(path) = below {
+                close(&c);
+                let tile = c.borrow().tile_of(&path);
+                adjust::open(&c, tile.unwrap_or(0));
             }
         });
     }
@@ -1342,8 +1499,9 @@ mod tests {
     use super::super::tests::{
         Call, HeadlessPlatform, SUNSET, Scratch, landscape, test_services, write_bmp_rgb,
     };
-    use super::super::{ACTIVE_CTRL, Services, select_bundled_lang, wire};
+    use super::super::{ACTIVE_CTRL, AdjustState, Services, Status, select_bundled_lang, wire};
     use super::*;
+    use crate::desktop::Monitor;
     use crate::settings::Settings;
     use slint::language::ColorScheme;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -1436,15 +1594,22 @@ mod tests {
         }
 
         #[track_caller]
-        fn wait(&self, what: &str, until: impl Fn(&Work) -> bool) {
+        fn until(&self, what: &str, is_there: impl Fn() -> bool) {
             let end = Instant::now() + Duration::from_secs(20);
             loop {
                 self.step();
-                if self.ctrl.borrow().create.as_ref().is_some_and(&until) {
+                if is_there() {
                     return;
                 }
                 assert!(Instant::now() < end, "{what} did not come");
             }
+        }
+
+        #[track_caller]
+        fn wait(&self, what: &str, until: impl Fn(&Work) -> bool) {
+            self.until(what, || {
+                self.ctrl.borrow().create.as_ref().is_some_and(&until)
+            });
         }
 
         fn rest(&self, ms: u64) {
@@ -1603,12 +1768,17 @@ mod tests {
         assert_eq!(kind_of("a.hlsl"), Some("shader"));
         assert_eq!((kind_of("a.exe"), kind_of("mp4")), (None, None));
         let mut e = Editor::new(native::template(Template::ClockOnVideo, Lang::Vi));
-        add_file(&mut e, "video", "Video", "a.mp4");
+        add_file(&mut e, "video", "Video", "a.mp4", false);
         assert_eq!((e.design.layers.len(), e.at), (3, 0));
         assert_eq!(e.design.layers[0].text("file"), "a.mp4");
-        add_file(&mut e, "video", "Video", "b.mp4");
+        add_file(&mut e, "video", "Video", "b.mp4", false);
         assert_eq!((e.design.layers.len(), e.at), (4, 1));
         assert_eq!(e.design.layers[1].text("file"), "b.mp4");
+        assert_eq!(number(&e.design, 1, "width"), 100.);
+        // It must not hide the wallpaper that it lies on.
+        add_file(&mut e, "video", "Video", "c.mp4", true);
+        assert_eq!(e.design.layers[2].text("file"), "c.mp4");
+        assert_eq!(number(&e.design, 2, "width"), 40.);
         let why = check("bài hát.mp3", "", Lang::Vi).unwrap_err();
         assert!(why.starts_with("Không dùng được bài hát.mp3"), "{why}");
     }
@@ -1785,13 +1955,140 @@ mod tests {
             });
             let design = Design::read(&design.to_string()).unwrap();
             store(&folder, &design.text()).unwrap();
-            begin(&s.ctrl, &folder, design, false);
+            begin(&s.ctrl, &folder, design, false, None);
             s.wait("the places of the layers", |w| w.view.places.len() == 4);
             s.picture(&format!("readme-create-{code}"), 960, 700);
             assert_eq!(s.state().get_message(), "");
             s.key(Key::Escape);
             s.rest(50);
         }
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card, run it alone"]
+    fn layers_go_on_top_of_a_wallpaper() {
+        let s = Stage::new("create-on-top");
+        let scene = r#"{"general":{"orthogonalprojection":{"width":160,"height":90}},"objects":[
+            {"id":1,"image":"models/color.json","origin":"80 45 0","size":"160 90","color":"0.2 0.4 0.6"}]}"#;
+        let folder = s.data.join("Biển đêm");
+        for (name, text) in [
+            (
+                "project.json",
+                r#"{"type":"scene","file":"scene.json","title":"Biển đêm"}"#,
+            ),
+            ("scene.json", scene),
+            (
+                "models/color.json",
+                r#"{"material":"materials/color.json","solidlayer":true}"#,
+            ),
+            (
+                "materials/color.json",
+                r#"{"passes":[{"shader":"naptop_fill"}]}"#,
+            ),
+        ] {
+            let file = folder.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let path = folder.join("project.json").to_string_lossy().into_owned();
+        let reloads = Arc::new(AtomicU64::new(0));
+        {
+            let (mut c, reloads) = (s.ctrl.borrow_mut(), reloads.clone());
+            c.settings.add(&path).unwrap();
+            c.lib.items = c.settings.library();
+            let rect = Rect::new(0, 0, 1920, 1080);
+            c.monitors = vec![Monitor {
+                id: "one".into(),
+                rect,
+                work: rect,
+                primary: true,
+                handle: Default::default(),
+                refresh: 60,
+                card: None,
+            }];
+            c.lib.slots = vec![(Some(path.clone()), Status::Playing)];
+            c.services.notify_reload = Arc::new(move || {
+                reloads.fetch_add(1, Relaxed);
+            });
+            c.services.recycle = Arc::new(|folder| {
+                fs::remove_dir_all(folder).unwrap();
+                Ok(())
+            });
+        }
+        let panel = s.win.global::<AdjustState>();
+        let to_panel = || s.until("the panel", || s.win.get_page() == Page::Adjust);
+        let top = || s.ctrl.borrow().settings.adjust(&path).top;
+        adjust::open(&s.ctrl, 1);
+        to_panel();
+        assert!(!panel.get_has_layers() && !panel.get_on_top());
+        s.picture("adjust-add-layer-dark-900x600-vi", 900, 600);
+
+        // Nothing stays of a page that somebody only looked at.
+        panel.invoke_edit_layers();
+        assert_eq!(s.wallpapers(), ["Lớp trên Biển đêm"]);
+        s.wait("the wallpaper below", |w| {
+            let first = w.view.picture.as_ref().map(|p| &p.bgra[..3]);
+            first.is_some_and(|p| p[0].abs_diff(153) < 6 && p[2].abs_diff(51) < 6)
+        });
+        s.picture("create-on-top-nothing-dark-900x600-vi", 900, 600);
+        s.state().invoke_back();
+        to_panel();
+        assert_eq!((s.wallpapers(), top()), (vec![], None));
+
+        // Video, picture, colour, clock. The menu is open already.
+        panel.invoke_edit_layers();
+        s.rest(30);
+        s.keys(&[Key::Tab, Key::Tab, Key::Tab, Key::Return]);
+        s.wait("the file", |w| !w.fresh && w.changed.is_none());
+        let file = s.data.join(r"Wallpapers\Lớp trên Biển đêm\naptop.json");
+        assert_eq!(s.file().layers[0].kind(), "clock");
+        assert_eq!(top().as_deref(), file.to_str());
+        assert_eq!(s.ctrl.borrow().settings.library(), [&*path]);
+        assert_eq!(s.ctrl.borrow().lib.items.len(), 1);
+        s.state().invoke_add(2);
+        s.wait("the file", |w| w.changed.is_none());
+        assert_eq!(s.file().layers.len(), 2);
+        s.wait("the colour on the wallpaper", |w| {
+            let all = w.view.picture.as_ref().unwrap();
+            let (w, h) = (all.size.0 as usize, all.size.1 as usize);
+            let blue = |x: usize, y: usize| all.bgra[(y * w + x) * 4];
+            blue(2, 2) > 140 && blue(w / 3, h * 2 / 5) < 120
+        });
+        // The layers are followed by themselves once they are there.
+        assert_eq!(reloads.load(Relaxed), 1);
+        s.picture("create-on-top-dark-900x600-vi", 900, 600);
+        s.picture("create-on-top-dark-640x480-vi", 640, 480);
+        s.key(Key::Escape);
+        to_panel();
+        assert!(panel.get_on_top());
+        s.picture("adjust-edit-layers-dark-900x600-vi", 900, 600);
+        panel.invoke_reset();
+        adjust::close(&s.ctrl);
+        assert_eq!(top().as_deref(), file.to_str(), "they are no setting");
+
+        // With the last one everything goes.
+        adjust::open(&s.ctrl, 1);
+        s.until("the panel", || s.ctrl.borrow().panel.is_some());
+        panel.invoke_edit_layers();
+        s.wait("the wallpaper below", |w| w.view.picture.is_some());
+        assert_eq!(s.state().get_layers().row_count(), 2);
+        s.state().invoke_remove();
+        s.state().invoke_remove();
+        s.state().invoke_back();
+        to_panel();
+        assert_eq!((s.wallpapers(), top()), (vec![], None));
+        assert!(!panel.get_on_top());
+        assert_eq!(s.ctrl.borrow().settings.library(), [&*path]);
+
+        s.ctrl.borrow_mut().lang = Lang::En;
+        select_bundled_lang(Lang::En);
+        s.ctrl.borrow().name_kinds();
+        let palette = s.win.global::<Palette>();
+        palette.set_color_scheme(ColorScheme::Light);
+        s.picture("adjust-add-layer-light-640x480-en", 640, 480);
+        panel.invoke_edit_layers();
+        s.wait("the wallpaper below", |w| w.view.picture.is_some());
+        s.picture("create-on-top-nothing-light-640x480-en", 640, 480);
     }
 
     #[test]

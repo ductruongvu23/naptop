@@ -47,6 +47,7 @@ pub struct Task {
     pub values: super::setting::User,
     pub colors: Vec<String>,
     pub back: Option<String>,
+    pub over: bool,
     pub fit: Fit,
     pub look: Look,
     pub size: (u32, u32),
@@ -60,7 +61,7 @@ impl Task {
     pub fn json(&self) -> Value {
         let l = self.look;
         json!({ "main": self.main, "values": self.values, "colors": self.colors, "back": self.back,
-            "fit": self.fit.name(), "look": [l.fps, l.size, l.smooth, u32::from(l.auto), l.share],
+            "over": self.over, "fit": self.fit.name(), "look": [l.fps, l.size, l.smooth, u32::from(l.auto), l.share],
             "size": [self.size.0, self.size.1], "refresh": self.refresh, "at": self.at,
             "lang": self.lang.code(), "card": self.card.map(|(low, high)| json!([low, high])) })
     }
@@ -75,6 +76,7 @@ impl Task {
             values: v["values"].as_object()?.clone(),
             colors: v["colors"].as_array()?.iter().filter_map(text).collect(),
             back: text(&v["back"]),
+            over: v["over"].as_bool()?,
             fit: Fit::from_name(v["fit"].as_str()?),
             look: Look {
                 fps: number(&look[0])?,
@@ -225,8 +227,9 @@ impl Out {
         surface: &OwnedHandle,
         display: (u32, u32),
         size: (u32, u32),
+        over: bool,
     ) -> Result<Out> {
-        let chain = gpu.chain(raw(surface), size.0, size.1)?;
+        let chain = gpu.chain(raw(surface), size.0, size.1, over)?;
         stretch(&chain, display, size)?;
         // SAFETY: The caller of this function has to close the handle, so it gets an owner.
         let ready =
@@ -323,6 +326,7 @@ impl Show {
             values: task.values.clone(),
             colors: task.colors.clone(),
             back: task.back.clone(),
+            over: task.over,
             fit: task.fit,
             size,
             display: task.size,
@@ -331,7 +335,7 @@ impl Show {
         };
         let scene = Scene::load(files, &start, gpu)?;
         let out = match surface {
-            Some(s) => Out::screen(&scene.gpu, &s, task.size, size)?,
+            Some(s) => Out::screen(&scene.gpu, &s, task.size, size, task.over)?,
             None => {
                 let room = given(&first["memory"]).ok_or(ERROR_INVALID_DATA)?;
                 let count = size.0 as usize * size.1 as usize;
@@ -664,6 +668,7 @@ mod tests {
             values,
             colors: vec!["màu".into()],
             back: Some("C:\\Nền #1 100% đẹp\\a.mp4".into()),
+            over: true,
             fit: Fit::Contain,
             look: Look {
                 fps: 0,

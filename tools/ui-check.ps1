@@ -234,6 +234,17 @@ try {
         Press (Vi 'Ch\u1ec9nh')
         Check 'the panel opens' (Wait { Get-Control (Vi 'Ki\u1ec3u ph\u1ee7') 'ComboBox' })
         Check 'a video has no other options' (-not (Get-Control (Vi 'M\u1ee9c \u0111\u1ed3 h\u1ecda') 'ComboBox'))
+
+        # A clock on top of it.
+        $before = (Get-Library).Count
+        Press (Vi 'Th\u00eam l\u1edbp') 'Button'
+        Press (Vi '\u0110\u1ed3ng h\u1ed3') 'Button'
+        Check 'a clock on top of a video is stored with it' (Wait { $script:top = (Get-Adjust $other).top; $script:top -and (Get-Design $script:top).layers[0].type -eq 'clock' })
+        Check-Names 'layers on top'
+        Shoot 'on-top'
+        Press (Vi 'Quay l\u1ea1i')
+        Check 'the panel is back and offers to change the layers' (Wait { Get-Control (Vi 'S\u1eeda c\u00e1c l\u1edbp') 'Button' })
+        Check 'they are no wallpaper of the library' ((Get-Library).Count -eq $before -and (Is-Used $other))
         Press (Vi '\u0110\u00f3ng')
 
         # Wallpapers of Wallpaper Engine, on a PC that has some.

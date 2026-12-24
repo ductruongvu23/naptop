@@ -584,8 +584,12 @@ pub fn sample_script(lang: Lang) -> &'static str {
     sample!(lang, "script.js")
 }
 
-pub fn sample_shader(lang: Lang) -> &'static str {
-    sample!(lang, "shader.hlsl")
+/// Another one for on top of a wallpaper, where the first one would find nothing to work on.
+pub fn sample_shader(lang: Lang, over: bool) -> &'static str {
+    match over {
+        true => sample!(lang, "light.hlsl"),
+        false => sample!(lang, "shader.hlsl"),
+    }
 }
 
 /// Writes a web page that works at once, in the form that Lively uses as well.

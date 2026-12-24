@@ -25,6 +25,8 @@ export struct ReactionRow {
 export global CreateState {
     // The templates are shown, there is no wallpaper yet.
     in property <bool> choosing;
+    // The layers lie on top of another wallpaper, which is on a display already.
+    in property <bool> on-top;
     in property <string> title;
     in property <string> status;
     in property <string> message;
@@ -811,7 +813,8 @@ component Editor inherits VerticalLayout {
     in property <bool> dragging;
     in property <length> page-width;
 
-    private property <bool> adding;
+    // With nothing on top of a wallpaper yet, a layer is what the person came for.
+    private property <bool> adding: CreateState.on-top && CreateState.layers.length == 0;
     private property <int> focus-seq;
 
     public function leave() {
@@ -854,8 +857,22 @@ component Editor inherits VerticalLayout {
                 }
             }
 
+            if CreateState.on-top: HorizontalLayout {
+                padding-left: 7px;
+
+                Text {
+                    max-width: 420px;
+                    text: CreateState.title;
+                    font-size: 20px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
             // The title. It looks like a heading and can be changed at its place.
-            Rectangle {
+            if !CreateState.on-top: Rectangle {
                 horizontal-stretch: 0;
                 preferred-width: min(title.preferred-width + 16px, 420px);
                 max-width: self.preferred-width;
@@ -929,7 +946,7 @@ component Editor inherits VerticalLayout {
             }
         }
 
-        VerticalLayout {
+        if !CreateState.on-top: VerticalLayout {
             alignment: center;
 
             Button {
@@ -999,7 +1016,7 @@ component Editor inherits VerticalLayout {
                         }
                     }
 
-                    Button {
+                    if !CreateState.on-top: Button {
                         text: @tr("Save as a file to share");
                         clicked => {
                             CreateState.export();

@@ -77,6 +77,9 @@ const LONGEST_TRY: Duration = Duration::from_secs(10);
 pub struct Order {
     pub source: Source,
     pub adjust: Adjust,
+    /// Lies on top of another wallpaper, which shines through. Then `adjust.back` is only a picture of
+    /// that one, for a preview.
+    pub over: bool,
     pub look: Look,
     /// Of the display, or of the picture for `Canvas::Memory`.
     pub size: (u32, u32),
@@ -624,6 +627,7 @@ fn task(o: &Order) -> Value {
         values: source.values(&o.adjust.set),
         colors: colors.map(|i| i.key.clone()).collect(),
         back: o.adjust.back.clone(),
+        over: o.over,
         fit: o.adjust.fit,
         look: o.look,
         size: o.size,
@@ -839,6 +843,7 @@ mod tests {
         Order {
             source: source::open(folder, Lang::En).unwrap(),
             adjust: Adjust::default(),
+            over: false,
             look: Look::default(),
             size: (320, 180),
             refresh: 60,

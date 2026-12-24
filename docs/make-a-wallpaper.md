@@ -4,6 +4,8 @@
 
 In Naptop, press **Create** and choose a template. Drag a layer in the picture to move it, drag a corner to change its size, and set numbers in the column on the right. Every change is saved at once.
 
+To put layers on top of a wallpaper that you have, such as one of Wallpaper Engine, a video or a web page, use that wallpaper, press **Adjust**, then **Add layer**.
+
 ![The Create page: a preview on the left, the list of layers and their options on the right](create-en.png)
 
 The rest of this page is for those who want to go further with code. You need no other program, Notepad will do.
@@ -72,7 +74,7 @@ Each type has more. In brackets is what counts when it is missing.
 | `dial` | A clock with hands | `marks`: `"none"`, `"quarters"`, `"hours"` or `"minutes"`, `seconds` (true), `color` |
 | `date` | The date | `format` (`"dddd, d MMMM"`), `font`, `color` |
 | `text` | Text | `text`, `font`, `color` |
-| `song` | The song that is playing | `font`, `color` |
+| `song` | The song that is playing, cut where it gets too long | `font`, `color` |
 | `bars` | Sound bars in a row | `count` (48), `width` (60), `color` |
 | `ring` | Sound bars in a circle | `count` (72), `height` (40), `color` |
 | `particles` | Particles | `kind`: `"snow"`, `"rain"`, `"stars"` or `"fireflies"`, `amount` (50), `speed` (50), `color` |
@@ -203,7 +205,7 @@ float4 color(float2 uv) {
 }
 ```
 
-Squares out of everything below:
+Squares out of everything below. When the layers lie on top of another wallpaper, `below(uv)` sees only the layers and not that wallpaper.
 
 ```hlsl
 float4 color(float2 uv) {

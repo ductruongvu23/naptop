@@ -10,7 +10,9 @@ export global AdjustState {
     // A video only has the way it fills the display.
     in property <bool> is-video;
     in property <bool> is-web;
+    // It was made in Naptop. All others can get layers on top.
     in property <bool> has-layers;
+    in property <bool> on-top;
     in property <bool> has-code;
     in property <string> back-name;
     in property <image> back-picture;
@@ -140,6 +142,41 @@ export component AdjustPage inherits FocusScope {
                             wrap: word-wrap;
                         }
                     }
+                }
+
+                if !AdjustState.has-layers: GroupTitle {
+                    text: @tr("Layers on top");
+                    is-dark: root.is-dark;
+                }
+
+                if !AdjustState.has-layers: HorizontalLayout {
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("A clock, text, sound bars, snow and more.");
+                        font-size: 13px;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        IconTextButton {
+                            icon: AdjustState.on-top ? "\u{E70F}" : "\u{E710}";
+                            label: AdjustState.on-top ? @tr("Edit layers") : @tr("Add layer");
+                            is-dark: root.is-dark;
+                            clicked => {
+                                AdjustState.edit-layers();
+                            }
+                        }
+                    }
+                }
+
+                if !AdjustState.has-layers: Rectangle {
+                    height: 2px;
                 }
 
                 if !AdjustState.is-video: GroupTitle {

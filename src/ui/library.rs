@@ -478,7 +478,14 @@ impl Controller {
             self.sync_remove_confirm();
             return false;
         }
-        self.finish_remove(&path, None)
+        let top = self.top_folder(&path);
+        self.finish_remove(&path, top.as_slice())
+    }
+
+    /// The folder of the layers that lie on top of a wallpaper.
+    fn top_folder(&self, path: &str) -> Option<PathBuf> {
+        let file = self.settings.adjust(path).top?;
+        managed_wallpaper_folder(Path::new(&file), &(self.services.data_dir)()?)
     }
 
     pub(super) fn confirm_remove(&mut self, recycle_files: bool) -> bool {
@@ -486,8 +493,14 @@ impl Controller {
             return false;
         };
         self.sync_remove_confirm();
-        let folder = recycle_files.then_some(pending.folder.as_path());
-        self.finish_remove(&pending.path, folder)
+        let folders: Vec<PathBuf> = match recycle_files {
+            true => {
+                let top = self.top_folder(&pending.path);
+                [pending.folder].into_iter().chain(top).collect()
+            }
+            false => Vec::new(),
+        };
+        self.finish_remove(&pending.path, &folders)
     }
 
     pub(super) fn cancel_remove(&mut self) {
@@ -496,7 +509,7 @@ impl Controller {
         }
     }
 
-    fn finish_remove(&mut self, path: &str, recycle_folder: Option<&Path>) -> bool {
+    fn finish_remove(&mut self, path: &str, recycle: &[PathBuf]) -> bool {
         if let Err(err) = self.settings.remove(path) {
             self.record_save_error(err);
             return false;
@@ -510,10 +523,10 @@ impl Controller {
             }
         }
         (self.services.notify_reload)();
-        if let Some(folder) = recycle_folder
-            && let Err(err) = (self.services.recycle)(folder)
-        {
-            self.record_save_error(err);
+        for folder in recycle {
+            if let Err(err) = (self.services.recycle)(folder) {
+                self.record_save_error(err);
+            }
         }
         self.sync_tiles();
         true
@@ -1263,6 +1276,15 @@ mod tests {
         s.add(unmanaged).unwrap();
         s.add(managed_a).unwrap();
         s.add(managed_b).unwrap();
+        let layers = |n: u32| PathBuf::from(format!(r"C:\FakeData\Naptop\Wallpapers\layers {n}"));
+        for (n, path) in [unmanaged, managed_a, managed_b].into_iter().enumerate() {
+            let file = layers(n as u32).join("naptop.json");
+            let adjust = crate::look::Adjust {
+                top: Some(file.to_string_lossy().into()),
+                ..Default::default()
+            };
+            s.set_adjust(path, &adjust).unwrap();
+        }
 
         let recycled = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
         let mut services = test_services();
@@ -1277,11 +1299,11 @@ mod tests {
 
         let mut ctrl = Controller::for_test(s, services);
 
-        // 1. Unmanaged removes immediately without asking or recycling.
+        // 1. Unmanaged removes immediately without asking. Only the layers on top of it are recycled.
         assert!(ctrl.request_remove(1));
         assert!(ctrl.lib.pending_remove.is_none());
         assert_eq!(ctrl.settings.library(), [managed_a, managed_b]);
-        assert!(recycled.lock().unwrap().is_empty());
+        assert_eq!(std::mem::take(&mut *recycled.lock().unwrap()), [layers(0)]);
 
         // 2. Managed asks first, then Cancel leaves everything untouched.
         assert!(!ctrl.request_remove(1));
@@ -1306,7 +1328,10 @@ mod tests {
         assert!(ctrl.settings.library().is_empty());
         assert_eq!(
             *recycled.lock().unwrap(),
-            vec![PathBuf::from(r"C:\FakeData\Naptop\Wallpapers\snow")]
+            [
+                PathBuf::from(r"C:\FakeData\Naptop\Wallpapers\snow"),
+                layers(2)
+            ]
         );
     }
 }

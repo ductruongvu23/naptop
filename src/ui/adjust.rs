@@ -255,7 +255,11 @@ impl Panel {
     }
 
     fn reset(&mut self) {
-        self.adjust = Adjust::default();
+        // Layers are no setting, somebody made them.
+        self.adjust = Adjust {
+            top: self.adjust.top.take(),
+            ..Adjust::default()
+        };
         self.message.clear();
         self.refresh();
     }
@@ -271,6 +275,7 @@ impl Controller {
         state.set_is_video(p.source.kind == Kind::Video);
         state.set_is_web(p.source.kind == Kind::Web);
         state.set_has_layers(p.source.maker == Maker::Naptop);
+        state.set_on_top(p.adjust.top.is_some());
         state.set_has_code(files::is_own(&p.source.dir) && p.source.kind != Kind::Video);
         state.set_rows(ModelRc::from(p.rows.model.clone()));
         let fit = Fit::ALL.iter().position(|&f| f == p.adjust.fit);
@@ -668,9 +673,17 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
     {
         let c = ctrl.clone();
         state.on_edit_layers(move || {
-            let path = c.borrow().panel.as_ref().map(|p| p.source.path.clone());
-            if let Some(path) = path {
-                create::open(&c, Some(&path));
+            let panel = c.borrow().panel.as_ref().map(|p| {
+                let mut source = p.source.clone();
+                source.items.clone_from(&p.rows.items);
+                (p.path.clone(), source, p.adjust.clone())
+            });
+            match panel {
+                Some((_, own, _)) if own.maker == Maker::Naptop => {
+                    create::open(&c, Some(&own.path));
+                }
+                Some((path, source, adjust)) => create::open_on_top(&c, path, source, adjust),
+                None => {}
             }
         });
     }
@@ -781,8 +794,9 @@ mod tests {
         p.set_value(1, json!(true));
         p.set_choice(4, 0);
         assert_eq!(p.adjust.set.len(), 4);
+        p.adjust.top = Some("a".into());
         p.reset();
-        assert_eq!(p.adjust.text(), "{}");
+        assert_eq!(p.adjust.text(), r#"{"top":"a"}"#);
         assert_eq!(row(&p, 6).text, "xin chào");
     }
 

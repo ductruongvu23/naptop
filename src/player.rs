@@ -1,4 +1,4 @@
-//! One display: the two windows behind the icons, and the wallpaper that plays in them.
+//! One display: the windows behind the icons, and the wallpaper that plays in them.
 #![allow(unsafe_code)]
 
 use crate::cage::{self, Cage, Canvas};
@@ -7,14 +7,14 @@ use crate::desktop::Monitor;
 use crate::live::{EV_LIVE, EV_SONG, Inbox, Listener, Live, Way};
 use crate::look::{Adjust, General, Look};
 use crate::scene::Wants;
-use crate::source::{Kind, Source};
+use crate::source::{self, Kind, Maker, Source};
 use crate::still::Still;
 use crate::text::Lang;
 use crate::video::{CMD_CLOSE, CMD_PAUSE, CMD_PLAY, EV_CLOSED, EV_FAILED, EV_SHOWN, Worker, post};
 use crate::web::{self, Web};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
@@ -53,18 +53,33 @@ pub struct Show {
     /// The most megabytes that it may take, or 0 for what Naptop finds right.
     pub memory: u32,
     pub lang: Lang,
+    /// The layers that the person put on top. They are a wallpaper of their own, made in Naptop.
+    pub top: Option<Box<Show>>,
 }
 
 impl Show {
     pub fn new(source: Source, adjust: Adjust, general: &General, lang: Lang) -> Show {
         Show {
             source,
+            top: Show::on_top(&adjust, general, lang).map(Box::new),
             look: adjust.look(general),
             card: adjust.card(general).map(Into::into),
             memory: general.limits.memory,
             adjust,
             lang,
         }
+    }
+
+    /// Without its layers, when their file is gone or broken, a wallpaper still plays.
+    fn on_top(adjust: &Adjust, general: &General, lang: Lang) -> Option<Show> {
+        let source = source::open(Path::new(adjust.top.as_ref()?), lang).ok()?;
+        let as_below = Adjust {
+            level: adjust.level,
+            card: adjust.card.clone(),
+            ..Adjust::default()
+        };
+        let made_here = source.maker == Maker::Naptop;
+        made_here.then(|| Show::new(source, as_below, general, lang))
     }
 }
 
@@ -77,6 +92,18 @@ pub enum Step {
 
 /// What it takes to get from one to the other.
 pub fn step(old: &Show, new: &Show) -> Step {
+    let same_top = match (&old.top, &new.top) {
+        (Some(a), Some(b)) => step(a, b) == Step::Nothing,
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    match step_below(old, new) {
+        Step::Nothing if !same_top => Step::Change,
+        step => step,
+    }
+}
+
+/// The same for the wallpaper without the layers on top.
+fn step_below(old: &Show, new: &Show) -> Step {
     let (a, b) = (&old.adjust, &new.adjust);
     let (from, to) = (&old.source, &new.source);
     let other = (&from.path, from.kind, from.maker) != (&to.path, to.kind, to.maker)
@@ -195,11 +222,17 @@ struct Old {
 }
 
 pub struct Player {
+    layer: HWND,
     hwnd: HWND,
+    /// None in the one that draws layers on top. Its wallpaper never needs it.
     backdrop: HWND,
     backdrop_after: HWND,
-    /// What the backdrop shows. It covers everything else.
+    /// What the backdrop shows. It covers everything but `top`.
     still: Option<Still>,
+    /// Draws the layers on top, and the file that they are from.
+    top: Option<(PathBuf, Box<Player>)>,
+    /// It is a `top` itself.
+    over: bool,
     notify: HWND,
     monitor: Monitor,
     helpers: Rc<Helpers>,
@@ -424,7 +457,8 @@ fn create_child(
     Ok(h)
 }
 
-fn create_windows(layer: HWND, mon: &Monitor) -> Result<(HWND, HWND, HWND)> {
+/// With `over`, one window for what lies on top of a wallpaper. Otherwise the two for a wallpaper.
+fn create_windows(layer: HWND, mon: &Monitor, over: bool) -> Result<(HWND, HWND, HWND)> {
     // SAFETY: Querying module handle and Progman's SHELLDLL_DefView sibling if present (Win11 24H2+).
     let (hi, defview) = unsafe {
         let hi: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -437,14 +471,20 @@ fn create_windows(layer: HWND, mon: &Monitor) -> Result<(HWND, HWND, HWND)> {
         (hi, dv)
     };
     register_classes(hi)?;
-    let video = create_child(
-        layer,
-        w!("NaptopWallpaper"),
-        WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
-        true,
-        map_rect(layer, mon),
-        hi,
-    )?;
+    let class = w!("NaptopWallpaper");
+    let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE;
+    if over {
+        // Where the backdrop is, and in front of it. Transparent for painting too, or Windows would
+        // leave out of the backdrop what this window covers.
+        let (parent, after) = defview.unwrap_or((layer, HWND_TOP));
+        let b = map_rect(parent, mon);
+        let top = create_child(parent, class, ex | WS_EX_TRANSPARENT, true, b, hi)?;
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: Our own new window.
+        let _ = unsafe { SetWindowPos(top, Some(after), 0, 0, 0, 0, keep) };
+        return Ok((top, HWND::default(), after));
+    }
+    let video = create_child(layer, class, ex, true, map_rect(layer, mon), hi)?;
     // On 24H2, Progman has WS_EX_NOREDIRECTIONBITMAP so GDI children under WorkerW do not composite;
     // a layered child under Progman below SHELLDLL_DefView stays behind icons while GPU memory is freed.
     // Older Windows draws GDI children of WorkerW, but clips what lies below the video window.
@@ -479,7 +519,17 @@ impl Player {
         notify: HWND,
         helpers: &Rc<Helpers>,
     ) -> Result<Player> {
-        let (hwnd, backdrop, backdrop_after) = create_windows(layer, monitor)?;
+        Player::make(layer, monitor, notify, helpers, false)
+    }
+
+    fn make(
+        layer: HWND,
+        monitor: &Monitor,
+        notify: HWND,
+        helpers: &Rc<Helpers>,
+        over: bool,
+    ) -> Result<Player> {
+        let (hwnd, backdrop, backdrop_after) = create_windows(layer, monitor, over)?;
         // SAFETY: Recording notify HWND on our wallpaper window so external destruction posts WM_WALLPAPER_DESTROYED.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, notify.0 as isize);
@@ -494,10 +544,13 @@ impl Player {
             (d, t, r)
         };
         Ok(Player {
+            layer,
             hwnd,
             backdrop,
             backdrop_after,
             still: None,
+            top: None,
+            over,
             notify,
             monitor: monitor.clone(),
             helpers: Rc::clone(helpers),
@@ -520,11 +573,12 @@ impl Player {
     }
 
     fn set_backdrop(&mut self, still: Still) {
-        // SAFETY: Showing the backdrop DIB at the Z-order given by `backdrop_after`.
+        let after = self.top.as_ref().map_or(self.backdrop_after, |t| t.1.hwnd);
+        // SAFETY: Showing the backdrop DIB below the icons, and below the layers on top.
         unsafe {
             SetWindowLongPtrW(self.backdrop, GWLP_USERDATA, still.handle().0 as isize);
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            let _ = SetWindowPos(self.backdrop, Some(self.backdrop_after), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(self.backdrop, Some(after), 0, 0, 0, 0, flags);
             let _ = InvalidateRect(Some(self.backdrop), None, false);
             let _ = UpdateWindow(self.backdrop);
             // Only waits, for one picture of the display. What lies below may go after that.
@@ -600,7 +654,46 @@ impl Player {
             notes,
             what,
         });
+        // The same layers go on at once. Others come with the first picture of their wallpaper.
+        if let (Some((file, top)), Some(new)) = (&mut self.top, &show.top)
+            && *file == new.source.path
+        {
+            let went = if top.plays() {
+                top.play();
+                top.change(new)
+            } else {
+                top.open(new, top.last_position)
+            };
+            if went.is_err() {
+                self.top = None;
+            }
+        }
         Ok(())
+    }
+
+    /// Puts the layers on top that belong to what is on the screen now. If they fail, the wallpaper
+    /// goes on without them.
+    fn cover(&mut self) {
+        let act = self.act.as_ref().filter(|a| a.shown);
+        let Some(new) = act.and_then(|a| a.show.top.clone()) else {
+            self.top = None;
+            return;
+        };
+        let file = &new.source.path;
+        if self.top.as_ref().is_some_and(|(old, _)| old == file) {
+            return;
+        }
+        self.top = None;
+        let open = || -> Result<Player> {
+            let (at, to) = (&self.monitor, &self.helpers);
+            let mut top = Player::make(self.layer, at, self.notify, to, true)?;
+            top.open(&new, 0.0)?;
+            if self.paused {
+                top.pause();
+            }
+            Ok(top)
+        };
+        self.top = open().ok().map(|top| (file.clone(), Box::new(top)));
     }
 
     fn visual(&self) -> Result<IDCompositionVisual2> {
@@ -632,6 +725,7 @@ impl Player {
                 back: self.back(show),
                 ..show.adjust.clone()
             },
+            over: self.over,
             look: show.look,
             size: self.monitor.rect.size(),
             refresh: self.monitor.refresh,
@@ -702,7 +796,7 @@ impl Player {
         let Some(act) = self.act.as_ref().filter(|_| self.plays()) else {
             return Ok(());
         };
-        match step(&act.show, show) {
+        match step_below(&act.show, show) {
             Step::Nothing => {}
             Step::Reopen => {
                 let (at, paused) = (self.position(), self.paused);
@@ -740,6 +834,16 @@ impl Player {
             act.show = show.clone();
         }
         self.listen();
+        match (&mut self.top, &show.top) {
+            (Some((file, top)), Some(new)) if *file == new.source.path => {
+                if top.change(new).is_err() {
+                    self.top = None;
+                }
+            }
+            // `ready` does it for a wallpaper that has no picture yet.
+            _ if self.act.as_ref().is_some_and(|a| a.shown) => self.cover(),
+            _ => {}
+        }
         Ok(())
     }
 
@@ -750,7 +854,17 @@ impl Player {
         }
     }
 
+    /// The same for the layers on top.
+    pub fn design_top(&self, naptop_json: &str) {
+        if let Some((_, top)) = &self.top {
+            top.design(naptop_json);
+        }
+    }
+
     pub fn play(&mut self) {
+        if let Some((_, top)) = &mut self.top {
+            top.play();
+        }
         self.paused = false;
         match self.act.as_ref().map(|a| &a.what) {
             Some(What::Video(worker)) => worker.send(CMD_PLAY),
@@ -763,6 +877,9 @@ impl Player {
 
     /// The picture stands still. A wallpaper without one yet gets its first one.
     pub fn pause(&mut self) {
+        if let Some((_, top)) = &mut self.top {
+            top.pause();
+        }
         self.last_position = self.position();
         self.paused = true;
         match self.act.as_ref().map(|a| &a.what) {
@@ -776,6 +893,9 @@ impl Player {
 
     /// Ends everything but the picture.
     pub fn close(&mut self) {
+        if let Some((_, top)) = &mut self.top {
+            top.close();
+        }
         self.last_position = self.position();
         (self.paused, self.resting) = (true, true);
         let Some(act) = &self.act else { return };
@@ -893,6 +1013,7 @@ impl Player {
         }
         self.clear_backdrop();
         self.listen();
+        self.cover();
         if self.resting {
             self.close();
         } else {
@@ -1007,6 +1128,13 @@ impl Player {
     }
 
     pub fn on_message(&mut self, token: usize, lparam: isize) -> Vec<Signal> {
+        // shortcut: layers that failed only come back when the wallpaper is opened the next time, try
+        // again after a while when that is noticed
+        if let Some((_, top)) = &mut self.top
+            && let Some(Signal::Failed(_)) = top.on_message(token, lparam).last()
+        {
+            self.top = None;
+        }
         let raw = lparam as u64;
         let (event, code) = ((raw & 0xFFFF_FFFF) as u32, (raw >> 32) as u32 as i32);
         if let Some(i) = self.closing.iter().position(|w| w.token == token) {
@@ -1214,6 +1342,7 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Dwm::*;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
@@ -1263,7 +1392,13 @@ mod tests {
         let card = |s: &mut Show| s.card = Some("10de-2d98".into());
         let memory = |s: &mut Show| s.memory = 512;
         let share = |s: &mut Show| s.look.share = 30;
-        let hows: [&dyn Fn(&mut Show); 11] = [
+        let layers = made(
+            "step",
+            "naptop.json",
+            r#"{"naptop":1,"title":"","layers":[]}"#,
+        );
+        let top = |s: &mut Show| s.top = Some(Box::new(layers.clone()));
+        let hows: [&dyn Fn(&mut Show); 12] = [
             &|_| {},
             &set,
             &fit,
@@ -1275,6 +1410,7 @@ mod tests {
             &card,
             &memory,
             &share,
+            &top,
         ];
         let steps = |from: &Show| hows.map(|how| changed(from, how));
 
@@ -1282,25 +1418,32 @@ mod tests {
         let video = steps(&made("step", "sea.mp4", ""));
         let same = [
             Nothing, Nothing, Reopen, Nothing, Nothing, Nothing, Nothing, Reopen, Reopen, Nothing,
-            Nothing,
+            Nothing, Change,
         ];
         assert_eq!(video, same);
         let mut page = made("step", "index.html", "");
         page.source.kind = Kind::Scene;
         let scene = [
             Nothing, Change, Change, Change, Reopen, Nothing, Reopen, Reopen, Reopen, Reopen,
-            Change,
+            Change, Change,
         ];
         assert_eq!(steps(&page), scene);
         page.source.kind = Kind::Web;
         let web = [
             Nothing, Change, Nothing, Reopen, Reopen, Reopen, Nothing, Reopen, Reopen, Reopen,
-            Change,
+            Change, Change,
         ];
         assert_eq!(steps(&page), web);
         // The video behind a page has to cover the display in another way.
         back(&mut page);
         assert_eq!(changed(&page, &fit), Reopen);
+        // Nothing of the wallpaper, but something of the layers on top of it.
+        top(&mut page);
+        let finer = |s: &mut Show| look(s.top.as_mut().unwrap());
+        assert_eq!(
+            (changed(&page, &top), changed(&page, &finer)),
+            (Nothing, Change)
+        );
     }
 
     #[test]
@@ -1385,12 +1528,15 @@ mod tests {
 
     /// Stands in for the WorkerW of Windows 10: a plain window with no SHELLDLL_DefView beside it.
     struct Desk {
-        layer: TestWindow,
+        /// Gets the messages of the player.
+        window: TestWindow,
         monitor: Monitor,
         player: Option<Player>,
         helpers: Rc<Helpers>,
         /// Something of the wallpaper has to be there all the time from now on.
         watched: bool,
+        /// And red layers on its right half.
+        covered: bool,
     }
 
     /// Its colour stands in for the picture Windows draws there. Blue, green and red.
@@ -1405,6 +1551,13 @@ mod tests {
 
     impl Desk {
         fn new() -> Desk {
+            let mut desk = Desk::without_player();
+            let (layer, helpers) = (desk.window.0, desk.helpers.clone());
+            desk.player = Some(Player::new(layer, &desk.monitor, layer, &helpers).unwrap());
+            desk
+        }
+
+        fn without_player() -> Desk {
             // On the last display, which is seldom the one a person is using.
             let display = crate::desktop::monitors().pop().unwrap();
             let (x, y) = (display.rect.left + 40, display.rect.top + 40);
@@ -1441,15 +1594,56 @@ mod tests {
             };
             let mut desk = Desk {
                 helpers: helpers(layer.0),
-                layer,
+                window: layer,
                 monitor,
                 player: None,
                 watched: false,
+                covered: false,
             };
             desk.rest(Duration::from_millis(150));
             assert!(share(&desk.look(), PICTURE) > 0.95, "test window hidden");
-            let (layer, helpers) = (desk.layer.0, desk.helpers.clone());
-            desk.player = Some(Player::new(layer, &desk.monitor, layer, &helpers).unwrap());
+            desk
+        }
+
+        /// A place on the real desktop. The window shows it as it is, also when others cover it.
+        fn behind_the_icons() -> Desk {
+            let mut desk = Desk::without_player();
+            let layer = crate::desktop::icon_layer().unwrap();
+            let r = crate::desktop::monitors().pop().unwrap().rect;
+            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let place = Rect::new(x, y, x + 320, y + 200);
+            // SAFETY: Only asks Windows to show one window in another, until ours is gone.
+            unsafe {
+                let desktop = FindWindowW(w!("Progman"), None).unwrap();
+                let mut all = RECT::default();
+                GetWindowRect(desktop, &mut all).unwrap();
+                let to = RECT {
+                    right: 320,
+                    bottom: 200,
+                    ..Default::default()
+                };
+                let about = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE,
+                    rcDestination: to,
+                    rcSource: RECT {
+                        left: x - all.left,
+                        top: y - all.top,
+                        right: x - all.left + 320,
+                        bottom: y - all.top + 200,
+                    },
+                    fVisible: true.into(),
+                    ..Default::default()
+                };
+                let picture = DwmRegisterThumbnail(desk.window.0, desktop).unwrap();
+                DwmUpdateThumbnailProperties(picture, &about).unwrap();
+            }
+            let monitor = Monitor {
+                rect: place,
+                work: place,
+                ..desk.monitor.clone()
+            };
+            let (to, helpers) = (desk.window.0, desk.helpers.clone());
+            desk.player = Some(Player::new(layer, &monitor, to, &helpers).unwrap());
             desk
         }
 
@@ -1460,6 +1654,10 @@ mod tests {
                     let share = share(&px, color);
                     assert!(share < 0.02, "{share} of the screen shows {color:?}");
                 }
+            }
+            if self.covered {
+                let red = share(&px, RED);
+                assert!((0.48..0.52).contains(&red), "{red} of the screen is red");
             }
             px
         }
@@ -1547,6 +1745,122 @@ mod tests {
                 show.card = card.as_ref().map(|c| c.id.clone());
             }
             plays_rests_and_follows(all, &bad);
+        }
+    }
+
+    /// A wallpaper with one colour on one half of it.
+    fn half(name: &str, x: u32, color: &str) -> Show {
+        let layer = json!({ "name": "a", "type": "color", "color": color, "width": 50, "x": x });
+        let all = json!({ "naptop": 1, "title": "t", "layers": [layer] });
+        made(name, "naptop.json", &all.to_string())
+    }
+
+    /// The layers on top are on the screen.
+    fn is_covered(p: &Player, _: Option<&Signal>) -> bool {
+        let act = p.top.as_ref().and_then(|(_, t)| t.act.as_ref());
+        act.is_some_and(|a| a.shown)
+    }
+
+    #[test]
+    #[ignore = "needs a desktop with icons"]
+    fn layers_on_top_are_behind_the_icons_too() {
+        let page = "<body style='background:#3CC83C'>";
+        let mut show = made("below-icons", "index.html", page);
+        show.top = Some(Box::new(half("top-icons", 75, "#C83C3C")));
+        let mut desk = Desk::behind_the_icons();
+        let both = |desk: &Desk, when: &str| {
+            let px = desk.look();
+            let (red, green) = (share(&px, RED), share(&px, GREEN));
+            assert!(red > 0.4 && green > 0.4, "{when}: {red} red, {green} green");
+        };
+        desk.open("a page", &show);
+        desk.until("its layers", &is_covered);
+        // Naptop itself may be running, with a picture of its own in front of this page.
+        assert!(share(&desk.look(), RED) > 0.4);
+        desk.p().pause();
+        desk.rest(Duration::from_secs(1));
+        assert!(desk.p().still.is_some());
+        both(&desk, "asleep");
+        desk.p().close();
+        desk.rest(Duration::from_millis(500));
+        both(&desk, "resting");
+        let old = desk.p().hwnd;
+        // SAFETY: Only asks what is above another window.
+        let above = |w: HWND| unsafe { GetWindow(w, GW_HWNDPREV) }.unwrap_or_default();
+        let (top, backdrop) = (desk.p().top.as_ref().unwrap().1.hwnd, desk.p().backdrop);
+        assert_eq!((above(backdrop), old == top), (top, false));
+    }
+
+    #[test]
+    #[ignore = "needs a desktop"]
+    fn layers_on_top_of_a_wallpaper_come_rest_and_go_with_it() {
+        let top = half("top", 75, "#C83C3C");
+        let text = |show: Show| std::fs::read_to_string(show.source.main_file()).unwrap();
+        let green = [
+            half("green-left", 25, "#3CC83C"),
+            half("green-right", 75, "#3CC83C"),
+        ]
+        .map(text);
+        let scene = r##"{ "naptop": 1, "title": "t", "layers": [
+            { "name": "a", "type": "color", "color": "#3CC83C" }] }"##;
+        let page = "<body style='background:#3CC83C'>";
+        let all = [
+            made("below-scene", "naptop.json", scene),
+            made("below-page", "index.html", page),
+            show(&sample()),
+        ];
+        let rests = |p: &Player, _: Option<&Signal>| {
+            let done = |p: &Player| p.act.is_none() && p.closing.is_empty();
+            done(p) && p.top.as_ref().is_some_and(|(_, t)| done(t))
+        };
+        let mut desk = Desk::new();
+        for bare in all {
+            let half = |desk: &Desk| {
+                let green = share(&desk.look(), GREEN);
+                let video = bare.source.kind == Kind::Video;
+                assert!(video || (0.48..0.52).contains(&green), "{green} is green");
+            };
+            let mut both = bare.clone();
+            both.top = Some(Box::new(top.clone()));
+            desk.covered = false;
+            desk.open("a wallpaper with layers", &both);
+            desk.until("its layers", &is_covered);
+            (desk.watched, desk.covered) = (true, true);
+            half(&desk);
+            desk.p().pause();
+            desk.rest(Duration::from_millis(500));
+            half(&desk);
+            desk.p().close();
+            desk.until("both rest", &rests);
+            desk.rest(Duration::from_millis(300));
+            half(&desk);
+            desk.open("both again", &both);
+            desk.until("both are back", &is_covered);
+            half(&desk);
+            // A new way to cover the display opens the wallpaper again, and the layers stay.
+            let token = |p: &Player| p.top.as_ref().unwrap().1.act.as_ref().unwrap().token;
+            let before = token(desk.p());
+            both.adjust.fit = Fit::Stretch;
+            both.adjust.back = Some(sample().to_string_lossy().into());
+            desk.p().change(&both).unwrap();
+            desk.rest(Duration::from_secs(1));
+            assert_eq!(token(desk.p()), before);
+
+            desk.covered = false;
+            desk.p().design_top(&green[0]);
+            desk.rest(Duration::from_millis(500));
+            assert!(share(&desk.look(), RED) < 0.01);
+            desk.p().design_top(&green[1]);
+            both.top = None;
+            desk.p().change(&both).unwrap();
+            assert!(desk.p().top.is_none());
+            both.top = Some(Box::new(top.clone()));
+            desk.p().change(&both).unwrap();
+            desk.until("layers on what plays already", &is_covered);
+            assert!((0.48..0.52).contains(&share(&desk.look(), RED)));
+            desk.open("without layers", &bare);
+            assert!(desk.p().top.is_none());
+            assert!(share(&desk.look(), RED) < 0.01);
         }
     }
 

@@ -4,6 +4,8 @@
 
 Trong Naptop, bấm **Tự tạo** rồi chọn một mẫu. Kéo một lớp trên hình để dời, kéo góc để đổi cỡ, chỉnh số ở cột bên phải. Mọi thay đổi được lưu ngay.
 
+Muốn đặt lớp lên một nền có sẵn, như nền của Wallpaper Engine, video hay trang web, thì dùng nền đó, bấm **Chỉnh** rồi **Thêm lớp**.
+
 ![Trang Tự tạo: bên trái là hình xem trước, bên phải là danh sách lớp và các mục chỉnh](create.png)
 
 Từ đây trở xuống dành cho ai muốn sửa sâu hơn bằng mã. Không cần cài thêm gì, Notepad cũng dùng được.
@@ -72,7 +74,7 @@ Mỗi loại lớp có thêm mục riêng. Trong ngoặc là giá trị khi khô
 | `dial` | Đồng hồ kim | `marks`: `"none"`, `"quarters"`, `"hours"` hoặc `"minutes"`, `seconds` (true), `color` |
 | `date` | Ngày | `format` (`"dddd, d MMMM"`), `font`, `color` |
 | `text` | Chữ | `text`, `font`, `color` |
-| `song` | Tên bài hát đang phát | `font`, `color` |
+| `song` | Tên bài hát đang phát, dài quá thì được cắt bớt | `font`, `color` |
 | `bars` | Thanh nhạc xếp hàng | `count` (48), `width` (60), `color` |
 | `ring` | Thanh nhạc xếp vòng | `count` (72), `height` (40), `color` |
 | `particles` | Hạt | `kind`: `"snow"`, `"rain"`, `"stars"` hoặc `"fireflies"`, `amount` (50), `speed` (50), `color` |
@@ -203,7 +205,7 @@ float4 color(float2 uv) {
 }
 ```
 
-Biến mọi lớp bên dưới thành ô vuông:
+Biến mọi lớp bên dưới thành ô vuông. Khi các lớp nằm trên một nền có sẵn, `below(uv)` chỉ thấy các lớp chứ không thấy nền đó.
 
 ```hlsl
 float4 color(float2 uv) {

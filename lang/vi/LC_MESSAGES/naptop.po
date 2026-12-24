@@ -279,6 +279,12 @@ msgstr "Chọn"
 msgid "Change"
 msgstr "Đổi"
 
+msgid "Layers on top"
+msgstr "Lớp phía trước"
+
+msgid "A clock, text, sound bars, snow and more."
+msgstr "Đồng hồ, chữ, thanh nhạc, tuyết…"
+
 msgid "Video behind it"
 msgstr "Nền động phía sau"
 

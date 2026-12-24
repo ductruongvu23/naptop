@@ -270,6 +270,14 @@ Put $page $html.Replace('OWN', '#FFFF00').Replace('BACK', 'background:#203040')
 # Lets the video behind it through, also at the green field.
 $glass = Join-Path $own 'glass\index.html'
 Put $glass ($html.Replace('OWN', '#FF00FF').Replace('BACK', '') -replace '<div style="left:0.*?</div>', '')
+# The same once more, for layers on top that hide the second field. All the rest has to shine through.
+$top = Join-Path $own 'top\naptop.json'
+Put $top '{ "naptop": 1, "title": "On top", "layers": [ { "name": "own", "type": "color", "color": "#00FFFF", "x": 37.5, "y": 97, "width": 25, "size": 6 } ] }'
+$scene2 = Join-Path $own 'scene 2\naptop.json'
+Put $scene2 $design.Replace('OWN', '#0000FF')
+Put (Join-Path $own 'scene 2\script.js') $script
+$page2 = Join-Path $own 'page 2\index.html'
+Put $page2 $html.Replace('OWN', '#FFFF00').Replace('BACK', 'background:#203040')
 
 # --- the settings ---------------------------------------------------------------------------------
 
@@ -349,12 +357,17 @@ try {
         @{ name = 'effects'; file = $scene; color = 'blue'; again = 1000 },
         @{ name = 'page'; file = $page; color = 'yellow'; again = 1500 },
         @{ name = 'page over a video'; file = $glass; color = 'pink'; again = 1500; back = $backFile },
-        @{ name = 'video'; file = $videoFile; color = 'red'; again = 1000 }
+        @{ name = 'video'; file = $videoFile; color = 'red'; again = 1000 },
+        @{ name = 'layers on effects'; file = $scene2; color = 'cyan'; again = 1000; top = $top },
+        @{ name = 'layers on a page'; file = $page2; color = 'cyan'; again = 1500; top = $top },
+        @{ name = 'layers on a video'; file = $backFile; color = 'cyan'; again = 1000; top = $top }
     )
     Set-Value '\Wallpapers' $glass (@{ back = $backFile } | ConvertTo-Json -Compress)
     foreach ($k in $kinds) {
         if ($Only -and $k.name -notin $Only) { continue }
         $n = $k.name
+        $last = $k.color
+        if ($k.top) { Set-Value '\Wallpapers' $k.file (@{ top = $k.top } | ConvertTo-Json -Compress) }
         Use-Wallpaper $k.file
         $ms = [Eye]::WaitColor($k.color, 9000)
         Start-Sleep -Milliseconds 700
@@ -450,7 +463,7 @@ try {
     Start-Sleep -Milliseconds 300
     $ms = [Eye]::WaitMove(6000); Start-Sleep -Milliseconds 500
     [Eye]::Mark(); Start-Sleep -Milliseconds 800
-    Check 'plays again after Explorer starts anew' ([Eye]::Moves -gt 10) "$ms ms, $([Eye]::Moves) moves"
+    Check 'plays again after Explorer starts anew' ([Eye]::Moves -gt 10 -and [Eye]::Color -eq $last) "$ms ms, $([Eye]::Moves) moves, $([Eye]::Color)"
     [void][Eye]::SaveBad((Join-Path $work 'worst.png'))
     [Eye]::Save((Join-Path $work 'last.png'))
 } finally {

@@ -87,6 +87,10 @@ pub enum Blend {
     Off,
     Alpha,
     Add,
+    /// Like `Add`, and the picture stays as see-through as it was.
+    Light,
+    /// Like `Alpha`, but behind what is there already.
+    Under,
 }
 
 /// A picture for a shader to read.
@@ -149,7 +153,7 @@ pub struct Gpu {
     vertices: [RefCell<Growing>; 2],
     /// Points of quads, two triangles each.
     quads: RefCell<Growing>,
-    blends: [ID3D11BlendState; 3],
+    blends: [ID3D11BlendState; 5],
     samplers: [ID3D11SamplerState; 4],
     /// The whole picture, and only inside a box.
     rasters: [ID3D11RasterizerState; 2],
@@ -233,6 +237,8 @@ impl Gpu {
                 blend_state(&device, Blend::Off)?,
                 blend_state(&device, Blend::Alpha)?,
                 blend_state(&device, Blend::Add)?,
+                blend_state(&device, Blend::Light)?,
+                blend_state(&device, Blend::Under)?,
             ],
             samplers: [
                 sampler(&device, false, false)?,
@@ -618,6 +624,15 @@ impl Gpu {
 
     /// The pixels of a picture without samples: blue, green, red, 255.
     pub fn read(&self, texture: &ID3D11Texture2D) -> Result<Vec<u8>> {
+        self.read_with(texture, |_| 255)
+    }
+
+    /// The same, with what `alpha` makes of the fourth one.
+    pub fn read_with(
+        &self,
+        texture: &ID3D11Texture2D,
+        alpha: impl Fn(u8) -> u8,
+    ) -> Result<Vec<u8>> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: Fills in a local.
         unsafe { texture.GetDesc(&mut desc) };
@@ -640,11 +655,11 @@ impl Gpu {
             for y in 0..h {
                 let row = map.pData.cast::<u8>().add(y * map.RowPitch as usize);
                 for p in std::slice::from_raw_parts(row, w * 4).as_chunks::<4>().0 {
-                    let [a, g, b, _] = *p;
+                    let [a, g, b, x] = *p;
                     out.extend(if blue_first {
-                        [a, g, b, 255]
+                        [a, g, b, alpha(x)]
                     } else {
-                        [b, g, a, 255]
+                        [b, g, a, alpha(x)]
                     });
                 }
             }
@@ -653,8 +668,9 @@ impl Gpu {
         Ok(out)
     }
 
-    /// Swap chain on a surface that another process shows.
-    pub fn chain(&self, surface: HANDLE, w: u32, h: u32) -> Result<IDXGISwapChain2> {
+    /// Swap chain on a surface that another process shows. With `over`, what lies behind the surface
+    /// shines through.
+    pub fn chain(&self, surface: HANDLE, w: u32, h: u32, over: bool) -> Result<IDXGISwapChain2> {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h,
@@ -666,7 +682,10 @@ impl Gpu {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
             BufferCount: 2,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            AlphaMode: match over {
+                true => DXGI_ALPHA_MODE_PREMULTIPLIED,
+                false => DXGI_ALPHA_MODE_IGNORE,
+            },
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             ..Default::default()
         };
@@ -773,18 +792,22 @@ fn quad_order(device: &ID3D11Device, c: &ID3D11DeviceContext, quads: usize) -> R
 }
 
 fn blend_state(device: &ID3D11Device, blend: Blend) -> Result<ID3D11BlendState> {
-    let onto = if blend == Blend::Add {
-        D3D11_BLEND_ONE
-    } else {
-        D3D11_BLEND_INV_SRC_ALPHA
+    let (from, onto) = match blend {
+        Blend::Off | Blend::Alpha => (D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA),
+        Blend::Add | Blend::Light => (D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE),
+        Blend::Under => (D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_ONE),
     };
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
         BlendEnable: (blend != Blend::Off).into(),
-        SrcBlend: D3D11_BLEND_SRC_ALPHA,
+        SrcBlend: from,
         DestBlend: onto,
         BlendOp: D3D11_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D11_BLEND_ONE,
+        SrcBlendAlpha: match blend {
+            Blend::Light => D3D11_BLEND_ZERO,
+            Blend::Under => D3D11_BLEND_INV_DEST_ALPHA,
+            _ => D3D11_BLEND_ONE,
+        },
         DestBlendAlpha: onto,
         BlendOpAlpha: D3D11_BLEND_OP_ADD,
         RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,

@@ -28,6 +28,8 @@ pub(super) struct Stage {
     lang: Lang,
     /// A video for the back, picked by the person.
     back: Option<String>,
+    /// It lies on top of another wallpaper, and `back` is that one.
+    over: bool,
     /// From the back to the front.
     parts: Vec<Part>,
     /// The number of the next layer. Old ones are not used again, pictures are remembered by them.
@@ -80,7 +82,7 @@ impl Part {
 
     /// What drawing has to know about it at this moment.
     fn tell(&self, own: &Stage, now: &Moment, (day, date): (f64, &Date), wide: f32) -> Told {
-        let mut all: Told = Vec::with_capacity(12);
+        let mut all: Told = Vec::with_capacity(14);
         let mut put = |key, value: Value| all.push((key, value));
         let s = Stand::new(&self.values, &self.react, now);
         let (x, y) = (s.x / 100. * wide, (1. - s.y / 100.) * HIGH);
@@ -119,6 +121,16 @@ impl Part {
             put("text", json!(words));
             put("font", json!(self.text("font")));
             put("pointsize", json!(h * 72. / 300.));
+            if self.kind == "song" {
+                // The names of videos are often longer than there is room on both sides of its middle.
+                let x = self.number("x") / 100.;
+                let room = (2. * x.min(1. - x)).clamp(0.2, 0.9) * wide;
+                put("limitwidth", json!(true));
+                put("maxwidth", json!(room));
+                put("limitrows", json!(true));
+                put("maxrows", json!(1));
+                put("limituseellipsis", json!(true));
+            }
             return all;
         }
         put("size", json!(format!("{w} {h}")));
@@ -272,7 +284,7 @@ fn particles(kind: &str, wide: f32, id: i64) -> Option<Particles> {
     let top = Kind::read(files.first()?.0, &open, &mut kinds, &mut Vec::new(), 0)?;
     let (look, blend) = match kind {
         "rain" => (1, Blend::Alpha),
-        "stars" | "fireflies" => (2, Blend::Add),
+        "stars" | "fireflies" => (2, Blend::Light),
         _ => (0, Blend::Alpha),
     };
     let material = |_: &Rc<Kind>| {
@@ -353,15 +365,20 @@ impl Running {
 }
 
 impl Stage {
-    pub(super) fn new(lang: Lang, back: Option<String>) -> Stage {
+    pub(super) fn new(lang: Lang, back: Option<String>, over: bool) -> Stage {
         Stage {
             lang,
             back,
+            over,
             parts: Vec::new(),
             next: 1,
             script: None,
             song: Song::default(),
         }
+    }
+
+    pub(super) fn is_over(&self) -> bool {
+        self.over
     }
 
     pub(super) fn song(&mut self, song: &Song) {
@@ -375,14 +392,16 @@ impl Stage {
         }
     }
 
-    /// Lets the video of the person take the place of what covers the back.
+    /// Lets the video of the person take the place of what covers the back. The wallpaper below layers
+    /// on top comes last instead: it goes where they left something free, and no shader sees it.
     fn put_back(&self, design: &mut Design) {
         let Some(path) = &self.back else { return };
         let json = json!({ "type": "video", "file": path });
         let behind = |l: &native::Layer| matches!(l.kind(), "video" | "picture" | "color");
-        match design.layers.first_mut().filter(|l| behind(l)) {
-            Some(l) => *l = native::Layer::new(&l.name, json),
-            None => design.layers.insert(0, native::Layer::new(BACK, json)),
+        match design.layers.first_mut() {
+            _ if self.over => design.layers.push(native::Layer::new(BACK, json)),
+            Some(l) if behind(l) => *l = native::Layer::new(&l.name, json),
+            _ => design.layers.insert(0, native::Layer::new(BACK, json)),
         }
     }
 }
@@ -395,7 +414,7 @@ impl Scene {
         let (w, h) = (start.display.0.max(1), start.display.1.max(1));
         self.canvas = [HIGH * w as f32 / h as f32, HIGH];
         self.look();
-        self.own = Some(Stage::new(start.lang, start.back.clone()));
+        self.own = Some(Stage::new(start.lang, start.back.clone(), start.over));
         if self.design(&text) {
             return Ok(());
         }
@@ -439,7 +458,7 @@ impl Scene {
                 Some(i) => part.id = old.remove(i).id,
                 None => {
                     own.next += 1;
-                    let layer = self.own_layer(&part);
+                    let layer = self.own_layer(&part, own.over && part.name == BACK);
                     self.layers.push(layer);
                 }
             }
@@ -477,12 +496,13 @@ impl Scene {
         self.wants.set(wants);
     }
 
-    /// A layer that does not know its place and its colours yet.
-    fn own_layer(&mut self, p: &Part) -> Layer {
+    /// A layer that does not know its place and its colours yet. `under` all the others or on them.
+    fn own_layer(&mut self, p: &Part, under: bool) -> Layer {
         let mut l = Layer::default();
         l.id = p.id;
         l.name.clone_from(&p.name);
-        let material = |name: &str| Some(Material::new(name, Blend::Alpha));
+        let blend = if under { Blend::Under } else { Blend::Alpha };
+        let material = |name: &str| Some(Material::new(name, blend));
         match &*p.kind {
             "particles" => l.particles = particles(p.text("kind"), self.canvas[0], p.id),
             "clock" | "date" | "text" | "song" => {
@@ -644,7 +664,7 @@ impl Scene {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{at, load, pixel, start};
+    use super::super::tests::{at, bmp, load, pixel, start};
     use super::*;
     use crate::scene::native::{Template, template};
     use std::path::{Path, PathBuf};
@@ -983,8 +1003,11 @@ mod tests {
             s.frame(&at(1.), &to).unwrap();
             check(&s);
         }
-        for lang in [Lang::Vi, Lang::En] {
-            std::fs::write(folder.join("my.hlsl"), native::sample_shader(lang)).unwrap();
+        for (lang, over) in [Lang::Vi, Lang::En]
+            .into_iter()
+            .flat_map(|l| [(l, false), (l, true)])
+        {
+            std::fs::write(folder.join("my.hlsl"), native::sample_shader(lang, over)).unwrap();
             std::fs::write(folder.join("script.js"), native::sample_script(lang)).unwrap();
             assert!(s.design(&text));
             assert_eq!(s.troubles(), []);
@@ -1043,6 +1066,30 @@ mod tests {
     }
 
     #[test]
+    fn a_long_song_stays_on_the_screen() {
+        let layers = json!([{ "name": "a", "type": "song" }, { "name": "b", "type": "song", "x": 75 },
+            { "name": "c", "type": "song", "x": 0 }]);
+        let text = json!({ "naptop": 1, "layers": layers }).to_string();
+        let (mut s, to) = open(&folder("song", &[(native::FILE, &text)]), None);
+        let mut wide = |title: String| {
+            s.song(&Song {
+                title,
+                ..Default::default()
+            });
+            s.frame(&at(0.), &to).unwrap();
+            [0, 1, 2].map(|i| s.boxes()[i].1[2])
+        };
+        let near = |found: [f32; 3], all: [f32; 3]| {
+            let off = found.iter().zip(all).all(|(a, b)| (a - b).abs() < 4.);
+            assert!(off, "{found:?} {all:?}");
+        };
+        near(wide("Một bài hát rất dài ".repeat(20)), [90., 50., 20.]);
+        let short = wide("Ngắn".into());
+        near(short, [short[0]; 3]);
+        assert!(short[0] < 12., "{short:?}");
+    }
+
+    #[test]
     fn knows_where_its_layers_are() {
         let layers = json!([
             { "name": "a", "type": "color", "width": 30, "size": 20, "x": 40, "y": 70, "rotation": 15 },
@@ -1071,7 +1118,7 @@ mod tests {
     #[test]
     fn a_picked_video_goes_to_the_back() {
         let with = |layers| Design::read(&design(layers)).unwrap();
-        let own = Stage::new(Lang::Vi, Some("D:\\x.mp4".into()));
+        let own = Stage::new(Lang::Vi, Some("D:\\x.mp4".into()), false);
         let mut d =
             with(json!([{ "name": "a", "type": "color" }, { "name": "b", "type": "text" }]));
         own.put_back(&mut d);
@@ -1080,5 +1127,74 @@ mod tests {
         let mut d = with(json!([{ "name": "b", "type": "text" }]));
         own.put_back(&mut d);
         assert_eq!((d.layers.len(), d.layers[0].kind()), (2, "video"));
+        // On top of another wallpaper everything stays, whatever it is.
+        let top = Stage::new(Lang::Vi, Some("D:\\x.mp4".into()), true);
+        let mut d = with(json!([{ "name": "a", "type": "color" }]));
+        top.put_back(&mut d);
+        assert_eq!((d.layers.len(), d.layers[0].kind()), (2, "color"));
+    }
+
+    #[test]
+    fn what_lies_behind_layers_on_top_shines_through() {
+        let layers = json!([
+            { "name": "a", "type": "color", "color": "#FF0000", "width": 25, "x": 12.5 },
+            { "name": "b", "type": "color", "color": "#00FF00", "width": 50, "x": 25, "opacity": 50 },
+            { "name": "c", "type": "particles", "kind": "stars" },
+            { "name": "d", "type": "shader", "file": "same.hlsl", "size": 50, "y": 25 }]);
+        // Shows again what is there: twice half a green is three quarters of it.
+        let same = "float4 color(float2 uv) { return below(uv); }";
+        let files = [
+            (native::FILE, &*design(layers)),
+            ("script.js", ""),
+            ("same.hlsl", same),
+        ];
+        let folder = folder("over", &files);
+        bmp(&folder.join("blue.bmp"), &[255, 0, 0, 255], 1, 1);
+        for (smooth, back) in [
+            (1, None),
+            (4, None),
+            (1, Some("blue.bmp")),
+            (4, Some("blue.bmp")),
+        ] {
+            let start = Start {
+                main: native::FILE.into(),
+                over: true,
+                back: back.map(Into::into),
+                ..start(WIDE, smooth)
+            };
+            let (mut s, to) = load(folder.clone(), &start);
+            s.frame(&at(0.), &to).unwrap();
+            assert_eq!(s.troubles(), []);
+            let all = s.gpu.read_with(&to.texture, |a| a).unwrap();
+            let all = all.as_chunks::<4>().0;
+            let mut stars = 0;
+            for (i, [b, g, r, a]) in all.iter().enumerate() {
+                let (x, upper) = (i % 320, i < 320 * 90);
+                if x % 80 == 0 || i / 320 == 90 {
+                    continue; // An edge can be half of each.
+                }
+                // How much of a pixel hides what is behind it: all of the red, half of the green alone.
+                // The stars hide nothing, they only make it brighter.
+                let hides: u8 = match (x / 80, upper) {
+                    (0, _) => 255,
+                    (1, true) => 191,
+                    (1, false) => 128,
+                    _ => 0,
+                };
+                let near = |a: u8, b: u8| a.abs_diff(b) < 3;
+                let behind = if back.is_some() { 255 - hides } else { 0 };
+                assert!(
+                    near(*a, hides.max(behind.saturating_add(hides))),
+                    "{x} {upper}: {a}"
+                );
+                assert!(*b >= behind.saturating_sub(2), "{x} {upper}: {b} is blue");
+                if x / 80 == 1 {
+                    // As dark as the pixel is thin. What is behind it is added to this.
+                    assert!(*g >= hides - 2, "{x} {upper}: {g} is green");
+                }
+                stars += u32::from(hides == 0 && *r > 20);
+            }
+            assert!(stars > 20, "{stars}");
+        }
     }
 }

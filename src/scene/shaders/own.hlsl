@@ -15,10 +15,11 @@ Texture2D below_picture : register(t0);
 SamplerState below_smooth : register(s0);
 struct Links { float4 at : SV_POSITION; float2 uv : TEXCOORD0; };
 
-// What the layers under this one show at a place.
+// What the layers under this one show at a place. Nothing of a wallpaper that they lie on top of.
 float4 below(float2 uv) {
     uv = saturate(uv) * 2.0 - 1.0;
     float4 p = mul(float4(uv.x, -uv.y, 0.0, 1.0), g_EffectTextureProjectionMatrix);
     float2 at = p.xy / p.w * float2(0.5, -0.5) + 0.5;
-    return float4(below_picture.SampleLevel(below_smooth, at, 0).rgb, 1.0);
+    float4 c = below_picture.SampleLevel(below_smooth, at, 0);
+    return float4(c.rgb / max(c.a, 0.001), c.a);
 }
