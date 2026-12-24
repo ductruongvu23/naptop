@@ -615,9 +615,11 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
     {
         let (change, c) = (change.clone(), ctrl.clone());
         state.on_set_card(move |i| {
-            let cards = &c.borrow().page_settings.cards;
-            let one = usize::try_from(i - 2).ok().and_then(|i| cards.get(i));
-            let card = (i > 0).then(|| one.map(|c| c.id.clone()).unwrap_or_default());
+            let card = {
+                let cards = &c.borrow().page_settings.cards;
+                let one = cards.get(at(i - 2)).map(|c| c.id.clone());
+                (i > 0).then(|| one.unwrap_or_default())
+            };
             change(&|p| p.adjust.card = card.clone());
         });
     }
@@ -681,8 +683,10 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cards::Card;
     use crate::settings::Settings;
-    use crate::ui::tests::{Scratch, test_services};
+    use crate::ui::tests::{HeadlessPlatform, Scratch, test_services};
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -814,6 +818,44 @@ mod tests {
         assert_eq!(number_value(4.0).to_string(), "4");
         assert_eq!(snap(0.1 + 0.2, 0.0, 1.0, 0.1), 0.3);
         assert_eq!(snap(7.0, 5.0, 1.0, 0.0), 5.0); // An author who mixed up the ends.
+    }
+
+    /// Through the window, the way a click comes.
+    #[test]
+    fn what_is_picked_for_one_wallpaper_is_stored() {
+        slint::platform::set_platform(Box::new(HeadlessPlatform {
+            window: MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer),
+            clock_ms: Arc::default(),
+            calls: None,
+        }))
+        .unwrap();
+        let scratch = Scratch::new("ui_panel_lists");
+        let settings = Settings::open(scratch.key()).unwrap();
+        let path = r"D:\a\project.json";
+        settings.add(path).unwrap();
+        let win = SettingsWindow::new().unwrap();
+        let mut ctrl = Controller::for_test(settings, test_services());
+        ctrl.weak = win.as_weak();
+        ctrl.page_settings.cards = Vec::from(["a", "b"].map(|id| Card {
+            id: id.into(),
+            name: id.into(),
+            luid: Default::default(),
+        }));
+        let ctrl = Rc::new(RefCell::new(ctrl));
+        wire(&win, &ctrl);
+        let state = win.global::<AdjustState>();
+        for (i, card) in [(3, Some("b")), (2, Some("a")), (1, Some("")), (0, None)] {
+            ctrl.borrow_mut().panel = Some(panel(vec![]));
+            state.invoke_set_fit(1);
+            state.invoke_set_level(2);
+            state.invoke_set_card(i);
+            state.invoke_set_net(true);
+            close(&ctrl);
+            let stored = ctrl.borrow().settings.adjust(path);
+            assert_eq!(stored.card.as_deref(), card);
+            let others = (stored.fit, stored.level, stored.net);
+            assert_eq!(others, (Fit::ALL[1], Some(Level::ALL[1]), true));
+        }
     }
 
     #[test]
