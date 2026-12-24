@@ -9,6 +9,7 @@ use super::{
     SettingsWindow, ask, edit_file, follow_list, on_ui, same_path,
 };
 use crate::cage::{self, Cage, Canvas, News, Picture};
+use crate::cards;
 use crate::coverage::Rect;
 use crate::dialogs;
 use crate::library as files;
@@ -452,12 +453,13 @@ impl Work {
                 fps: 30,
                 size: 100,
                 smooth: 2,
-                auto: false,
+                ..Look::default()
             },
             size: self.view.size,
             refresh: 60,
             at: 0.,
             card,
+            memory: 0,
             lang,
         };
         let number = self.view.number;
@@ -605,7 +607,7 @@ impl Work {
 }
 
 impl Controller {
-    /// The display that the wallpaper is made for: its size, and the card it hangs on.
+    /// The display that the wallpaper is made for: its size, and the card that draws there.
     fn display(&self) -> ((u32, u32), Option<LUID>) {
         let at = self.targeted_monitor_indices().first().copied();
         let display = at.and_then(|i| self.monitors.get(i));
@@ -615,7 +617,9 @@ impl Controller {
         } else {
             size
         };
-        (size, display.and_then(|m| m.card))
+        let picked = self.page_settings.general.card.as_deref();
+        let picked = picked.and_then(cards::find).map(|c| c.luid);
+        (size, picked.or(display.and_then(|m| m.card)))
     }
 
     /// Brings the page up to date.

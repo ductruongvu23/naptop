@@ -5,6 +5,7 @@ use super::{
 use crate::background::Remote;
 use crate::dialogs;
 use crate::library::{self, Trouble};
+use crate::limits::TOO_MUCH;
 use crate::probe::{self, Thumb};
 use crate::source::{self, Kind, Problem, Source};
 use crate::state::Status;
@@ -15,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 
 /// Files that are unpacked into Naptop's own folder. Everything else plays from where it is.
 const PACKAGES: &str = "*.zip;*.naptop";
@@ -558,6 +560,8 @@ impl Controller {
                 String::new()
             } else if let Some(why) = why {
                 text::reason(&why, self.lang).short
+            } else if failed.is_some_and(|c| [E_OUTOFMEMORY.0, TOO_MUCH.0].contains(&c)) {
+                t.no_memory.to_string()
             } else if let Some(code) = failed {
                 t.failed
                     .replace("{code}", &format!("0x{:08X}", code as u32))

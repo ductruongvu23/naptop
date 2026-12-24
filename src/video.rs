@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use crate::cards;
 use crate::coverage::Rect;
 use crate::look::{Fit, cover_crop};
 use crate::player::WM_PLAYER;
@@ -17,7 +18,6 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -83,7 +83,7 @@ impl Worker {
     pub(crate) fn spawn(
         token: usize,
         notify: HWND,
-        monitor: HMONITOR,
+        card: Option<LUID>,
         screen: (u32, u32),
         path: String,
         fit: Fit,
@@ -97,15 +97,13 @@ impl Worker {
             pos_bits: AtomicU64::new(start_at.to_bits()),
             handoff: Mutex::new((None, None)),
         });
-        let (ws, notify_raw, monitor_raw) =
-            (Arc::clone(&shared), notify.0 as usize, monitor.0 as isize);
+        let (ws, notify_raw) = (Arc::clone(&shared), notify.0 as usize);
         #[cfg(test)]
         LIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
         if thread::Builder::new()
             .name(format!("naptop-video-{token}"))
             .spawn(move || {
-                let monitor = HMONITOR(monitor_raw as *mut c_void);
-                let to = (monitor, screen, fit);
+                let to = (card, screen, fit);
                 worker_main(token, notify_raw, to, &path, start_at, &ws);
             })
             .is_err()
@@ -251,7 +249,7 @@ impl ComMf {
 fn worker_main(
     token: usize,
     notify: usize,
-    to: (HMONITOR, (u32, u32), Fit),
+    to: (Option<LUID>, (u32, u32), Fit),
     path: &str,
     at: f64,
     shared: &Shared,
@@ -379,24 +377,10 @@ fn tex_desc(
     }
 }
 
-fn create_d3d11(monitor: HMONITOR) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
-    // SAFETY: Enumerating DXGI adapters to find the monitor's GPU, then creating a video-capable D3D11 device.
+fn create_d3d11(card: Option<LUID>) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let adapter = card.and_then(|c| cards::adapter(c).ok());
+    // SAFETY: Creating a video-capable D3D11 device on this adapter, or on the usual one.
     unsafe {
-        let mut adapter: Option<IDXGIAdapter> = None;
-        if !monitor.is_invalid()
-            && let Ok(fac) = CreateDXGIFactory1::<IDXGIFactory1>()
-        {
-            'outer: for ai in 0u32.. {
-                let Ok(a) = fac.EnumAdapters1(ai) else { break };
-                for oi in 0u32.. {
-                    let Ok(o) = a.EnumOutputs(oi) else { break };
-                    if o.GetDesc().is_ok_and(|d| d.Monitor == monitor) {
-                        adapter = a.cast().ok();
-                        break 'outer;
-                    }
-                }
-            }
-        }
         let drv = if adapter.is_some() {
             D3D_DRIVER_TYPE_UNKNOWN
         } else {
@@ -707,8 +691,9 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn open(monitor: HMONITOR, path: &str) -> Result<Self> {
-        let (dev, ctx) = create_d3d11(monitor)?;
+    /// Decodes on this card, or on the usual one.
+    pub(crate) fn open(card: Option<LUID>, path: &str) -> Result<Self> {
+        let (dev, ctx) = create_d3d11(card)?;
         // SAFETY: Opening an existing file for reading.
         let stream = unsafe {
             MFCreateFile(
@@ -1014,7 +999,7 @@ fn last_picture(
 fn run_session(
     token: usize,
     notify: usize,
-    (monitor, screen, fit): (HMONITOR, (u32, u32), Fit),
+    (card, screen, fit): (Option<LUID>, (u32, u32), Fit),
     path: &str,
     at: f64,
     sh: &Shared,
@@ -1022,7 +1007,7 @@ fn run_session(
     if sh.cmd() == CMD_STOP {
         return Ok(None);
     }
-    let mut dec = Decoder::open(monitor, path)?;
+    let mut dec = Decoder::open(card, path)?;
     if sh.cmd() >= CMD_CLOSE {
         return Ok((sh.cmd() == CMD_CLOSE).then_some(None));
     }
@@ -1211,7 +1196,7 @@ mod tests {
 
     fn render_frame_bgra(path: &str, at: f64, size: (u32, u32)) -> Result<Vec<u8>> {
         let _g = ComMf::init()?;
-        let mut dec = Decoder::open(HMONITOR::default(), path)?;
+        let mut dec = Decoder::open(None, path)?;
         // Anchor to first sample PTS so MP4 B-frame edit-list offsets match ffmpeg's -ss timeline.
         let first = dec
             .read_frame(false)?
@@ -1279,7 +1264,7 @@ mod tests {
         let worker = Worker::spawn(
             1,
             HWND::default(),
-            HMONITOR::default(),
+            None,
             (640, 400),
             path.to_str().unwrap().into(),
             Fit::Cover,
@@ -1317,7 +1302,7 @@ mod tests {
         };
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/samples/60.mp4");
         let _g = ComMf::init().unwrap();
-        let mut dec = Decoder::open(HMONITOR::default(), path.to_str().unwrap()).unwrap();
+        let mut dec = Decoder::open(None, path.to_str().unwrap()).unwrap();
         dec.read_frame(true).unwrap();
         let before = memory();
         for _ in 0..100 {

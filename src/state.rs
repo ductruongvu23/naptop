@@ -1,3 +1,4 @@
+use crate::limits::TOO_MUCH;
 use std::time::{Duration, Instant};
 
 pub const REST_AFTER: Duration = Duration::from_secs(10);
@@ -222,7 +223,8 @@ impl Machine {
         }
         self.failures
             .retain(|&ts| now.saturating_duration_since(ts) < REBUILD_WINDOW);
-        let Some(&wait) = REBUILD_WAITS.get(self.failures.len()) else {
+        let wait = REBUILD_WAITS.get(self.failures.len());
+        let Some(&wait) = wait.filter(|_| code != TOO_MUCH.0) else {
             self.phase = Phase::Failed(code);
             return Action::Drop;
         };
@@ -365,6 +367,13 @@ mod tests {
         }
         assert_eq!(m.failed(false, 7, t + secs(21)), Action::Drop);
         assert_eq!(m.status(false), Status::Failed(7));
+    }
+
+    #[test]
+    fn a_wallpaper_that_needs_more_than_it_may_take_stops_at_once() {
+        let mut m = playing();
+        assert_eq!(m.failed(false, TOO_MUCH.0, Instant::now()), Action::Drop);
+        assert_eq!(m.status(false), Status::Failed(TOO_MUCH.0));
     }
 
     #[test]

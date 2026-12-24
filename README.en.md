@@ -33,7 +33,7 @@ From then on Naptop tells you when there is a new version. Click **Install updat
 To make sure it was built from the source code here, use the [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify Naptop-Setup-0.2.0.exe --repo ductruongvu23/naptop
+gh attestation verify Naptop-Setup-0.3.0.exe --repo ductruongvu23/naptop
 ```
 
 ## How to use it
@@ -74,6 +74,7 @@ Click **Adjust** on the running tile. You can change what the author of the wall
 - **Video behind it:** puts a video of yours behind a clock or an effect.
 - **Fit:** fill the display, show all of it, or stretch.
 - **Graphics level:** makes this one wallpaper lighter or nicer than the rest.
+- **Graphics card:** with two or more cards in the PC, picks the one that runs this wallpaper.
 - **Back to defaults:** takes back all changes.
 
 ### 4. Make your own
@@ -86,9 +87,12 @@ To go further, click **Edit code**. The wallpaper follows as soon as you save a 
 
 ### 5. Settings
 
+<img src="docs/settings-en.png" width="600" alt="The Settings page, PC resources: graphics card, CPU at most, RAM at most and GPU at most">
+
 Click **Settings** at the bottom left to change:
 
 - **Graphics:** from **Saving** to **Max**, or your own choice of frame rate, resolution and anti-aliasing. The default is **Balanced**: 30 frames per second, and a lower resolution by itself when the graphics card is weak. The bright glow of some wallpapers only runs at **Nice** and **Max**. Videos always play as they are.
+- **PC resources:** the graphics card that runs wallpapers, and the most CPU, RAM and GPU they may take. The CPU limit is for all wallpapers together. Those for RAM and GPU are for each effect or web wallpaper: one that needs more RAM stops, and a heavy one draws fewer pictures per second. Videos only follow the CPU limit. In a web wallpaper, the GPU limit cannot slow down the videos and CSS effects of the page.
 - **When to pause:** for full-screen apps and on battery.
 - **Sound:** whether wallpapers move with your music, and how much.
 - **General:** start with Windows, and the language.
@@ -135,7 +139,8 @@ Measured on 23 and 24 December 2026 on a laptop with a Core i7-13620H and an RTX
 | "Needs Wallpaper Engine" | This wallpaper uses files of Wallpaper Engine. Install Wallpaper Engine again, then add the wallpaper again. |
 | "The original is missing" | This wallpaper is a version of another one. Subscribe to the original on Steam, wait for the download and add it again. |
 | An effect of a Wallpaper Engine wallpaper is missing | Most effects work, but not all of them. [Tell me](../../issues) the name of the wallpaper. |
-| The PC gets hot or loud | In **Settings**, set **Graphics** to **Saving**. |
+| "Not enough memory for it" | The wallpaper needs more RAM than it may take. In **Settings**, under **PC resources**, raise **RAM at most**. |
+| The PC gets hot or loud | In **Settings**, set **Graphics** to **Saving**. If that is not enough, lower **CPU at most** and **GPU at most** under **PC resources**. |
 | The wallpaper stands still | Check that you did not click **Pause**, and that no window covers the display or runs in full screen. |
 | You still see the wallpaper of another app | Close Wallpaper Engine or Lively, then open Naptop again. |
 | "The Media Feature Pack is missing" | You have a Windows N edition. Install the Media Feature Pack in Settings under Optional features. |

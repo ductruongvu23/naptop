@@ -3,6 +3,7 @@
 
 use super::math::{Matrix, Pixels, no_pixels};
 use super::shader::Program;
+use crate::cards;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -173,14 +174,6 @@ fn rect(p: Pixels) -> RECT {
     }
 }
 
-fn adapter(id: LUID) -> Result<IDXGIAdapter> {
-    // SAFETY: Plain DXGI calls; the factory owns nothing of ours.
-    unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
-        factory.EnumAdapterByLuid(id)
-    }
-}
-
 #[cfg(test)]
 fn numbered(n: u32) -> Result<IDXGIAdapter> {
     // SAFETY: As above.
@@ -190,7 +183,7 @@ fn numbered(n: u32) -> Result<IDXGIAdapter> {
 impl Gpu {
     pub fn new(card: Card) -> Result<Gpu> {
         let (adapter, kind) = match card {
-            Card::Id(id) => (adapter(id).ok(), D3D_DRIVER_TYPE_HARDWARE),
+            Card::Id(id) => (cards::adapter(id).ok(), D3D_DRIVER_TYPE_HARDWARE),
             Card::Usual => (None, D3D_DRIVER_TYPE_HARDWARE),
             #[cfg(test)]
             Card::Software => (None, D3D_DRIVER_TYPE_WARP),

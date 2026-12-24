@@ -18,6 +18,9 @@ export global AdjustState {
     in property <[OptionRow]> rows;
     in-out property <int> fit;
     in-out property <int> level;
+    // Empty when there is only one graphics card.
+    in property <[string]> cards;
+    in-out property <int> card;
     in-out property <bool> net;
     in-out property <length> scroll-y: 0px;
 
@@ -34,6 +37,7 @@ export global AdjustState {
     callback clear-file(int);
     callback set-fit(int);
     callback set-level(int);
+    callback set-card(int);
     callback set-net(bool);
     callback edit-layers();
     callback edit-code();
@@ -304,6 +308,26 @@ export component AdjustPage inherits FocusScope {
                         accessible-label: @tr("Graphics level");
                         selected(_) => {
                             AdjustState.set-level(self.current-index);
+                        }
+                    }
+                }
+
+                // Names of cards are long, so the list gets a line of its own.
+                if AdjustState.cards.length > 0: VerticalLayout {
+                    spacing: 6px;
+
+                    Text {
+                        text: @tr("Graphics card");
+                        font-size: 13px;
+                        color: Palette.foreground;
+                    }
+
+                    ComboBox {
+                        model: AdjustState.cards;
+                        current-index <=> AdjustState.card;
+                        accessible-label: @tr("Graphics card");
+                        selected(_) => {
+                            AdjustState.set-card(self.current-index);
                         }
                     }
                 }

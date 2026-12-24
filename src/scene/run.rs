@@ -60,7 +60,7 @@ impl Task {
     pub fn json(&self) -> Value {
         let l = self.look;
         json!({ "main": self.main, "values": self.values, "colors": self.colors, "back": self.back,
-            "fit": self.fit.name(), "look": [l.fps, l.size, l.smooth, u32::from(l.auto)],
+            "fit": self.fit.name(), "look": [l.fps, l.size, l.smooth, u32::from(l.auto), l.share],
             "size": [self.size.0, self.size.1], "refresh": self.refresh, "at": self.at,
             "lang": self.lang.code(), "card": self.card.map(|(low, high)| json!([low, high])) })
     }
@@ -81,6 +81,7 @@ impl Task {
                 size: number(&look[1])?,
                 smooth: number(&look[2])?,
                 auto: number(&look[3])? == 1,
+                share: number(&look[4])?,
             },
             size: (number(&v["size"][0])?, number(&v["size"][1])?),
             refresh: number(&v["refresh"])?,
@@ -357,7 +358,7 @@ impl Show {
             live: Shared::open(live, LIVE, false)?,
             alarm,
             timer: Timer::new(&scene.gpu),
-            pace: Pace::new(task.look.auto),
+            pace: Pace::new(task.look),
             size: task.look.size,
             playing: true,
             once: false,
@@ -444,6 +445,7 @@ impl Show {
                 }
                 self.once = true;
             }
+            "busy" => self.pace.busy(v.as_f64().unwrap_or(0.), self.period()),
             _ => {}
         }
         Ok(())
@@ -458,7 +460,7 @@ impl Show {
         }
         let look = self.task.look;
         if look != old.look {
-            self.pace = Pace::new(look.auto);
+            self.pace = Pace::new(look);
             self.size = look.size;
         }
         if look != old.look || self.task.fit != old.fit {
@@ -516,7 +518,7 @@ impl Show {
         self.once = false;
         self.last = now;
         self.time += step;
-        self.next = now.max(self.next + self.period());
+        self.next = now.max(self.next + self.pace.between(self.period()));
 
         let all = self.live.numbers();
         let number = |i: usize| f32::from_bits(all[i].load(Relaxed));
@@ -668,6 +670,7 @@ mod tests {
                 size: 75,
                 smooth: 4,
                 auto: true,
+                share: 30,
             },
             size: (1920, 1200),
             refresh: 165,

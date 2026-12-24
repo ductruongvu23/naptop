@@ -33,7 +33,7 @@ Từ đó về sau Naptop tự báo khi có bản mới. Bấm **Cài bản mớ
 Muốn chắc file đó được build từ đúng mã nguồn ở đây thì dùng [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify Naptop-Setup-0.2.0.exe --repo ductruongvu23/naptop
+gh attestation verify Naptop-Setup-0.3.0.exe --repo ductruongvu23/naptop
 ```
 
 ## Cách dùng
@@ -74,6 +74,7 @@ Bấm **Chỉnh** trên ô đang chạy. Bạn đổi được những gì tác 
 - **Nền động phía sau:** đặt video của bạn ở sau đồng hồ hoặc hiệu ứng.
 - **Kiểu phủ:** phủ kín, hiện trọn hoặc kéo giãn.
 - **Mức đồ họa:** cho riêng nền này nhẹ hơn hoặc đẹp hơn mức chung.
+- **Card đồ họa:** máy có từ hai card trở lên thì chọn được card chạy riêng nền này.
 - **Về mặc định:** bỏ mọi thay đổi.
 
 ### 4. Tự tạo hình nền
@@ -86,9 +87,12 @@ Muốn sửa sâu hơn thì bấm **Sửa bằng mã**. Lưu file là hình nề
 
 ### 5. Cài đặt
 
+<img src="docs/settings.png" width="600" alt="Trang Cài đặt, mục Tài nguyên máy: card đồ họa, CPU tối đa, RAM tối đa và GPU tối đa">
+
 Bấm **Cài đặt** ở góc dưới bên trái để đổi:
 
 - **Đồ họa:** từ **Tiết kiệm** tới **Tối đa**, hoặc tự chọn tốc độ hình, độ nét và khử răng cưa. Mức có sẵn là **Cân bằng**, chạy 30 hình mỗi giây và tự giảm độ nét nếu card yếu. Quầng sáng rực của một số nền chỉ có ở **Đẹp** và **Tối đa**. Video luôn giữ nguyên bản.
+- **Tài nguyên máy:** chọn card đồ họa chạy hình nền, và đặt mức CPU, RAM, GPU tối đa. CPU tính chung cho mọi nền. RAM và GPU tính cho từng nền hiệu ứng hoặc nền web: nền cần nhiều RAM hơn sẽ dừng, nền nặng sẽ vẽ ít hình hơn mỗi giây. Video chỉ theo mức CPU. Trong nền web, mức GPU không làm chậm được video và hiệu ứng CSS của trang.
 - **Khi nào dừng:** lúc có app toàn màn hình, lúc dùng pin.
 - **Âm thanh:** có chuyển động theo nhạc hay không, và độ nhạy.
 - **Chung:** khởi động cùng Windows, ngôn ngữ.
@@ -135,7 +139,8 @@ Lúc nghỉ, khung hình cuối vẫn nằm yên trên màn hình. Nghỉ quá 1
 | "Cần có Wallpaper Engine" | Nền này dùng file của Wallpaper Engine. Cài lại Wallpaper Engine rồi thêm lại. |
 | "Thiếu nền gốc" | Nền này sửa từ một nền khác. Đăng ký nền gốc trên Steam, đợi tải xong rồi thêm lại. |
 | Nền của Wallpaper Engine thiếu một hiệu ứng | Phần lớn hiệu ứng đã chạy được, nhưng chưa phải tất cả. [Báo cho mình](../../issues) tên nền đó. |
-| Máy nóng hoặc quạt kêu | Vào **Cài đặt**, mục **Đồ họa**, chọn **Tiết kiệm**. |
+| "Không đủ RAM cho nền này" | Nền cần nhiều RAM hơn mức cho phép. Vào **Cài đặt**, mục **Tài nguyên máy**, tăng **RAM tối đa**. |
+| Máy nóng hoặc quạt kêu | Vào **Cài đặt**, mục **Đồ họa**, chọn **Tiết kiệm**. Vẫn nóng thì giảm **CPU tối đa** và **GPU tối đa** ở mục **Tài nguyên máy**. |
 | Hình nền đứng yên | Xem bạn có đang **Tạm dừng** không, và có cửa sổ nào đang che kín hay mở toàn màn hình không. |
 | Vẫn thấy hình nền của app khác | Tắt Wallpaper Engine hoặc Lively rồi mở lại Naptop. |
 | "Thiếu Media Feature Pack" | Bạn đang dùng Windows bản N. Cài Media Feature Pack trong Settings, mục Optional features. |

@@ -9,6 +9,7 @@ use crate::background::Remote;
 use crate::cage::{self, Order};
 use crate::desktop::{self, Monitor};
 use crate::dialogs::Owner;
+use crate::limits;
 use crate::look::{Adjust, Look};
 use crate::probe::{self, Verdict};
 use crate::settings::{self as app_settings, Settings};
@@ -75,6 +76,7 @@ fn plays(source: &Source, lang: Lang) -> Result<(), Problem> {
                 refresh: 60,
                 at: 0.0,
                 card: None,
+                memory: 0,
                 lang,
             };
             cage::try_out(&order).map(drop)
@@ -365,6 +367,8 @@ fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
+    // The background program keeps to some threads when it is told to, and may have started this one.
+    limits::keep_to(0, None);
     ensure_background_running();
 
     slint::BackendSelector::new()
@@ -397,6 +401,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         c.name_kinds();
     }
 
+    settings::find_cards();
     ctrl.borrow_mut().refresh_from_background();
     library::read_library(&ctrl);
     if ctrl.borrow().page_settings.general.update_check {
@@ -921,12 +926,29 @@ pub(super) mod tests {
                 win.set_fps_index(2);
                 win.set_size_index(0);
                 win.set_smooth_index(0);
+                let limits = win.global::<LimitsState>();
+                let words = if lang == Lang::Vi {
+                    ["Theo màn hình", "Không giới hạn", "50% (8 luồng)"]
+                } else {
+                    ["Match display", "No limit", "50% (threads: 8)"]
+                };
+                let cards = [
+                    words[0],
+                    "GeForce RTX 5050 Laptop GPU",
+                    "Intel(R) UHD Graphics",
+                ];
+                limits.set_cards(adjust::choices(cards.into_iter()));
+                limits.set_card(1);
+                limits.set_threads(adjust::choices(words[1..].iter().copied()));
+                limits.set_most_threads(1);
+                limits.set_most_memory(0);
+                limits.set_most_share(2);
                 win.set_sound(true);
                 win.set_sensitivity(100.0);
-                win.set_current_version("0.2.0".into());
+                win.set_current_version("0.3.0".into());
                 win.set_update_check(true);
                 win.set_update_status(update_status);
-                win.set_update_version("0.3.0".into());
+                win.set_update_version("0.4.0".into());
                 win.set_download_percent(64);
                 win.set_settings_scroll_y(scroll_y);
             };
@@ -1075,7 +1097,7 @@ pub(super) mod tests {
         win.set_can_adjust(true);
         win.set_update_bar_visible(true);
         win.set_update_status(UpdateStatus::Available);
-        win.set_update_version("0.3.0".into());
+        win.set_update_version("0.4.0".into());
         render("library-update-dark-900x600-vi", 900, 600);
         render("library-update-dark-640x480-vi", 640, 480);
 
@@ -1094,7 +1116,7 @@ pub(super) mod tests {
         win.set_can_adjust(true);
         win.set_update_bar_visible(true);
         win.set_update_status(UpdateStatus::Available);
-        win.set_update_version("0.3.0".into());
+        win.set_update_version("0.4.0".into());
         render("library-update-light-900x600-en", 900, 600);
 
         // Library downloading update
@@ -1114,7 +1136,7 @@ pub(super) mod tests {
         );
         win.set_update_bar_visible(true);
         win.set_update_status(UpdateStatus::Downloading);
-        win.set_update_version("0.3.0".into());
+        win.set_update_version("0.4.0".into());
         win.set_download_percent(42);
         render("library-downloading-dark-900x600-vi", 900, 600);
 
@@ -1150,21 +1172,27 @@ pub(super) mod tests {
         setup_settings(ColorScheme::Dark, Lang::Vi, UpdateStatus::Latest, 0.0);
         render("settings-top-dark-900x600-vi", 900, 600);
         win.set_settings_scroll_y(-280.0);
+        render("settings-mid-dark-900x600-vi", 900, 600);
+        win.set_settings_scroll_y(-560.0);
         render("settings-bottom-dark-900x600-vi", 900, 600);
 
         setup_settings(ColorScheme::Light, Lang::Vi, UpdateStatus::Available, 0.0);
         render("settings-top-light-900x600-vi", 900, 600);
-        win.set_settings_scroll_y(-280.0);
+        win.set_settings_scroll_y(-560.0);
         render("settings-bottom-light-900x600-vi", 900, 600);
 
         setup_settings(ColorScheme::Dark, Lang::En, UpdateStatus::Latest, 0.0);
         render("settings-top-dark-900x600-en", 900, 600);
         win.set_settings_scroll_y(-280.0);
+        render("settings-mid-dark-900x600-en", 900, 600);
+        win.set_settings_scroll_y(-560.0);
         render("settings-bottom-dark-900x600-en", 900, 600);
 
         setup_settings(ColorScheme::Light, Lang::En, UpdateStatus::Downloading, 0.0);
         render("settings-top-light-900x600-en", 900, 600);
         win.set_settings_scroll_y(-280.0);
+        render("settings-mid-light-900x600-en", 900, 600);
+        win.set_settings_scroll_y(-560.0);
         render("settings-bottom-light-900x600-en", 900, 600);
 
         // Narrow 640x480 settings (top, mid, bottom)
@@ -1172,12 +1200,14 @@ pub(super) mod tests {
         render("settings-top-dark-640x480-vi", 640, 480);
         win.set_settings_scroll_y(-380.0);
         render("settings-mid-dark-640x480-vi", 640, 480);
-        win.set_settings_scroll_y(-800.0);
+        win.set_settings_scroll_y(-620.0);
+        render("settings-limits-dark-640x480-vi", 640, 480);
+        win.set_settings_scroll_y(-1080.0);
         render("settings-bottom-dark-640x480-vi", 640, 480);
 
         setup_settings(ColorScheme::Light, Lang::En, UpdateStatus::Offline, 0.0);
         render("settings-top-light-640x480-en", 640, 480);
-        win.set_settings_scroll_y(-800.0);
+        win.set_settings_scroll_y(-1080.0);
         render("settings-bottom-light-640x480-en", 640, 480);
 
         // 200% scaling check at 640x480 logical (1280x960 physical)
@@ -1283,6 +1313,16 @@ pub(super) mod tests {
             state.set_back_missing(false);
             state.set_fit(0);
             state.set_level(0);
+            state.set_cards(adjust::choices(
+                [
+                    say("Theo cài đặt chung", "Same as in Settings"),
+                    say("Theo màn hình", "Match display"),
+                    "GeForce RTX 5050 Laptop GPU",
+                    "Intel(R) UHD Graphics",
+                ]
+                .into_iter(),
+            ));
+            state.set_card(2);
             state.set_net(false);
             let row = |kind, label: &str| OptionRow {
                 kind,
@@ -1496,8 +1536,20 @@ pub(super) mod tests {
             vec![2],
             "keyboard reached graphics segments"
         );
-        // Continue tabbing: Level[3], Level[4], FPS, Resolution, AA, Sound, Sensitivity, UpdateCheck, Check now
+        // Continue tabbing: Level[3], Level[4], FPS, Resolution, AA, Card, CPU, RAM, GPU
+        let share = Rc::new(RefCell::new(Vec::<i32>::new()));
+        {
+            let share = share.clone();
+            let limits = win.global::<LimitsState>();
+            limits.on_set_share(move |i| share.borrow_mut().push(i));
+        }
         for _ in 0..9 {
+            press(slint::platform::Key::Tab.into());
+        }
+        press(slint::platform::Key::DownArrow.into());
+        assert_eq!(*share.borrow(), vec![3], "keyboard changed the GPU limit");
+        // Sound, Sensitivity, UpdateCheck, Check now
+        for _ in 0..4 {
             press(slint::platform::Key::Tab.into());
         }
         press(slint::platform::Key::Return.into());

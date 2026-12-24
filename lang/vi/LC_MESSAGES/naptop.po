@@ -186,6 +186,39 @@ msgstr "Khử răng cưa"
 msgid "Off"
 msgstr "Tắt"
 
+msgid "PC resources"
+msgstr "Tài nguyên máy"
+
+msgid "Graphics card"
+msgstr "Card đồ họa"
+
+msgid "Runs all wallpapers, also videos."
+msgstr "Chạy mọi hình nền, cả video."
+
+msgid "CPU at most"
+msgstr "CPU tối đa"
+
+msgid "For all wallpapers together."
+msgstr "Tính chung cho mọi hình nền."
+
+msgid "RAM at most"
+msgstr "RAM tối đa"
+
+msgid "For each effect or web wallpaper. One that needs more stops."
+msgstr "Cho mỗi nền hiệu ứng hoặc nền web. Nền nào cần nhiều hơn sẽ dừng."
+
+msgid "Automatic"
+msgstr "Tự động"
+
+msgid "GPU at most"
+msgstr "GPU tối đa"
+
+msgid "For each effect or web wallpaper. A heavy one draws fewer pictures per second."
+msgstr "Cho mỗi nền hiệu ứng hoặc nền web. Nền nặng sẽ vẽ ít hình hơn mỗi giây."
+
+msgid "No limit"
+msgstr "Không giới hạn"
+
 msgid "Sound"
 msgstr "Âm thanh"
 

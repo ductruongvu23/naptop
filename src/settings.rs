@@ -1,4 +1,4 @@
-use crate::look::{Adjust, Battery, General, Level, Look};
+use crate::look::{Adjust, Battery, General, Level, Limits, Look};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows_core::Error;
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Result};
@@ -22,6 +22,10 @@ const VALUE_GRAPHICS: &str = "Graphics";
 const VALUE_FPS: &str = "Fps";
 const VALUE_SIZE: &str = "Size";
 const VALUE_SMOOTH: &str = "Smooth";
+const VALUE_CARD: &str = "Card";
+const VALUE_THREADS: &str = "MostThreads";
+const VALUE_MEMORY: &str = "MostMemory";
+const VALUE_SHARE: &str = "MostCard";
 const VALUE_SOUND: &str = "Sound";
 const VALUE_SENSITIVITY: &str = "Sensitivity";
 const VALUE_UPDATE_CHECK: &str = "UpdateCheck";
@@ -160,8 +164,14 @@ impl Settings {
                 fps: one_of(VALUE_FPS, &Look::FPS, usual.custom.fps),
                 size: one_of(VALUE_SIZE, &Look::SIZE, usual.custom.size),
                 smooth: one_of(VALUE_SMOOTH, &Look::SMOOTH, usual.custom.smooth),
-                auto: false,
+                ..usual.custom
             },
+            limits: Limits {
+                threads: number(VALUE_THREADS).unwrap_or(0),
+                memory: one_of(VALUE_MEMORY, &Limits::MEMORY, 0),
+                share: one_of(VALUE_SHARE, &Limits::SHARE, 0),
+            },
+            card: self.app.get_string(VALUE_CARD).ok(),
             sound: on(VALUE_SOUND, usual.sound),
             sensitivity: number(VALUE_SENSITIVITY)
                 .filter(|n| (25..=200).contains(n))
@@ -178,13 +188,19 @@ impl Settings {
             (VALUE_FPS, g.custom.fps),
             (VALUE_SIZE, g.custom.size),
             (VALUE_SMOOTH, g.custom.smooth),
+            (VALUE_THREADS, g.limits.threads),
+            (VALUE_MEMORY, g.limits.memory),
+            (VALUE_SHARE, g.limits.share),
             (VALUE_SOUND, u32::from(g.sound)),
             (VALUE_SENSITIVITY, g.sensitivity),
             (VALUE_UPDATE_CHECK, u32::from(g.update_check)),
         ] {
             self.app.set_u32(name, n)?;
         }
-        Ok(())
+        match &g.card {
+            Some(card) => self.app.set_string(VALUE_CARD, card),
+            None => ignore_not_found(self.app.remove_value(VALUE_CARD)),
+        }
     }
 
     /// What the person changed for one wallpaper.
@@ -432,14 +448,22 @@ mod tests {
                 fps: 0,
                 size: 50,
                 smooth: 4,
-                auto: false,
+                ..Look::default()
             },
+            limits: Limits {
+                threads: 3,
+                memory: 512,
+                share: 30,
+            },
+            card: Some("10de-2d98".into()),
             sound: false,
             sensitivity: 175,
             update_check: false,
         };
         s.set_general(&g).unwrap();
         assert_eq!(s.general(), g);
+        s.set_general(&General::default()).unwrap();
+        assert_eq!(s.general(), General::default());
         s.set_update_seen("0.3.0").unwrap();
         assert_eq!(s.update_seen().as_deref(), Some("0.3.0"));
     }
@@ -454,6 +478,8 @@ mod tests {
             "Fps",
             "Size",
             "Smooth",
+            "MostMemory",
+            "MostCard",
             "Sensitivity",
         ] {
             s.app.set_u32(name, 99_999).unwrap();

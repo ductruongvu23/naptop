@@ -8,7 +8,7 @@ use std::path::Path;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Media::MediaFoundation::{
     MF_ACCESSMODE_READ, MF_E_TOPO_CODEC_NOT_FOUND, MF_FILEFLAGS_NONE, MF_MT_MAJOR_TYPE,
@@ -183,7 +183,7 @@ fn codec_name(subtype: &GUID) -> String {
 }
 
 fn try_player_decoder(path: &str) -> Result<bool> {
-    let mut dec = video::Decoder::open(HMONITOR::default(), path)?;
+    let mut dec = video::Decoder::open(None, path)?;
     Ok(dec.read_frame(false)?.is_some())
 }
 

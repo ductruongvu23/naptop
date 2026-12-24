@@ -1,8 +1,15 @@
-use super::{Controller, SettingsWindow, UpdateStatus, select_bundled_lang, with_active_ctrl};
+use super::adjust::choices;
+use super::{
+    Controller, LimitsState, SettingsWindow, UpdateStatus, on_ui, select_bundled_lang,
+    with_active_ctrl,
+};
+use crate::cards::{self, Card};
 use crate::desktop;
-use crate::look::{Battery, General, Level, Look};
+use crate::limits;
+use crate::look::{Battery, General, Level, Limits, Look};
 use crate::text::{self, Lang};
 use crate::update::{Release, Trouble, Version};
+use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -60,8 +67,28 @@ fn index_in(values: &[u32], needle: u32, fallback: usize) -> i32 {
     values.iter().position(|&v| v == needle).unwrap_or(fallback) as i32
 }
 
+/// The names for a list that begins with these entries. Empty when there is nothing to pick.
+pub(super) fn card_names(first: &[&'static str], cards: &[Card]) -> Vec<String> {
+    match cards {
+        [] | [_] => Vec::new(),
+        _ => {
+            let first = first.iter().map(|s| s.to_string());
+            first.chain(cards.iter().map(|c| c.name.clone())).collect()
+        }
+    }
+}
+
+/// Where a card is among the names, after `before` other entries. One that is not in this PC now
+/// counts as that of the display.
+pub(super) fn card_index(cards: &[Card], id: &str, before: i32) -> i32 {
+    let at = cards.iter().position(|c| c.id == id);
+    at.map_or(before - 1, |i| i as i32 + before)
+}
+
 pub(super) struct SettingsState {
     pub general: General,
+    /// The graphics cards of this PC. Windows takes a moment to list them.
+    pub cards: Vec<Card>,
     pub language_idx: i32,
     pub current_version: String,
     pub update_status: UpdateStatus,
@@ -76,6 +103,7 @@ impl SettingsState {
     pub(super) fn new(general: General, saved_lang: Option<&str>, current: Version) -> Self {
         Self {
             general,
+            cards: Vec::new(),
             language_idx: language_index(saved_lang),
             current_version: format_version(current),
             update_status: UpdateStatus::Idle,
@@ -187,7 +215,55 @@ impl Controller {
         win.set_sensitivity(g.sensitivity as f32);
         win.set_update_check(g.update_check);
         win.set_current_version(self.page_settings.current_version.clone().into());
+        self.sync_limits(&win);
         self.sync_update_to_window();
+    }
+
+    fn sync_limits(&self, win: &SettingsWindow) {
+        let (state, t) = (win.global::<LimitsState>(), text::strings(self.lang));
+        let SettingsState { general, cards, .. } = &self.page_settings;
+        let names = card_names(&[t.card_of_display], cards);
+        state.set_cards(choices(names.iter().map(String::as_str)));
+        state.set_card(card_index(cards, general.card.as_deref().unwrap_or(""), 1));
+        let all = limits::threads();
+        let threads = Limits::threads_of(all);
+        let names = threads.iter().map(|&n| match n {
+            0 => t.no_limit.to_string(),
+            n => {
+                let percent = (n * 100).div_ceil(all).to_string();
+                let text = t.threads.replace("{percent}", &percent);
+                text.replace("{n}", &n.to_string())
+            }
+        });
+        let names: Vec<String> = names.collect();
+        state.set_threads(choices(names.iter().map(String::as_str)));
+        let l = general.limits;
+        // The processor can have other threads than when this was chosen.
+        let near = threads.iter().position(|&n| (1..=l.threads).contains(&n));
+        let near = near.filter(|_| l.threads < all).unwrap_or(0);
+        state.set_most_threads(near as i32);
+        state.set_most_memory(index_in(&Limits::MEMORY, l.memory, 0));
+        state.set_most_share(index_in(&Limits::SHARE, l.share, 0));
+    }
+
+    fn set_card_choice(&mut self, idx: i32) {
+        let cards = &self.page_settings.cards;
+        let card = usize::try_from(idx - 1).ok().and_then(|i| cards.get(i));
+        self.page_settings.general.card = card.map(|c| c.id.clone());
+        self.save_general();
+    }
+
+    fn set_limit(
+        &mut self,
+        choices: &[u32],
+        idx: i32,
+        limit: impl FnOnce(&mut Limits) -> &mut u32,
+    ) {
+        let Some(&most) = choices.get(idx as usize) else {
+            return;
+        };
+        *limit(&mut self.page_settings.general.limits) = most;
+        self.save_general();
     }
 
     pub(super) fn sync_update_to_window(&self) {
@@ -449,7 +525,41 @@ pub(super) fn start_update_download(ctrl: &Rc<RefCell<Controller>>) {
     });
 }
 
+fn wire_limits(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
+    let state = window.global::<LimitsState>();
+    let c = ctrl.clone();
+    state.on_set_card(move |i| c.borrow_mut().set_card_choice(i));
+    let c = ctrl.clone();
+    state.on_set_threads(move |i| {
+        let threads = Limits::threads_of(limits::threads());
+        c.borrow_mut().set_limit(&threads, i, |l| &mut l.threads);
+    });
+    let c = ctrl.clone();
+    state.on_set_memory(move |i| {
+        c.borrow_mut()
+            .set_limit(&Limits::MEMORY, i, |l| &mut l.memory);
+    });
+    let c = ctrl.clone();
+    state.on_set_share(move |i| {
+        c.borrow_mut()
+            .set_limit(&Limits::SHARE, i, |l| &mut l.share)
+    });
+}
+
+/// Lists the graphics cards without letting the window wait for them.
+pub(super) fn find_cards() {
+    std::thread::spawn(|| {
+        let cards = cards::all();
+        on_ui(move |ctrl| {
+            let mut c = ctrl.borrow_mut();
+            c.page_settings.cards = cards;
+            c.sync_settings_to_window();
+        });
+    });
+}
+
 pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
+    wire_limits(window, ctrl);
     {
         let c = ctrl.clone();
         window.on_toggle_autostart(move |on| {
@@ -666,6 +776,40 @@ mod tests {
         assert_eq!(g.sensitivity, 150);
         assert!(!g.update_check);
         assert_eq!(reloads.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn a_card_and_limits_are_kept() {
+        let scratch = Scratch::new("ui_settings_limits");
+        let s = Settings::open(scratch.key()).unwrap();
+        let mut ctrl = Controller::for_test(s, test_services());
+        let card = |id: &str| Card {
+            id: id.into(),
+            name: format!("Card {id}"),
+            luid: Default::default(),
+        };
+        ctrl.page_settings.cards = vec![card("a"), card("b")];
+        ctrl.set_card_choice(2);
+        ctrl.set_limit(&Limits::threads_of(16), 2, |l| &mut l.threads);
+        ctrl.set_limit(&Limits::MEMORY, 1, |l| &mut l.memory);
+        ctrl.set_limit(&Limits::SHARE, 3, |l| &mut l.share);
+        ctrl.set_limit(&Limits::SHARE, -1, |l| &mut l.share);
+        let g = ctrl.settings.general();
+        assert_eq!(g.card.as_deref(), Some("b"));
+        let limits = (g.limits.threads, g.limits.memory, g.limits.share);
+        assert_eq!(limits, (4, 512, 30));
+        ctrl.set_card_choice(0);
+        assert_eq!(ctrl.settings.general().card, None);
+
+        let cards = &ctrl.page_settings.cards;
+        assert_eq!(card_names(&["x"], cards), ["x", "Card a", "Card b"]);
+        assert!(card_names(&["x"], &cards[..1]).is_empty());
+        assert_eq!(card_index(cards, "b", 2), 3);
+        // Neither the display's own nor one that is gone is in the list.
+        assert_eq!(
+            (card_index(cards, "", 1), card_index(cards, "c", 2)),
+            (0, 1)
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use crate::library::{self, is_remote};
+use crate::limits::{Cards, TOO_MUCH};
 use crate::look::{Adjust, Look};
 use crate::scene::files::{Ask, from_folders, plain};
 use crate::scene::native::{self, Design};
@@ -26,9 +27,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS,
-    ERROR_FILE_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, HANDLE_FLAG_INHERIT, LUID,
-    SetHandleInformation, WAIT_TIMEOUT,
+    DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, DuplicateHandle, E_OUTOFMEMORY,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, LUID, SetHandleInformation, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -38,10 +39,12 @@ use windows::Win32::Security::{
     TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, SYNCHRONIZE};
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE};
 use windows::Win32::System::Pipes::{CreatePipe, PIPE_NOWAIT, SetNamedPipeHandleState};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::SystemServices::JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT;
 use windows::Win32::System::Threading::*;
 use windows_core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -57,8 +60,8 @@ const LOCKED: &str = if cfg!(test) {
 } else {
     "--scene"
 };
-/// The most memory that it can use.
-const MOST_MEMORY: usize = 1 << 30;
+/// The most memory that it can use, in megabytes, when nobody says anything else.
+const MOST_MEMORY: u32 = 1024;
 /// How much can wait in a pipe. The locked process always reads at once.
 const PIPE_ROOM: u32 = 1 << 20;
 const LONGEST_LINE: u64 = 1 << 20;
@@ -81,8 +84,10 @@ pub struct Order {
     pub refresh: u32,
     /// Where to start, in seconds.
     pub at: f64,
-    /// The graphics card that the display hangs on.
+    /// The graphics card that draws it.
     pub card: Option<LUID>,
+    /// The most megabytes that it may take, or 0 for the usual limit.
+    pub memory: u32,
     pub lang: Lang,
 }
 
@@ -156,16 +161,22 @@ pub struct Cage {
 
 struct Inner {
     job: OwnedHandle,
+    /// Where Windows says what happens to the job.
+    port: OwnedHandle,
     process: OwnedHandle,
     to: Mutex<File>,
     /// Files outside of the wallpaper's folders that the person picked for it.
     picks: Mutex<HashSet<String>>,
     /// The wallpaper lies in Naptop's own folder.
     at_home: bool,
+    /// A person set how much memory it may have.
+    limited: bool,
     /// Nobody wants to hear from it any more.
     over: AtomicBool,
     playing: AtomicBool,
     shown: AtomicBool,
+    /// The most of the graphics card's time in per cent, or 0 for all of it.
+    share: AtomicU32,
     /// Counts what it said.
     heard: AtomicU32,
     /// How many seconds it has played.
@@ -299,12 +310,14 @@ impl Drop for Extras {
 }
 
 /// Starts this program again, locked: without any right to files, network and other programs, and
-/// with a limit for its memory. It ends when the job, the first result, is closed.
+/// with a limit for its memory. It ends when the job, the first result, is closed. The second one
+/// hears from the job, and the last one is the process.
 fn launch(
     args: &str,
+    memory: u32,
     input: OwnedHandle,
     output: OwnedHandle,
-) -> Result<(OwnedHandle, OwnedHandle)> {
+) -> Result<[OwnedHandle; 3]> {
     let exe = std::env::current_exe().map_err(|_| Error::from(ERROR_FILE_NOT_FOUND))?;
     let mut line: Vec<u16> = [b'"' as u16]
         .into_iter()
@@ -322,7 +335,7 @@ fn launch(
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
         limit.BasicLimitInformation.ActiveProcessLimit = 1;
-        limit.ProcessMemoryLimit = MOST_MEMORY;
+        limit.ProcessMemoryLimit = (if memory > 0 { memory } else { MOST_MEMORY } as usize) << 20;
         // No other programs' windows, clipboard, settings or desktops.
         let desk = JOBOBJECT_BASIC_UI_RESTRICTIONS {
             UIRestrictionsClass: JOB_OBJECT_UILIMIT(0xff),
@@ -338,6 +351,17 @@ fn launch(
             JobObjectBasicUIRestrictions,
             (&raw const desk).cast(),
             size_of_val(&desk) as u32,
+        )?;
+        let port = own(CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)?);
+        let hear = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionPort: raw(&port),
+            ..Default::default()
+        };
+        SetInformationJobObject(
+            raw(&job),
+            JobObjectAssociateCompletionPortInformation,
+            (&raw const hear).cast(),
+            size_of_val(&hear) as u32,
         )?;
 
         let (mut mine, mut less) = (HANDLE::default(), HANDLE::default());
@@ -395,7 +419,7 @@ fn launch(
             &mut made,
         )?;
         drop(own(made.hThread));
-        Ok((job, own(made.hProcess)))
+        Ok([job, port, own(made.hProcess)])
     }
 }
 
@@ -421,6 +445,28 @@ impl Inner {
     fn end(&self) {
         // SAFETY: Our own job.
         let _ = unsafe { TerminateJobObject(raw(&self.job), 1) };
+    }
+
+    /// How it ended, when it asked for more memory than it may have.
+    fn wanted_more(&self) -> Option<i32> {
+        loop {
+            let (mut what, mut key, mut about) = (0, 0, std::ptr::null_mut());
+            let port = raw(&self.port);
+            // SAFETY: Our own port, and the results are locals. 0 does not wait.
+            let next =
+                unsafe { GetQueuedCompletionStatus(port, &mut what, &mut key, &mut about, 0) };
+            match next {
+                Ok(()) if what == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT => {
+                    return Some(if self.limited {
+                        TOO_MUCH.0
+                    } else {
+                        E_OUTOFMEMORY.0
+                    });
+                }
+                Ok(()) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     fn allow(&self, files: impl IntoIterator<Item = String>) {
@@ -470,7 +516,8 @@ impl Inner {
             }
             "failed" => {
                 self.over.store(true, Relaxed);
-                return tell(News::Failed(v.as_i64().unwrap_or(-1) as i32));
+                let code = v.as_i64().unwrap_or(-1) as i32;
+                return tell(News::Failed(self.wanted_more().unwrap_or(code)));
             }
             "wants" => News::Wants(Wants {
                 sound: v[0] == true,
@@ -534,8 +581,12 @@ impl Inner {
     }
 
     /// Closes it when it hangs, and tells when it is gone. `heard` ends when all it said was read.
+    /// Also tells it how busy it keeps the graphics card, when that has a limit.
     fn watch(&self, heard: &Receiver<()>, tell: &Tell) {
         let (mut last, mut silent) = (0, 0);
+        let (mut cards, mut round) = (None, 0);
+        // SAFETY: As below.
+        let id = unsafe { GetProcessId(raw(&self.process)) };
         // SAFETY: The process is open as long as `self`.
         while unsafe { WaitForSingleObject(raw(&self.process), 1000) } == WAIT_TIMEOUT {
             // Counts its own rounds: the clock goes on while the PC sleeps.
@@ -550,10 +601,17 @@ impl Inner {
             if silent >= most {
                 self.end();
             }
+            round += 1;
+            match &cards {
+                _ if self.share.load(Relaxed) == 0 || !self.playing.load(Relaxed) => cards = None,
+                None => (cards, round) = (Cards::new(), 0),
+                Some(c) if round % 2 == 0 => self.say("busy", json!(c.busy(&[id]))),
+                Some(_) => {}
+            }
         }
         let _ = heard.recv_timeout(Duration::from_secs(1));
         if !self.over.swap(true, Relaxed) {
-            tell(News::Gone);
+            tell(self.wanted_more().map_or(News::Gone, News::Failed));
         }
     }
 }
@@ -593,7 +651,7 @@ impl Cage {
         let (from, their_output) = pipe()?;
         // SAFETY: Our end of our pipe. Writing never waits from now on.
         unsafe { SetNamedPipeHandleState(raw(&to), Some(&PIPE_NOWAIT), None, None)? };
-        let (job, process) = launch(args, their_input, their_output)?;
+        let [job, port, process] = launch(args, order.memory, their_input, their_output)?;
 
         let live = Shared::new(LIVE)?;
         live.numbers()[128].store(0.5f32.to_bits(), Relaxed);
@@ -614,13 +672,16 @@ impl Cage {
         let source = &order.source;
         let inner = Arc::new(Inner {
             job,
+            port,
             process,
             to: Mutex::new(to.into()),
             picks: Mutex::default(),
             at_home: library::is_own(&source.dir),
+            limited: order.memory > 0,
             over: AtomicBool::new(false),
             playing: AtomicBool::new(true),
             shown: AtomicBool::new(false),
+            share: AtomicU32::new(order.look.share),
             heard: AtomicU32::new(0),
             at: AtomicU64::new(order.at.to_bits()),
         });
@@ -654,6 +715,7 @@ impl Cage {
     /// Other settings for the same wallpaper with the same video behind it.
     pub fn change(&self, order: &Order) {
         self.inner.allow_order(order);
+        self.inner.share.store(order.look.share, Relaxed);
         self.inner.say("change", task(order));
     }
 
@@ -782,6 +844,7 @@ mod tests {
             refresh: 60,
             at: 0.,
             card: None,
+            memory: 0,
             lang: Lang::En,
         }
     }
@@ -1002,6 +1065,60 @@ mod tests {
 
     #[test]
     #[ignore = "starts locked processes"]
+    fn says_so_when_it_needs_more_memory_than_it_may_take() {
+        let at = folder("memory", &[(FILE, RED)]);
+        let mut order = order(&at);
+        order.memory = 40;
+        let (_cage, news) = play(LOCKED, &order);
+        until(&news, 20, |n| *n == News::Failed(TOO_MUCH.0));
+        order.memory = 512;
+        let (_cage, news) = play(LOCKED, &order);
+        until(&news, 20, |n| *n == News::Shown);
+    }
+
+    #[test]
+    #[ignore = "starts locked processes and keeps the graphics card busy"]
+    fn an_effect_stays_within_its_share_of_the_card() {
+        let design = r#"{"naptop":1,"layers":[{"name":"all","type":"shader","file":"s.hlsl"}]}"#;
+        let cards = Cards::new().unwrap();
+        let rest = |seconds| std::thread::sleep(Duration::from_secs(seconds));
+        // How busy Windows says the card is with so many turns of work for each pixel, and how many
+        // pictures come in a second.
+        let busy = |card: LUID, turns: u32, share, wait| {
+            let shader = format!(
+                "float4 color(float2 uv) {{ float x = uv.x + time; [loop] for (int i = 0; i < {turns}; i++) \
+                 x = sin(x * 1.1 + uv.y) + cos(x); return float4(frac(x), 0.3, 0.5, 1); }}"
+            );
+            let mut order = order(&folder("share", &[(FILE, design), ("s.hlsl", &shader)]));
+            (order.size, order.card) = ((1280, 720), Some(card));
+            (order.look.fps, order.look.auto, order.look.share) = (60, false, share);
+            let (cage, news) = play(LOCKED, &order);
+            until(&news, 20, |n| *n == News::Shown);
+            // SAFETY: The process is open.
+            let id = [unsafe { GetProcessId(raw(&cage.inner.process)) }];
+            let count = || cage.pictures.as_ref().unwrap().0.numbers()[0].load(Relaxed);
+            rest(wait);
+            cards.busy(&id);
+            let from = count();
+            rest(3);
+            (cards.busy(&id), (count() - from) / 3)
+        };
+        for card in crate::cards::all() {
+            // As much work as keeps this card busy for about half of the time.
+            let turns = [200., 0.].into_iter().fold(0., |turns: f64, first| {
+                let turns = turns + first;
+                turns * 50. / busy(card.luid, turns as u32, 0, 2).0
+            });
+            let free = busy(card.luid, turns as u32, 0, 2);
+            let held = busy(card.luid, turns as u32, 20, 8);
+            println!("{}: {free:?}, with a limit {held:?}", card.name);
+            assert!(free.0 > 30., "too little to do");
+            assert!((14. ..24.).contains(&held.0));
+        }
+    }
+
+    #[test]
+    #[ignore = "starts locked processes"]
     fn leaves_no_handles_behind() {
         let at = folder("handles", &[(FILE, RED)]);
         let count = || {
@@ -1133,8 +1250,16 @@ mod tests {
             {"name":"back","type":"color","color":"#FF0000"},
             {"name":"half","type":"color","color":"#0000FF","x":75,"width":50}]}"##;
         let at = folder("levels", &[(FILE, halves)]);
+        for card in crate::cards::tests::each() {
+            println!("{card:?}");
+            fills_the_display(&at, card.map(|c| c.luid));
+        }
+    }
+
+    fn fills_the_display(at: &Path, card: Option<LUID>) {
         let window = Window::new(640, 400);
-        let mut order = order(&at);
+        let mut order = order(at);
+        order.card = card;
         order.size = (640, 400);
         order.refresh = 120;
         let (tell, news) = mpsc::channel();
@@ -1153,7 +1278,7 @@ mod tests {
                 fps,
                 size,
                 smooth,
-                auto: false,
+                ..Look::default()
             };
             cage.change(&order);
             window.rest(500);

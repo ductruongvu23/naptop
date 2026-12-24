@@ -1,6 +1,71 @@
 import { AboutSlint, Button, ComboBox, Palette, ProgressIndicator, ScrollView, Slider, Switch } from "std-widgets.slint";
 import { BackButton, LinkButton, SegmentButton, SettingsCard, UpdateStatus } from "parts.slint";
 
+// What Naptop may use of the PC. Rust writes the lists that depend on it.
+export global LimitsState {
+    // That of the display comes first. Empty when there is only one.
+    in property <[string]> cards;
+    in property <[string]> threads;
+    in-out property <int> card;
+    in-out property <int> most-threads;
+    in-out property <int> most-memory;
+    in-out property <int> most-share;
+
+    callback set-card(int);
+    callback set-threads(int);
+    callback set-memory(int);
+    callback set-share(int);
+}
+
+component LimitRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> about;
+    in property <color> muted-color;
+    in property <[string]> choices;
+    in-out property <int> current;
+
+    callback chosen(int);
+
+    spacing: 12px;
+    alignment: stretch;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            color: Palette.foreground;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: root.about;
+            font-size: 12px;
+            color: root.muted-color;
+            wrap: word-wrap;
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+
+        ComboBox {
+            width: 270px;
+            model: root.choices;
+            current-index <=> root.current;
+            accessible-label: root.label;
+            accessible-description: root.about;
+            selected(_) => {
+                root.chosen(self.current-index);
+            }
+        }
+    }
+}
+
 export component SettingsPage inherits FocusScope {
     in property <bool> is-dark;
 
@@ -442,7 +507,68 @@ export component SettingsPage inherits FocusScope {
                     }
                 }
 
-                // Row 3: Sound (left) + Updates & About (right)
+                // Row 3: What it may use of the PC (full width)
+                SettingsCard {
+                    is-dark: root.is-dark;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        Text {
+                            text: @tr("PC resources");
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Palette.foreground;
+                        }
+
+                        if LimitsState.cards.length > 0: LimitRow {
+                            label: @tr("Graphics card");
+                            about: @tr("Runs all wallpapers, also videos.");
+                            muted-color: root.muted-color;
+                            choices: LimitsState.cards;
+                            current <=> LimitsState.card;
+                            chosen(i) => {
+                                LimitsState.set-card(i);
+                            }
+                        }
+
+                        LimitRow {
+                            label: @tr("CPU at most");
+                            about: @tr("For all wallpapers together.");
+                            muted-color: root.muted-color;
+                            choices: LimitsState.threads;
+                            current <=> LimitsState.most-threads;
+                            chosen(i) => {
+                                LimitsState.set-threads(i);
+                            }
+                        }
+
+                        LimitRow {
+                            label: @tr("RAM at most");
+                            about: @tr("For each effect or web wallpaper. One that needs more stops.");
+                            muted-color: root.muted-color;
+                            choices: [@tr("Automatic"), "512 MB", "1 GB", "2 GB", "4 GB"];
+                            current <=> LimitsState.most-memory;
+                            chosen(i) => {
+                                LimitsState.set-memory(i);
+                            }
+                        }
+
+                        LimitRow {
+                            label: @tr("GPU at most");
+                            about: @tr("For each effect or web wallpaper. A heavy one draws fewer pictures per second.");
+                            muted-color: root.muted-color;
+                            choices: [@tr("No limit"), "75%", "50%", "30%", "20%", "10%"];
+                            current <=> LimitsState.most-share;
+                            chosen(i) => {
+                                LimitsState.set-share(i);
+                            }
+                        }
+                    }
+                }
+
+                // Row 4: Sound (left) + Updates & About (right)
                 row3 := Rectangle {
                     private property <length> col-w: scroll.wide ? (parent.width - 12px) / 2 : parent.width;
                     private property <length> h-sound: sound-card.preferred-height;

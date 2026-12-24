@@ -18,13 +18,15 @@ pub enum Level {
 
 /// What a level means. `fps` 0 follows the display, `size` is a part of the screen in percent,
 /// `smooth` is the number of samples per pixel or 0, `auto` lowers `size` on a weak card. With two
-/// samples or more, wallpapers that ask for it also glow in colours brighter than white.
+/// samples or more, wallpapers that ask for it also glow in colours brighter than white. `share` is
+/// not part of a level: the most of the graphics card's time in percent, or 0 for all of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub fps: u32,
     pub size: u32,
     pub smooth: u32,
     pub auto: bool,
+    pub share: u32,
 }
 
 impl Default for Look {
@@ -34,6 +36,7 @@ impl Default for Look {
             size: 100,
             smooth: 0,
             auto: false,
+            share: 0,
         }
     }
 }
@@ -61,6 +64,7 @@ impl Level {
             size,
             smooth,
             auto,
+            share: 0,
         };
         match self {
             Level::Saving => fixed(24, 75, 0, false),
@@ -164,9 +168,36 @@ pub struct General {
     pub battery: Battery,
     pub level: Level,
     pub custom: Look,
+    pub limits: Limits,
+    /// The graphics card for all wallpapers, as `cards.rs` names it. None is that of each display.
+    pub card: Option<String>,
     pub sound: bool,
     pub sensitivity: u32,
     pub update_check: bool,
+}
+
+/// The most that Naptop may take of the PC. 0 is no limit, and for `memory` what Naptop finds right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Threads of the processor, for all of Naptop together.
+    pub threads: u32,
+    /// Megabytes for each wallpaper.
+    pub memory: u32,
+    /// Per cent of the graphics card's time for each wallpaper.
+    pub share: u32,
+}
+
+impl Limits {
+    pub const MEMORY: [u32; 5] = [0, 512, 1024, 2048, 4096];
+    pub const SHARE: [u32; 6] = [0, 75, 50, 30, 20, 10];
+
+    /// What a person can pick on a processor with so many threads: each is half of the one before.
+    pub fn threads_of(all: u32) -> Vec<u32> {
+        let halves = std::iter::successors(Some(all / 2), |n| Some(n / 2));
+        [0].into_iter()
+            .chain(halves.take_while(|n| *n > 0))
+            .collect()
+    }
 }
 
 impl Default for General {
@@ -176,6 +207,8 @@ impl Default for General {
             battery: Battery::default(),
             level: Level::default(),
             custom: Look::default(),
+            limits: Limits::default(),
+            card: None,
             sound: true,
             sensitivity: 100,
             update_check: true,
@@ -188,6 +221,8 @@ impl Default for General {
 pub struct Adjust {
     pub fit: Fit,
     pub level: Option<Level>,
+    /// Another graphics card than for all wallpapers. An empty one is that of the display.
+    pub card: Option<String>,
     pub back: Option<String>,
     pub net: bool,
     pub set: Map<String, Value>,
@@ -199,6 +234,7 @@ impl Adjust {
         Adjust {
             fit: Fit::from_name(v["fit"].as_str().unwrap_or_default()),
             level: v["level"].as_u64().map(|n| Level::from_number(n as u32)),
+            card: v["card"].as_str().map(Into::into),
             back: v["back"].as_str().filter(|s| !s.is_empty()).map(Into::into),
             net: v["net"].as_bool().unwrap_or(false),
             set: v["set"].as_object().cloned().unwrap_or_default(),
@@ -214,6 +250,9 @@ impl Adjust {
         if let Some(level) = self.level {
             o.insert("level".into(), json!(level.number()));
         }
+        if let Some(card) = &self.card {
+            o.insert("card".into(), json!(card));
+        }
         if let Some(back) = &self.back {
             o.insert("back".into(), json!(back));
         }
@@ -227,7 +266,16 @@ impl Adjust {
     }
 
     pub fn look(&self, general: &General) -> Look {
-        self.level.unwrap_or(general.level).look(general.custom)
+        Look {
+            share: general.limits.share,
+            ..self.level.unwrap_or(general.level).look(general.custom)
+        }
+    }
+
+    /// The card that a person picked for it, or None for that of the display.
+    pub fn card<'a>(&'a self, general: &'a General) -> Option<&'a str> {
+        let card = self.card.as_deref().or(general.card.as_deref());
+        card.filter(|c| !c.is_empty())
     }
 }
 
@@ -269,6 +317,7 @@ mod tests {
             size: 50,
             smooth: 4,
             auto: true,
+            share: 0,
         };
         let short = |l: Level| {
             let k = l.look(custom);
@@ -328,6 +377,7 @@ mod tests {
         let mut a = Adjust {
             fit: Fit::Contain,
             level: Some(Level::Max),
+            card: Some(String::new()),
             back: Some(r"D:\Video\Biển #1.mp4".into()),
             net: true,
             set: Map::new(),
@@ -336,5 +386,31 @@ mod tests {
         assert_eq!(Adjust::read(&a.text()), a);
         assert_eq!(a.look(&General::default()).smooth, 4);
         assert_eq!(Adjust::default().look(&General::default()).fps, 30);
+    }
+
+    #[test]
+    fn a_card_for_one_wallpaper_goes_before_that_for_all() {
+        let card = |one: Option<&str>, all: Option<&str>| {
+            let general = General {
+                card: all.map(Into::into),
+                ..General::default()
+            };
+            let adjust = Adjust {
+                card: one.map(Into::into),
+                ..Adjust::default()
+            };
+            adjust.card(&general).map(String::from)
+        };
+        assert_eq!(card(None, None), None);
+        assert_eq!(card(None, Some("a")).as_deref(), Some("a"));
+        assert_eq!(card(Some("b"), Some("a")).as_deref(), Some("b"));
+        assert_eq!(card(Some(""), Some("a")), None);
+    }
+
+    #[test]
+    fn a_limit_is_half_of_the_one_before() {
+        assert_eq!(Limits::threads_of(16), [0, 8, 4, 2, 1]);
+        assert_eq!(Limits::threads_of(12), [0, 6, 3, 1]);
+        assert_eq!(Limits::threads_of(1), [0]);
     }
 }

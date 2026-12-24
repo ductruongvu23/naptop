@@ -18,6 +18,7 @@ fn main() {
         "dxgi",
         "mfplat",
         "mfreadwrite",
+        "pdh",
         "uiautomationcore",
         "userenv",
         "uxtheme",

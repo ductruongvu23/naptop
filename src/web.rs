@@ -2,6 +2,8 @@
 //! Everything runs on the thread that owns the windows, and nothing here waits.
 #![allow(unsafe_code)]
 
+use crate::cards::Card;
+use crate::limits::{self, Use};
 use crate::look::Adjust;
 use crate::scene::files::{Files, clean, from_folders};
 use crate::song::{Playback, Song};
@@ -16,6 +18,7 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
@@ -41,7 +44,7 @@ use webview2_com::{
     TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
     take_pwstr,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LUID};
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, IDCompositionVisual,
 };
@@ -65,6 +68,8 @@ const RETRY_LIMIT: Duration = Duration::from_secs(3);
 const SHOWN_FALLBACK_MS: u32 = 5_000;
 const LOAD_TIMEOUT_MS: u32 = 15_000;
 const PICTURE_TIMEOUT_MS: u32 = 1_500;
+/// A page draws at least every so many-th picture, whatever its limit says.
+const MOST_TURNS: u32 = 30;
 const WALLPAPER_ORIGIN: &str = "https://wallpaper.naptop/";
 const FILES_ORIGIN: &str = "https://files.naptop/";
 const HOST_JS: &str = include_str!("web/host.js");
@@ -80,6 +85,12 @@ pub struct Order {
     pub percent: u32,
     /// A video plays behind the page, so its background must let it through.
     pub over_video: bool,
+    /// The graphics card that draws it, or None for the one that the browser takes.
+    pub card: Option<Card>,
+    /// The most megabytes that it may take, or 0 for any number.
+    pub memory: u32,
+    /// The most of the graphics card's time in per cent, or 0 for all of it.
+    pub share: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,14 +107,14 @@ pub enum News {
     Awake,
 }
 
-/// The browsers of all web wallpapers. Each rate has one of its own, because a rate is fixed when a
-/// browser starts, and one with network has one of its own too.
+/// The browsers of all web wallpapers, by their arguments. The rate, the graphics card and whether
+/// there is a network are fixed when a browser starts.
 pub struct Web {
     data: PathBuf,
     browsers: RefCell<Browsers>,
 }
 
-type Browsers = HashMap<(bool, u32), Rc<RefCell<Browser>>>;
+type Browsers = HashMap<String, Rc<RefCell<Browser>>>;
 
 /// One page. Dropping it closes it.
 pub struct Page {
@@ -140,14 +151,18 @@ impl Web {
         tell: Box<dyn Fn(News)>,
     ) -> Page {
         let (online, fps) = (order.adjust.net, order.fps.max(1));
+        let args = browser_args(fps, online, order.card.as_ref().map(|c| c.luid));
         let browser = Rc::clone(
             self.browsers
                 .borrow_mut()
-                .entry((online, fps))
+                .entry(args.clone())
                 .or_insert_with(|| {
                     let folder = self.data.join(if online { "online" } else { "offline" });
-                    let folder = folder.join(fps.to_string());
-                    Rc::new(RefCell::new(Browser::new(folder, online, fps)))
+                    let folder = folder.join(match &order.card {
+                        Some(card) => format!("{fps}-{}", card.id),
+                        None => fps.to_string(),
+                    });
+                    Rc::new(RefCell::new(Browser::new(folder, args)))
                 }),
         );
         let lively_meta = read_lively_meta(&order.source.dir);
@@ -184,32 +199,40 @@ impl Web {
 }
 
 impl Page {
-    /// The person changed something in the author's own items.
-    pub fn set(&self, adjust: &Adjust) {
-        let msg = {
+    /// The person changed something in the author's own items, or how much of the graphics card the
+    /// page may take.
+    pub fn set(&self, adjust: &Adjust, share: u32) {
+        let (msg, browser) = {
             let mut p = self.inner.borrow_mut();
             if p.dropped || p.dead {
                 return;
             }
+            p.order.share = share;
             p.order.adjust = adjust.clone();
             let next = build_props(&p.order.source, &p.order.adjust, &p.lively_meta);
             let diff = diff_props(&p.props, &next);
             p.props = next;
-            diff.and_then(|json| p.webview.clone().map(|w| (w, json)))
+            let msg = diff.and_then(|json| p.webview.clone().map(|w| (w, json)));
+            (msg, Rc::clone(&p.browser))
         };
         if let Some((webview, json)) = msg {
             post_json(&webview, &json);
         }
+        keep_in_limits(&browser);
     }
 
     pub fn play(&self) {
-        let (controller, webview) = {
+        let (controller, webview, browser) = {
             let mut p = self.inner.borrow_mut();
             if p.dropped || p.dead || !p.paused {
                 return;
             }
             p.paused = false;
-            (p.controller.clone(), p.webview.clone())
+            (
+                p.controller.clone(),
+                p.webview.clone(),
+                Rc::clone(&p.browser),
+            )
         };
         if let Some(wv) = &webview
             && let Ok(v3) = wv.cast::<ICoreWebView2_3>()
@@ -224,6 +247,7 @@ impl Page {
         if let Some(wv) = &webview {
             post_json(wv, r#"{"t":"pause","v":false}"#);
         }
+        keep_in_limits(&browser);
     }
 
     pub fn pause(&self) {
@@ -452,8 +476,16 @@ enum BrowserState {
 
 struct Browser {
     folder: PathBuf,
-    online: bool,
-    fps: u32,
+    args: String,
+    /// The process that is watched while its pages have a limit, and what it takes.
+    taken: Option<(u32, Arc<Use>)>,
+    look_timer: Option<Timer>,
+    /// How many of its pages do not sleep.
+    awake: usize,
+    /// The first look that counts. Its pages drew in another way during the ones before.
+    fresh: u32,
+    /// Its pages take so many turns of drawing for one picture, to stay within their share.
+    turns: u32,
     epoch: u64,
     state: BrowserState,
     pages: Vec<Weak<RefCell<PageInner>>>,
@@ -483,15 +515,24 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    fn new(folder: PathBuf, online: bool, fps: u32) -> Browser {
+    fn new(folder: PathBuf, args: String) -> Browser {
         Browser {
             folder,
-            online,
-            fps,
+            args,
+            taken: None,
+            look_timer: None,
+            awake: 0,
+            fresh: 0,
+            turns: 1,
             epoch: 0,
             state: BrowserState::Idle,
             pages: Vec::new(),
         }
+    }
+
+    /// Its pages take another amount from now on, so the look that has begun does not count.
+    fn look_again(&mut self) {
+        self.fresh = self.taken.as_ref().map_or(0, |(_, t)| t.looks()) + 2;
     }
 }
 
@@ -725,7 +766,7 @@ fn try_create_env(browser: &Rc<RefCell<Browser>>, epoch: u64) {
         if b.epoch != epoch {
             return;
         }
-        (b.folder.clone(), browser_args(b.fps, b.online))
+        (b.folder.clone(), b.args.clone())
     };
 
     let options = CoreWebView2EnvironmentOptions::default();
@@ -983,8 +1024,11 @@ fn on_controller_created(
         p.webview = Some(webview.clone());
         p.opening = false;
     }
+    let browser = Rc::clone(&page.borrow().browser);
+    keep_in_limits(&browser);
+    let every = browser.borrow().turns;
 
-    let script = HSTRING::from(init_script(fps, over_video, online, &props));
+    let script = HSTRING::from(init_script(fps, every, over_video, online, &props));
     let url = wallpaper_url(&file);
     let page_cb = Rc::downgrade(page);
 
@@ -1484,6 +1528,85 @@ fn fail_page(page: &Rc<RefCell<PageInner>>, page_gen: u64, code: i32) {
     cleanup.2(News::Failed(code));
 }
 
+/// Looks at what the pages of a browser take as long as they have a limit and one of them is awake,
+/// and acts on it.
+/// shortcut: slows down only what a page draws by itself, not its CSS and videos. Give it a browser
+/// with a lower rate when that is too much for somebody.
+fn keep_in_limits(browser: &Rc<RefCell<Browser>>) {
+    let pages = living_pages(&mut browser.borrow_mut());
+    let open = pages.iter().filter_map(|p| {
+        let p = p.borrow();
+        let limits = (p.order.memory, p.order.share);
+        Some((p.webview.clone()?, limits, !p.paused))
+    });
+    let open: Vec<_> = open.collect();
+    // The settings are the same for all of them, but a page from before new ones can still be there
+    // until the next one shows something.
+    let (memory, share) = open.last().map_or((0, 0), |p| p.1);
+    let mut id = 0;
+    if let Some((webview, ..)) = open.first() {
+        // SAFETY: A living page on its own thread, and the result is a local.
+        let _ = unsafe { webview.BrowserProcessId(&mut id) };
+    }
+    let awake = open.iter().filter(|p| p.2).count();
+
+    let mut b = browser.borrow_mut();
+    if (memory, share) == (0, 0) || awake == 0 {
+        (b.taken, b.look_timer) = (None, None);
+    } else {
+        if b.taken.as_ref().is_none_or(|(watched, _)| *watched != id) {
+            b.taken = Some((id, limits::watch(id)));
+            b.look_again();
+        }
+        if b.awake != awake {
+            b.awake = awake;
+            b.look_again();
+        }
+        let again = Rc::downgrade(browser);
+        b.look_timer = Timer::once(limits::LOOK.as_millis() as u32 / 2, move || {
+            if let Some(browser) = again.upgrade() {
+                keep_in_limits(&browser);
+            }
+        });
+    }
+    let taken = b.taken.as_ref().map(|(_, t)| Arc::clone(t));
+    let new = match &taken {
+        _ if share == 0 && !open.is_empty() => 1,
+        Some(t) if t.looks() >= b.fresh => turns(b.turns, t.card() / awake as f64, share),
+        _ => b.turns,
+    };
+    let other = new != b.turns;
+    if other {
+        b.turns = new;
+        b.look_again();
+    }
+    drop(b);
+
+    if other {
+        for (webview, ..) in &open {
+            post_json(webview, &json!({ "t": "every", "v": new }).to_string());
+        }
+    }
+    let used = taken.map_or(0, |t| t.memory()) / open.len().max(1) as u64;
+    if memory > 0 && used > u64::from(memory) << 20 {
+        for page in &pages {
+            let page_gen = page.borrow().page_gen;
+            fail_page(page, page_gen, limits::TOO_MUCH.0);
+        }
+    }
+}
+
+/// How many turns of drawing a page has to take for one picture, so that it uses no more than `share`
+/// per cent of the graphics card. `used` is what it took with `now` turns.
+fn turns(now: u32, used: f64, share: u32) -> u32 {
+    let fits = |room: f64| (used * f64::from(now) / (f64::from(share) * room)).ceil() as u32;
+    match fits(1.) {
+        more if more > now => more.min(MOST_TURNS),
+        // Only back when there is some room, or it would go back and forth.
+        _ => fits(0.9).clamp(1, now),
+    }
+}
+
 fn suspend_page(
     page: &Rc<RefCell<PageInner>>,
     page_gen: u64,
@@ -1851,15 +1974,16 @@ fn allowed_navigation(uri: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(WALLPAPER_ORIGIN))
 }
 
-fn browser_args(fps: u32, online: bool) -> String {
+fn browser_args(fps: u32, online: bool, card: Option<LUID>) -> String {
     let fps = fps.max(1);
-    if online {
-        format!("--disable-features=msSmartScreenProtection --fake-vsync-rate={fps}")
-    } else {
-        format!(
-            "--disable-features=msSmartScreenProtection --fake-vsync-rate={fps} --host-resolver-rules=\"MAP * ~NOTFOUND\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
-        )
+    let mut args = format!("--disable-features=msSmartScreenProtection --fake-vsync-rate={fps}");
+    if let Some(LUID { LowPart, HighPart }) = card {
+        let _ = write!(args, " --use-adapter-luid={HighPart},{LowPart}");
     }
+    if !online {
+        args += " --host-resolver-rules=\"MAP * ~NOTFOUND\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+    }
+    args
 }
 
 fn parse_range(header: &str, total: u64) -> Result<(u64, u64), ()> {
@@ -2339,9 +2463,10 @@ fn song_json(song: &Song) -> String {
     .to_string()
 }
 
-fn init_script(fps: u32, over_video: bool, online: bool, props: &PropsState) -> String {
+fn init_script(fps: u32, every: u32, over_video: bool, online: bool, props: &PropsState) -> String {
     let cfg = json!({
         "fps": fps.max(1),
+        "every": every,
         "clear": over_video,
         "online": online,
         "we": props.we,
@@ -2428,17 +2553,37 @@ mod tests {
 
     #[test]
     fn browser_arguments_reflect_fps_and_network_mode() {
-        let off = browser_args(30, false);
+        let off = browser_args(30, false, None);
         assert!(off.contains("--disable-features=msSmartScreenProtection"));
         assert!(off.contains("--fake-vsync-rate=30"));
         assert!(off.contains("--host-resolver-rules=\"MAP * ~NOTFOUND\""));
         assert!(off.contains("webrtc-ip-handling-policy=disable_non_proxied_udp"));
+        assert!(!off.contains("luid"));
 
-        let on = browser_args(60, true);
+        let card = LUID {
+            LowPart: 65_501,
+            HighPart: 0,
+        };
+        let on = browser_args(60, true, Some(card));
+        assert!(on.contains("--use-adapter-luid=0,65501"));
         assert!(on.contains("--disable-features=msSmartScreenProtection"));
         assert!(on.contains("--fake-vsync-rate=60"));
         assert!(!on.contains("--host-resolver-rules"));
         assert!(!on.contains("webrtc-ip-handling-policy"));
+    }
+
+    #[test]
+    fn a_page_draws_less_often_when_it_takes_too_much() {
+        assert_eq!(turns(1, 25., 30), 1);
+        assert_eq!(turns(1, 31., 30), 2);
+        assert_eq!(turns(1, 100., 30), 4);
+        // With half of the pictures it fits, and it stays there although all of them nearly would.
+        assert_eq!(turns(2, 15.5, 30), 2);
+        assert_eq!(turns(2, 14.5, 30), 2);
+        assert_eq!(turns(2, 13., 30), 1);
+        assert_eq!(turns(4, 5., 30), 1);
+        assert_eq!(turns(30, 100., 10), MOST_TURNS);
+        assert_eq!(turns(3, 0., 10), 1);
     }
 
     #[test]
@@ -2643,7 +2788,7 @@ mod tests {
         assert!(diff["lively"].get("mode").is_none());
         assert!(diff_props(&next, &next).is_none());
 
-        let js = init_script(30, true, false, &initial);
+        let js = init_script(30, 1, true, false, &initial);
         assert!(!js.contains("__INIT__"));
         assert!(js.contains("\"fps\":30"));
         assert!(js.contains("\"clear\":true"));
@@ -2789,9 +2934,9 @@ mod tests {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            HWND_BOTTOM, MSG, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-            TranslateMessage, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-            WS_EX_TOOLWINDOW, WS_POPUP,
+            HWND_BOTTOM, MSG, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetWindowPos, TranslateMessage, WNDCLASSW, WS_EX_NOACTIVATE,
+            WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
         };
         use windows_core::{HSTRING as H101, w as w101};
 
@@ -2810,6 +2955,15 @@ mod tests {
 
         impl TestHost {
             fn new(width: i32, height: i32) -> TestHost {
+                let host = TestHost::unseen(width, height);
+                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE;
+                // SAFETY: Our own window.
+                let _ = unsafe { SetWindowPos(host.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, flags) };
+                host
+            }
+
+            /// Pages draw in it all the same.
+            fn unseen(width: i32, height: i32) -> TestHost {
                 // SAFETY: Initializing STA COM for WebView2 on the test thread.
                 let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
                 let monitors = crate::desktop::monitors();
@@ -2819,7 +2973,7 @@ mod tests {
                     .or_else(|| monitors.first());
                 let (x, y) = target_mon.map_or((0, 0), |m| (m.rect.left, m.rect.top));
 
-                // SAFETY: Creating a non-activating tool popup at the bottom of the Z-order.
+                // SAFETY: Creating a non-activating tool popup.
                 let hwnd = unsafe {
                     let hi = GetModuleHandleW(None).unwrap();
                     let cls = w101!("NaptopWebTestPopup");
@@ -2829,7 +2983,7 @@ mod tests {
                         lpszClassName: cls,
                         ..Default::default()
                     });
-                    let h = CreateWindowExW(
+                    CreateWindowExW(
                         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                         cls,
                         w101!("NaptopWebTest"),
@@ -2843,17 +2997,7 @@ mod tests {
                         Some(hi.into()),
                         None,
                     )
-                    .unwrap();
-                    let _ = SetWindowPos(
-                        h,
-                        Some(HWND_BOTTOM),
-                        x,
-                        y,
-                        width,
-                        height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    h
+                    .unwrap()
                 };
 
                 // SAFETY: Creating a D3D11 + DirectComposition host visual tree for `hwnd`.
@@ -3115,6 +3259,9 @@ mod tests {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 },
                 host.hwnd,
                 &visual,
@@ -3150,6 +3297,156 @@ mod tests {
             drop(page);
             drop(web);
             pump_until(Duration::from_millis(300), || false);
+        }
+
+        /// What a page tells with `console.error` or because it fails, while it plays unseen, and how
+        /// busy it kept the graphics card in the last ten seconds. A limit for the memory is new, so
+        /// the same page without one goes only when this one is there.
+        fn hear(
+            name: &str,
+            html: &str,
+            limits: (Option<Card>, u32, u32),
+            seconds: u64,
+            enough: impl Fn(&[News]) -> bool,
+        ) -> (Vec<News>, f64) {
+            assert!(available());
+            let host = TestHost::unseen(1280, 720);
+            let root = it_dir(name);
+            let page_dir = root.join("page");
+            std::fs::create_dir_all(&page_dir).unwrap();
+            std::fs::write(page_dir.join("index.html"), html).unwrap();
+            let web = Web::new(root.join("data"));
+            let file = page_dir.join("index.html");
+            let start = |(card, memory, share)| {
+                let news: Rc<RefCell<Vec<News>>> = Default::default();
+                let n2 = Rc::clone(&news);
+                let page = web.open(
+                    Order {
+                        source: crate::source::open(&file, crate::text::Lang::En).unwrap(),
+                        adjust: Adjust::default(),
+                        fps: 60,
+                        size: (1280, 720),
+                        percent: 100,
+                        over_video: false,
+                        card,
+                        memory,
+                        share,
+                    },
+                    host.hwnd,
+                    &host.new_visual(),
+                    Box::new(move |ev| n2.borrow_mut().push(ev)),
+                );
+                (page, news)
+            };
+            let shown = |news: &RefCell<Vec<News>>| {
+                pump_until(Duration::from_secs(15), || {
+                    news.borrow().contains(&News::Shown)
+                })
+            };
+            let before = (limits.1 > 0).then(|| start((None, 0, 0)));
+            assert!(before.as_ref().is_none_or(|(_, news)| shown(news)));
+            let (page, news) = start(limits);
+            assert!(shown(&news), "{news:?}");
+            drop(before);
+            let mut busy = Vec::new();
+            pump_until(Duration::from_secs(seconds), || {
+                let p = page.inner.borrow();
+                let b = p.browser.borrow();
+                let now = b.taken.as_ref().map_or(0., |(_, t)| t.card());
+                if busy.last().is_none_or(|(_, last)| *last != now) {
+                    let mb = b.taken.as_ref().map_or(0, |(_, t)| t.memory() >> 20);
+                    eprintln!("{now} % with {} turns, {mb} MB", b.turns);
+                    busy.push((Instant::now(), now));
+                }
+                enough(&news.borrow())
+            });
+            let late = |at: &Instant| at.elapsed() < Duration::from_secs(10);
+            let late: Vec<f64> = busy.iter().filter(|b| late(&b.0)).map(|b| b.1).collect();
+            let busy = late.iter().sum::<f64>() / late.len().max(1) as f64;
+            drop(page);
+            drop(web);
+            pump_until(Duration::from_millis(300), || false);
+            (news.take(), busy)
+        }
+
+        #[test]
+        #[ignore = "starts browsers"]
+        fn a_page_draws_on_the_card_that_was_picked() {
+            let html = r#"<!doctype html><canvas></canvas><script>
+const gl = document.querySelector('canvas').getContext('webgl');
+const about = gl.getExtension('WEBGL_debug_renderer_info');
+console.error(gl.getParameter(about.UNMASKED_RENDERER_WEBGL));
+</script>"#;
+            for card in crate::cards::all() {
+                let name = format!("card-{}", card.id);
+                let told = |all: &[News]| all.iter().any(|n| matches!(n, News::Trouble(_)));
+                let (news, _) = hear(&name, html, (Some(card.clone()), 0, 0), 20, told);
+                eprintln!("{}: {news:?}", card.name);
+                let right = |n: &News| matches!(n, News::Trouble(t) if t.contains(&card.name));
+                assert!(news.iter().any(right), "not on {}", card.name);
+            }
+        }
+
+        #[test]
+        #[ignore = "starts a browser and takes a lot of memory for a moment"]
+        fn a_page_that_takes_too_much_memory_ends() {
+            let html = r#"<!doctype html><script>
+const all = [];
+setInterval(() => { if (all.length < 40) all.push(new Uint8Array(4e7).fill(1)); }, 100);
+</script>"#;
+            let failed = |all: &[News]| all.iter().any(|n| matches!(n, News::Failed(_)));
+            let (news, _) = hear("memory", html, (None, 1024, 0), 30, failed);
+            assert!(news.contains(&News::Failed(limits::TOO_MUCH.0)), "{news:?}");
+        }
+
+        #[test]
+        #[ignore = "starts a browser and keeps the graphics card busy"]
+        fn a_page_stays_within_its_share_of_the_card() {
+            // As much work for each picture as the card does in about 10 ms.
+            let html = r#"<!doctype html><canvas width="640" height="360"></canvas><script>
+const gl = document.querySelector('canvas').getContext('webgl2');
+const make = (kind, text) => { const s = gl.createShader(kind); gl.shaderSource(s, '#version 300 es\nprecision highp float;' + text); gl.compileShader(s); return s; };
+const p = gl.createProgram();
+gl.attachShader(p, make(gl.VERTEX_SHADER, 'in vec2 a; void main() { gl_Position = vec4(a, 0., 1.); }'));
+gl.attachShader(p, make(gl.FRAGMENT_SHADER, `uniform float t; uniform int n; out vec4 c; void main() {
+  float x = gl_FragCoord.x * .001 + t; for (int i = 0; i < n; i++) x = sin(x * 1.1 + gl_FragCoord.y) + cos(x);
+  c = vec4(fract(x), .3, .5, 1.); }`));
+gl.linkProgram(p); gl.useProgram(p);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const [t, turns] = ['t', 'n'].map((u) => gl.getUniformLocation(p, u));
+let n = 200;
+const paint = (now) => { gl.uniform1f(t, now / 1e3); gl.uniform1i(turns, n); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+for (let i = 0; i < 40; i++) {
+  const from = performance.now();
+  paint(i); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  n = Math.ceil(n * Math.min(2, Math.sqrt(10 / Math.max(.1, performance.now() - from))));
+}
+let count = 0;
+const draw = (now) => { count++; paint(now); requestAnimationFrame(draw); };
+requestAnimationFrame(draw);
+const rate = (from, to, name) => { let had; setTimeout(() => had = count, from); setTimeout(() => console.error(name + ' ' + (count - had) * 1000 / (to - from)), to); };
+rate(200, 1200, 'before'); rate(15000, 25000, 'after');
+</script>"#;
+            let told = |all: &[News]| {
+                let told = all.iter().filter(|n| matches!(n, News::Trouble(_)));
+                told.count() == 2
+            };
+            for card in crate::cards::all() {
+                let name = format!("share-{}", card.id);
+                let (news, busy) = hear(&name, html, (Some(card.clone()), 0, 20), 35, told);
+                eprintln!("{}: {news:?}, {busy} %", card.name);
+                let rate = |name: &str| {
+                    let mut all = news.iter().filter_map(|n| match n {
+                        News::Trouble(t) => t.split_once(name)?.1.trim().parse::<f64>().ok(),
+                        _ => None,
+                    });
+                    all.next().unwrap()
+                };
+                assert!(rate("after") < rate("before") * 0.6);
+                assert!((5. ..25.).contains(&busy));
+            }
         }
 
         #[test]
@@ -3245,6 +3542,9 @@ window.wallpaperRegisterMediaThumbnailListener(t => { if (t.primaryColor.startsW
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 },
                 host.hwnd,
                 &visual,
@@ -3264,7 +3564,7 @@ window.wallpaperRegisterMediaThumbnailListener(t => { if (t.primaryColor.startsW
             );
 
             adj.set.insert("sl".into(), json!(9));
-            page.set(&adj);
+            page.set(&adj, 0);
             page.pause();
             pump_until(Duration::from_millis(150), || false);
             page.play();
@@ -3325,6 +3625,9 @@ function livelyAudioListener(a) {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 },
                 host.hwnd,
                 &visual2,
@@ -3335,7 +3638,7 @@ function livelyAudioListener(a) {
             }));
             let mut lv_adj = Adjust::default();
             lv_adj.set.insert("mode".into(), json!(1));
-            lv_page.set(&lv_adj);
+            lv_page.set(&lv_adj, 0);
             assert!(
                 pump_until(Duration::from_secs(5), || {
                     lv_news
@@ -3398,6 +3701,9 @@ function livelyAudioListener(a) {
                         size: (320, 200),
                         percent: 100,
                         over_video: false,
+                        card: None,
+                        memory: 0,
+                        share: 0,
                     },
                     host.hwnd,
                     &visual,
@@ -3443,7 +3749,7 @@ function livelyAudioListener(a) {
                 page.sound(&[1.; 128]);
                 let mut adjust = Adjust::default();
                 adjust.set.insert("back".into(), json!("#204060"));
-                page.set(&adjust);
+                page.set(&adjust, 0);
                 let loud = look();
                 assert!(loud.0 > song.0, "{} {}", loud.0, song.0);
                 assert_eq!(loud.1, [0x20, 0x40, 0x60]);
@@ -3514,6 +3820,9 @@ setTimeout(() => {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 },
                 host.hwnd,
                 &visual,
@@ -3648,6 +3957,9 @@ if (!rtcGone) {{
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 },
                 host.hwnd,
                 &visual,
@@ -3693,6 +4005,9 @@ if (!rtcGone) {{
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 },
                 host.hwnd,
                 &visual2,
@@ -3748,6 +4063,9 @@ setTimeout(() => {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 },
                 host.hwnd,
                 &visual,
@@ -3839,6 +4157,9 @@ setTimeout(() => {
                 size: (320, 200),
                 percent: 100,
                 over_video: false,
+                card: None,
+                memory: 0,
+                share: 0,
             };
             let page = web.open(
                 order,
@@ -3889,6 +4210,9 @@ setTimeout(() => {
                     size: (320, 200),
                     percent: 100,
                     over_video: false,
+                    card: None,
+                    memory: 0,
+                    share: 0,
                 };
                 let tell = Box::new(move |n| tell.borrow_mut().push(n));
                 (web.open(order, host.hwnd, &host.new_visual(), tell), heard)

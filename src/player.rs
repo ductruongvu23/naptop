@@ -2,9 +2,10 @@
 #![allow(unsafe_code)]
 
 use crate::cage::{self, Cage, Canvas};
+use crate::cards::{self, Card};
 use crate::desktop::Monitor;
 use crate::live::{EV_LIVE, EV_SONG, Inbox, Listener, Live, Way};
-use crate::look::{Adjust, Fit, Look};
+use crate::look::{Adjust, General, Look};
 use crate::scene::Wants;
 use crate::source::{Kind, Source};
 use crate::still::Still;
@@ -46,7 +47,25 @@ pub struct Show {
     pub source: Source,
     pub adjust: Adjust,
     pub look: Look,
+    /// The graphics card that the person picked, as `cards.rs` names it, or None for that of the
+    /// display.
+    pub card: Option<String>,
+    /// The most megabytes that it may take, or 0 for what Naptop finds right.
+    pub memory: u32,
     pub lang: Lang,
+}
+
+impl Show {
+    pub fn new(source: Source, adjust: Adjust, general: &General, lang: Lang) -> Show {
+        Show {
+            source,
+            look: adjust.look(general),
+            card: adjust.card(general).map(Into::into),
+            memory: general.limits.memory,
+            adjust,
+            lang,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +79,9 @@ pub enum Step {
 pub fn step(old: &Show, new: &Show) -> Step {
     let (a, b) = (&old.adjust, &new.adjust);
     let (from, to) = (&old.source, &new.source);
-    let other = (&from.path, from.kind, from.maker) != (&to.path, to.kind, to.maker);
+    let other = (&from.path, from.kind, from.maker) != (&to.path, to.kind, to.maker)
+        || old.card != new.card
+        || (to.kind != Kind::Video && old.memory != new.memory);
     let (reopen, change) = match to.kind {
         Kind::Video => (a.fit != b.fit, false),
         Kind::Scene => (
@@ -71,7 +92,7 @@ pub fn step(old: &Show, new: &Show) -> Step {
             (&a.back, a.net, old.look.fps, old.look.size)
                 != (&b.back, b.net, new.look.fps, new.look.size)
                 || (b.back.is_some() && a.fit != b.fit),
-            a.set != b.set,
+            a.set != b.set || old.look.share != new.look.share,
         ),
     };
     match (other || reopen, change) {
@@ -194,6 +215,8 @@ pub struct Player {
     /// `act` ends as soon as its picture can stay without it.
     resting: bool,
     last_position: f64,
+    /// The one that the person picked for what is open, if it is in this PC.
+    card: Option<Card>,
     /// A video that could not be played behind a page.
     bad_back: Option<String>,
 }
@@ -487,6 +510,7 @@ impl Player {
             paused: false,
             resting: false,
             last_position: 0.0,
+            card: None,
             bad_back: None,
         })
     }
@@ -536,6 +560,7 @@ impl Player {
     /// Plays from this second on. What is on the screen stays until the first picture is there.
     pub fn open(&mut self, show: &Show, at: f64) -> Result<()> {
         self.retire();
+        self.card = show.card.as_deref().and_then(cards::find);
         (self.paused, self.resting) = (false, false);
         self.last_position = at.max(0.0);
         let at = self.last_position;
@@ -546,7 +571,7 @@ impl Player {
         let what = match show.source.kind {
             Kind::Video => {
                 let file = show.source.main_file().to_string_lossy().into_owned();
-                What::Video(self.worker(token, file, show.adjust.fit, at)?)
+                What::Video(self.worker(token, file, show, at)?)
             }
             Kind::Scene => {
                 // SAFETY: The new handle gets its owner at once, and `visual` is ours.
@@ -583,9 +608,14 @@ impl Player {
         unsafe { self.dcomp.CreateVisual() }
     }
 
-    fn worker(&self, token: usize, file: String, fit: Fit, at: f64) -> Result<Worker> {
-        let (handle, size) = (self.monitor.handle, self.monitor.rect.size());
-        Worker::spawn(token, self.notify, handle, size, file, fit, at)
+    /// The card that draws: the one that the person picked, if it is there, or that of the display.
+    fn drawer(&self) -> Option<LUID> {
+        self.card.as_ref().map(|c| c.luid).or(self.monitor.card)
+    }
+
+    fn worker(&self, token: usize, file: String, show: &Show, at: f64) -> Result<Worker> {
+        let (card, size, fit) = (self.drawer(), self.monitor.rect.size(), show.adjust.fit);
+        Worker::spawn(token, self.notify, card, size, file, fit, at)
     }
 
     /// The video that the person put behind a wallpaper, if it is still there.
@@ -606,7 +636,8 @@ impl Player {
             size: self.monitor.rect.size(),
             refresh: self.monitor.refresh,
             at,
-            card: self.monitor.card,
+            card: self.drawer(),
+            memory: show.memory,
             lang: show.lang,
         }
     }
@@ -622,7 +653,7 @@ impl Player {
         let back = match self.back(show) {
             Some(file) => Some(Back {
                 visual: self.visual()?,
-                worker: Some(self.worker(next_token(), file.clone(), show.adjust.fit, at)?),
+                worker: Some(self.worker(next_token(), file.clone(), show, at)?),
                 file,
                 shown: false,
                 at,
@@ -645,6 +676,9 @@ impl Player {
             size: self.monitor.rect.size(),
             percent: show.look.size,
             over_video: back.is_some(),
+            card: self.card.clone(),
+            memory: show.memory,
+            share: show.look.share,
         };
         let (to, notify) = (Arc::clone(notes), self.notify.0 as usize);
         let tell = Box::new(move |news| leave(&to, notify, token, Note::Web(news)));
@@ -695,7 +729,7 @@ impl Player {
                             self.wake_up();
                         }
                         if let Some(What::Web(sheet)) = self.act.as_ref().map(|a| &a.what) {
-                            sheet.page.set(&show.adjust);
+                            sheet.page.set(&show.adjust, show.look.share);
                         }
                     }
                     _ => {}
@@ -962,10 +996,7 @@ impl Player {
         sheet.page.play();
         let again = sheet.back.as_ref().filter(|b| b.worker.is_none());
         // Without a new thread the wallpaper goes on without its video.
-        let worker = again.map(|b| {
-            self.worker(next_token(), b.file.clone(), show.adjust.fit, b.at)
-                .ok()
-        });
+        let worker = again.map(|b| self.worker(next_token(), b.file.clone(), show, b.at).ok());
         if let Some((_, sheet)) = self.sheet_mut() {
             sheet.state = State::WakingUp;
             if let (Some(b), Some(worker)) = (&mut sheet.back, worker) {
@@ -1176,6 +1207,7 @@ impl Sheet {
 mod tests {
     use super::*;
     use crate::coverage::Rect;
+    use crate::look::Fit;
     use crate::look::Level;
     use crate::source;
     use crate::video::LIVE_WORKERS;
@@ -1190,12 +1222,8 @@ mod tests {
     }
 
     fn show(file: &Path) -> Show {
-        Show {
-            source: source::open(file, Lang::En).unwrap(),
-            adjust: Adjust::default(),
-            look: Level::Balanced.look(Look::default()),
-            lang: Lang::En,
-        }
+        let source = source::open(file, Lang::En).unwrap();
+        Show::new(source, Adjust::default(), &General::default(), Lang::En)
     }
 
     fn helpers(notify: HWND) -> Rc<Helpers> {
@@ -1232,24 +1260,42 @@ mod tests {
         let net = |s: &mut Show| s.adjust.net = true;
         let lang = |s: &mut Show| s.lang = Lang::Vi;
         let name = |s: &mut Show| s.source.path = "D:\\other.mp4".into();
-        let hows: [&dyn Fn(&mut Show); 8] = [&|_| {}, &set, &fit, &look, &back, &net, &lang, &name];
+        let card = |s: &mut Show| s.card = Some("10de-2d98".into());
+        let memory = |s: &mut Show| s.memory = 512;
+        let share = |s: &mut Show| s.look.share = 30;
+        let hows: [&dyn Fn(&mut Show); 11] = [
+            &|_| {},
+            &set,
+            &fit,
+            &look,
+            &back,
+            &net,
+            &lang,
+            &name,
+            &card,
+            &memory,
+            &share,
+        ];
         let steps = |from: &Show| hows.map(|how| changed(from, how));
 
         use Step::{Change, Nothing, Reopen};
         let video = steps(&made("step", "sea.mp4", ""));
         let same = [
-            Nothing, Nothing, Reopen, Nothing, Nothing, Nothing, Nothing, Reopen,
+            Nothing, Nothing, Reopen, Nothing, Nothing, Nothing, Nothing, Reopen, Reopen, Nothing,
+            Nothing,
         ];
         assert_eq!(video, same);
         let mut page = made("step", "index.html", "");
         page.source.kind = Kind::Scene;
         let scene = [
-            Nothing, Change, Change, Change, Reopen, Nothing, Reopen, Reopen,
+            Nothing, Change, Change, Change, Reopen, Nothing, Reopen, Reopen, Reopen, Reopen,
+            Change,
         ];
         assert_eq!(steps(&page), scene);
         page.source.kind = Kind::Web;
         let web = [
-            Nothing, Change, Nothing, Reopen, Reopen, Reopen, Nothing, Reopen,
+            Nothing, Change, Nothing, Reopen, Reopen, Reopen, Nothing, Reopen, Reopen, Reopen,
+            Change,
         ];
         assert_eq!(steps(&page), web);
         // The video behind a page has to cover the display in another way.
@@ -1349,6 +1395,8 @@ mod tests {
 
     /// Its colour stands in for the picture Windows draws there. Blue, green and red.
     const PICTURE: [u8; 3] = [20, 60, 120];
+    const RED: [u8; 3] = [60, 60, 200];
+    const GREEN: [u8; 3] = [60, 200, 60];
 
     fn share(px: &[[u8; 4]], color: [u8; 3]) -> f64 {
         let is = |p: &&[u8; 4]| (0..3).all(|c| p[c].abs_diff(color[c]) < 8);
@@ -1480,8 +1528,6 @@ mod tests {
     #[test]
     #[ignore = "needs a desktop"]
     fn all_kinds_play_rest_and_follow_each_other_without_a_flash() {
-        const RED: [u8; 3] = [60, 60, 200];
-        const GREEN: [u8; 3] = [60, 200, 60];
         let layers = |color| {
             let layer = json!({ "name": "a", "type": "color", "color": color });
             json!({ "naptop": 1, "title": "t", "layers": [layer] }).to_string()
@@ -1493,10 +1539,22 @@ mod tests {
             "<body style='margin:0'><div style='width:50vw;height:100vh;background:#3CC83C'>";
         let mut over = made("over", "index.html", half);
         over.adjust.back = Some(sample().to_string_lossy().into());
-        let (video, sleeps) = (show(&sample()), |p: &Player, _: Option<&Signal>| {
+        let bad = made("bad", "video.mp4", "no video");
+        let video = show(&sample());
+        for card in cards::tests::each() {
+            let mut all = [&scene, &page, &over, &video].map(Clone::clone);
+            for show in &mut all {
+                show.card = card.as_ref().map(|c| c.id.clone());
+            }
+            plays_rests_and_follows(all, &bad);
+        }
+    }
+
+    fn plays_rests_and_follows([scene, page, mut over, video]: [Show; 4], bad: &Show) {
+        let sleeps = |p: &Player, _: Option<&Signal>| {
             let sheet = p.act.as_ref().map(|a| &a.what);
             matches!(sheet, Some(What::Web(s)) if s.state == State::Asleep)
-        });
+        };
         let awake = |p: &Player, _: Option<&Signal>| {
             let sheet = p.act.as_ref().map(|a| &a.what);
             matches!(sheet, Some(What::Web(s)) if s.state == State::Awake)
@@ -1557,7 +1615,6 @@ mod tests {
         assert!((0.48..0.52).contains(&green), "{green}");
 
         // A video that cannot be played counts as none.
-        let bad = made("bad", "video.mp4", "no video");
         over.adjust.back = Some(bad.source.path.to_string_lossy().into());
         desk.watched = false;
         desk.open("page without its video", &over);

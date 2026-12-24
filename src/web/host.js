@@ -8,6 +8,16 @@
     }
   }
 
+  // It takes so many turns of drawing for one picture, when the page may use less of the graphics card.
+  // Frames inside the page draw too, and they hear it only from the page around them.
+  let turns = cfg.every;
+  const slowDown = (n) => { turns = n; for (let i = 0; i < frames.length; i++) frames[i].postMessage({ naptop: n }, '*'); };
+  if (window !== window.top) addEventListener('message', (e) => {
+    if (e.source !== parent || !(e.data?.naptop >= 1)) return;
+    e.stopImmediatePropagation();
+    slowDown(e.data.naptop);
+  });
+
   const nativeRaf = window.requestAnimationFrame.bind(window);
   const nativeTimer = window.setTimeout.bind(window);
   // Two turns of drawing say that the page is ready. Only this says that a picture of it has left the
@@ -21,7 +31,7 @@
     let last = 0, next = 1, on = false, wait = new Map();
     const turn = (now) => {
       on = false;
-      if (now - last < every - 2) { on = true; return nativeRaf(turn); }
+      if (now - last < every * turns - 2) { on = true; return nativeRaf(turn); }
       last = now;
       const batch = wait;
       wait = new Map();
@@ -218,6 +228,8 @@
           if (loaded) { for (const [k, v] of Object.entries(m.lively)) ask(window, 'livelyPropertyListener', k, v); }
           else Object.assign(cfg.lively, m.lively);
         }
+      } else if (m.t === 'every') {
+        slowDown(m.v);
       } else if (m.t === 'pause') {
         paused = !!m.v;
         // The picture of the page's sleep lies above it. A little longer does no harm.

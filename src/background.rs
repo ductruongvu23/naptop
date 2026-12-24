@@ -3,6 +3,7 @@
 use crate::coverage::{self, Rect};
 use crate::desktop::{self, Monitor, TopWindow};
 use crate::library;
+use crate::limits;
 use crate::live::Live;
 use crate::look::{Battery, General};
 use crate::player::{Helpers, Player, Show, Signal, Step, WM_PLAYER, WM_WALLPAPER_DESTROYED, step};
@@ -473,10 +474,24 @@ impl App {
     }
 
     fn start(&mut self) {
+        if self.general.limits.threads > 0 {
+            self.keep_to_threads();
+        }
         self.add_tray_icon();
         self.start_reattach(false);
         // SAFETY: A timer of our own window.
         unsafe { SetTimer(Some(self.hwnd), TIMER_UPDATE, FIRST_UPDATE_CHECK_MS, None) };
+    }
+
+    fn keep_to_threads(&self) {
+        let mut window = 0;
+        // SAFETY: Looks for the window of this app, and the result is a local.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(SETTINGS_CLASS, None) {
+                GetWindowThreadProcessId(hwnd, Some(&mut window));
+            }
+        }
+        limits::keep_to(self.general.limits.threads, Some(window));
     }
 
     fn check_update(&self) {
@@ -715,12 +730,7 @@ impl App {
 
         let settings = Settings::open(windows_registry::CURRENT_USER);
         let adjust = settings.map(|s| s.adjust(path)).unwrap_or_default();
-        let show = Show {
-            source: source?,
-            look: adjust.look(&self.general),
-            adjust,
-            lang: self.lang,
-        };
+        let show = Show::new(source?, adjust, &self.general, self.lang);
         let player = match &mut slot.player {
             Some(player) => player,
             none => none.insert(Player::new(layer, &slot.monitor, self.hwnd, &self.helpers)?),
@@ -737,12 +747,7 @@ impl App {
             return;
         };
         let adjust = settings.adjust(path);
-        let new = Show {
-            source: old.source.clone(),
-            look: adjust.look(&self.general),
-            adjust,
-            lang: self.lang,
-        };
+        let new = Show::new(old.source.clone(), adjust, &self.general, self.lang);
         if step(old, &new) == Step::Nothing {
             return;
         }
@@ -864,7 +869,11 @@ impl App {
         };
         let (region, ui_lang) = desktop::locale();
         self.lang = text::detect(settings.language().as_deref(), &region, ui_lang);
+        let threads = self.general.limits.threads;
         self.general = settings.general();
+        if self.general.limits.threads != threads {
+            self.keep_to_threads();
+        }
         let (sound, sensitivity) = (self.general.sound, self.general.sensitivity);
         self.helpers.live.set_sound(sound, sensitivity);
 

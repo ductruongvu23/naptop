@@ -1,9 +1,9 @@
 //! The panel that changes the wallpaper that is playing.
 
 use super::library::{Known, thumb_to_image};
+use super::settings::{card_index, card_names, open_external};
 use super::{
     AdjustState, Controller, OptionKind, OptionRow, Page, SettingsWindow, create, on_ui, same_path,
-    settings::open_external,
 };
 use crate::dialogs;
 use crate::look::{Adjust, Fit, Level};
@@ -276,6 +276,11 @@ impl Controller {
         let fit = Fit::ALL.iter().position(|&f| f == p.adjust.fit);
         state.set_fit(fit.unwrap_or(0) as i32);
         state.set_level(p.adjust.level.map_or(0, |l| l.number() as i32 + 1));
+        let (cards, t) = (&self.page_settings.cards, text::strings(self.lang));
+        let names = card_names(&[t.as_usual, t.card_of_display], cards);
+        state.set_cards(choices(names.iter().map(String::as_str)));
+        let card = p.adjust.card.as_deref();
+        state.set_card(card.map_or(0, |id| card_index(cards, id, 2)));
         state.set_net(p.adjust.net);
         let back = p.adjust.back.as_deref();
         state.set_back_name(back.map(file_name).unwrap_or_default().into());
@@ -605,6 +610,15 @@ pub(super) fn wire(window: &SettingsWindow, ctrl: &Rc<RefCell<Controller>>) {
         // The first choice follows the settings of the app.
         state.on_set_level(move |i| {
             change(&|p| p.adjust.level = Level::ALL.get(at(i - 1)).copied());
+        });
+    }
+    {
+        let (change, c) = (change.clone(), ctrl.clone());
+        state.on_set_card(move |i| {
+            let cards = &c.borrow().page_settings.cards;
+            let one = usize::try_from(i - 2).ok().and_then(|i| cards.get(i));
+            let card = (i > 0).then(|| one.map(|c| c.id.clone()).unwrap_or_default());
+            change(&|p| p.adjust.card = card.clone());
         });
     }
     {
