@@ -276,7 +276,9 @@ impl Controller {
         state.set_is_web(p.source.kind == Kind::Web);
         state.set_has_layers(p.source.maker == Maker::Naptop);
         state.set_on_top(p.adjust.top.is_some());
-        state.set_has_code(files::is_own(&p.source.dir) && p.source.kind != Kind::Video);
+        let own = files::is_own(&p.source.dir) && p.source.kind != Kind::Video;
+        // What is inside of a package cannot be edited.
+        state.set_has_code(own && p.source.main_file().is_file());
         state.set_rows(ModelRc::from(p.rows.model.clone()));
         let fit = Fit::ALL.iter().position(|&f| f == p.adjust.fit);
         state.set_fit(fit.unwrap_or(0) as i32);

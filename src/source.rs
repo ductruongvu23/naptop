@@ -1,5 +1,6 @@
 //! What kind of wallpaper a file or folder is, and what its author lets people change.
 
+use crate::dialogs::is_one_of;
 use crate::scene::files::{Files, clean, from_folders, plain};
 use crate::text::Lang;
 use serde_json::{Map, Value};
@@ -357,6 +358,15 @@ fn pkg_for(main_file: &str) -> String {
         .with_extension("pkg")
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+/// The `project.json` of a package of Wallpaper Engine, when it still lies next to it.
+pub fn project_of(package: &Path) -> Option<PathBuf> {
+    let project = package.with_file_name("project.json");
+    let main = package.with_extension("json");
+    let theirs = is_one_of(package, "*.pkg")
+        && manifest_names_file(&project, "file", main.file_name()?.to_str()?);
+    theirs.then_some(project)
 }
 
 fn open_engine(
@@ -1715,6 +1725,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(open_err(&unk, Lang::En, true), Problem::Unsupported);
+    }
+
+    #[test]
+    fn a_package_alone_or_next_to_its_project() {
+        use crate::library::{Trouble, unpack};
+        let dir = folder("packages");
+        let wallpapers = dir.join("Wallpapers");
+        let scene = br#"{"general":{"orthogonalprojection":{"width":1920,"height":1080}}}"#;
+        let whole = dir.join("mưa #1 100%");
+        fs::create_dir_all(&whole).unwrap();
+        let packed = |name: &str, main: &str| {
+            fs::write(whole.join(name), pkg(&[(main, scene), ("a/b.tex", b"x")])).unwrap();
+            whole.join(name)
+        };
+
+        let own = packed("Scene.PKG", "scene.json");
+        assert_eq!(project_of(&own), None);
+        let project = whole.join("project.json");
+        fs::write(&project, r#"{"type":"scene","file":"scene.json"}"#).unwrap();
+        assert_eq!(project_of(&own), Some(project));
+        for other in ["rain.pkg", "scene.zip", "scene.json"] {
+            assert_eq!(project_of(&whole.join(other)), None, "{other}");
+        }
+
+        for (name, main, title) in [
+            ("scene.pkg", "scene.json", "mưa #1 100%"),
+            ("gifscene.pkg", "gifscene.json", "mưa #1 100% 2"),
+            ("biển đêm.pkg", "gifscene.json", "biển đêm"),
+        ] {
+            let made = unpack(&packed(name, main), &wallpapers).unwrap();
+            let s = open_ok(&made, Lang::Vi);
+            assert_eq!((s.kind, s.maker), (Kind::Scene, Maker::Engine));
+            assert_eq!((s.title.as_str(), s.file.as_str()), (title, main));
+            assert!(s.preview.is_none() && !s.main_file().exists());
+            fs::write(made.join("preview.jpg"), b"p").unwrap();
+            assert!(open_ok(&made, Lang::Vi).preview.is_some());
+        }
+
+        let other = packed("other.pkg", "models/scene.json");
+        assert_eq!(unpack(&other, &wallpapers), Err(Trouble::Empty));
+        let half = fs::read(packed("other.pkg", "scene.json")).unwrap();
+        let half = &half[..half.len() - 1];
+        for broken in [half, b"xar!\0\x1c\0\x01 for another system"] {
+            fs::write(&other, broken).unwrap();
+            assert!(matches!(unpack(&other, &wallpapers), Err(Trouble::Tool(_))));
+        }
+        assert_eq!(fs::read_dir(&wallpapers).unwrap().count(), 3);
     }
 
     #[test]

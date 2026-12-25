@@ -310,7 +310,7 @@ pub fn in_code(trouble: &str, lang: Lang) -> String {
     }
 }
 
-/// Why nothing was taken out of a .zip or .naptop, or found in a folder.
+/// Why nothing was taken out of a .zip, .naptop or .pkg, or found in a folder.
 pub fn package(trouble: &Trouble, lang: Lang) -> &'static str {
     let (vi, en) = match trouble {
         Trouble::Unsafe(_) => (
@@ -326,8 +326,8 @@ pub fn package(trouble: &Trouble, lang: Lang) -> &'static str {
             "There is no wallpaper inside.",
         ),
         Trouble::Tool(_) => (
-            "Không giải nén được file này.",
-            "Couldn't unpack this file.",
+            "Không mở được file này. Có thể file bị hỏng hoặc tải chưa xong.",
+            "Couldn't open this file. It may be damaged or not fully downloaded.",
         ),
     };
     match lang {

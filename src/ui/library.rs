@@ -18,8 +18,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
-/// Files that are unpacked into Naptop's own folder. Everything else plays from where it is.
-const PACKAGES: &str = "*.zip;*.naptop";
+/// Files that are unpacked into Naptop's own folder. Everything else plays from where it is, also a
+/// .pkg next to its `project.json`.
+const PACKAGES: &str = "*.zip;*.naptop;*.pkg";
 /// What stands for a whole folder.
 const MANIFESTS: &str = "*.html;*.json";
 
@@ -729,7 +730,7 @@ pub(super) fn load_pictures(ctrl: &Rc<RefCell<Controller>>) {
 /// directly in it.
 fn wallpapers_in(path: &Path) -> Vec<PathBuf> {
     if !path.is_dir() || source::is_wallpaper(path) {
-        return vec![path.to_path_buf()];
+        return vec![source::project_of(path).unwrap_or_else(|| path.to_path_buf())];
     }
     let usable = |p: &PathBuf| {
         let ends = |endings| dialogs::is_one_of(p, endings);
@@ -761,7 +762,9 @@ fn try_one(
     }
     let nowhere = || Why::Package(Trouble::Tool(String::new()));
     let folder = library::unpack(path, wallpapers.ok_or_else(nowhere)?).map_err(Why::Package)?;
-    open(&folder).map_err(|problem| {
+    // Trying it out leaves a picture for the library in its folder, when it came without one.
+    let again = open(&folder).and_then(|_| source::open(&folder, lang));
+    again.map_err(|problem| {
         let _ = std::fs::remove_dir_all(&folder); // `unpack` made it just now.
         match problem {
             Problem::Missing => Why::Package(Trouble::Empty),
@@ -1146,6 +1149,7 @@ mod tests {
             "biển.MP4",
             "trang.html",
             "gói.naptop",
+            "mưa.pkg",
             "ghi chú.txt",
             "a.json",
         ] {
@@ -1159,11 +1163,20 @@ mod tests {
         };
         assert_eq!(
             names(&dir),
-            ["Nền #1 100% đẹp", "biển.MP4", "gói.naptop", "trang.html"]
+            [
+                "Nền #1 100% đẹp",
+                "biển.MP4",
+                "gói.naptop",
+                "mưa.pkg",
+                "trang.html"
+            ]
         );
         assert_eq!(names(&dir.join("Nền #1 100% đẹp")), ["Nền #1 100% đẹp"]);
         assert_eq!(names(&dir.join("ghi chú.txt")), ["ghi chú.txt"]);
         assert!(names(&dir.join("ảnh")).is_empty());
+        // A package that still lies next to its project stands for the whole wallpaper.
+        std::fs::write(dir.join("project.json"), r#"{"file":"mưa.json"}"#).unwrap();
+        assert_eq!(names(&dir.join("mưa.pkg")), ["project.json"]);
     }
 
     #[test]

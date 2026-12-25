@@ -25,6 +25,8 @@ pub struct Files {
 struct Package {
     file: RefCell<File>,
     parts: HashMap<String, (u64, u64)>,
+    /// The end is missing, as after a download that broke off.
+    cut: bool,
 }
 
 /// Says where to read each time. A video of the same package reads from the same open file at the same
@@ -95,6 +97,8 @@ impl Package {
             list.push((name(&mut f)?, number(&mut f)?, number(&mut f)?));
         }
         let base = f.stream_position()?;
+        let end = |at: u32, size: u32| base + u64::from(at) + u64::from(size);
+        let cut = list.iter().any(|&(_, at, size)| end(at, size) > len);
         let parts = list
             .into_iter()
             .map(|(n, at, size)| (n.to_lowercase(), (base + u64::from(at), u64::from(size))))
@@ -103,8 +107,19 @@ impl Package {
         Ok(Package {
             file: RefCell::new(f.into_inner()),
             parts,
+            cut,
         })
     }
+}
+
+/// The main file of the scene in a package of Wallpaper Engine. None when it holds something else.
+pub fn scene_in(package: &Path) -> io::Result<Option<&'static str>> {
+    let package = Package::open(File::open(package)?)?;
+    if package.cut {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let mut usual = ["scene.json", "gifscene.json"].into_iter();
+    Ok(usual.find(|name| package.parts.contains_key(*name)))
 }
 
 impl Files {

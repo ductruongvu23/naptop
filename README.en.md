@@ -33,7 +33,7 @@ From then on Naptop tells you when there is a new version. Click **Install updat
 To make sure it was built from the source code here, use the [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify Naptop-Setup-0.4.0.exe --repo ductruongvu23/naptop
+gh attestation verify Naptop-Setup-0.4.1.exe --repo ductruongvu23/naptop
 ```
 
 ## How to use it
@@ -48,13 +48,14 @@ Open Naptop and drop a file on the window, or click **Choose wallpaper**. It bec
 |---|---|
 | A video | `.mp4` files with H.264 just work. `.mov`, `.m4v`, `.wmv`, `.avi`, `.mkv` and `.webm` work too, as long as Windows on your PC can decode the video inside. |
 | Wallpapers of Wallpaper Engine | Naptop finds them on your PC. Click **Add wallpaper**, tick the ones you want and click **Add**. |
+| A `.pkg` file of Wallpaper Engine | Drop it like a video. With its `project.json` next to it, the wallpaper keeps its name and everything you can adjust. A `.pkg` on its own plays too, but you lose what its author lets you adjust, and it may look a little different. |
 | Wallpapers of Lively | A `.zip` file exported from Lively. |
 | A web page | An `.html` file on your PC. |
 | A wallpaper made in Naptop | A `.naptop` file that someone sent you. |
 
 <img src="docs/add-en.png" width="600" alt="The page Add from Wallpaper Engine: the wallpapers found on this PC, three of them ticked, and the button Add 3 wallpapers">
 
-Naptop reads the files of Wallpaper Engine where they are. It never copies or changes them, so Wallpaper Engine has to stay installed. 3D wallpapers and wallpapers that are programs do not play yet.
+Naptop reads the files of Wallpaper Engine where they are. It never changes them, and only copies a `.pkg` that comes on its own into its own folder. Either way, Wallpaper Engine has to stay installed. 3D wallpapers and wallpapers that are programs do not play yet.
 
 Naptop does not play sound.
 

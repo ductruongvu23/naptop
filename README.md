@@ -33,7 +33,7 @@ Từ đó về sau Naptop tự báo khi có bản mới. Bấm **Cài bản mớ
 Muốn chắc file đó được build từ đúng mã nguồn ở đây thì dùng [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify Naptop-Setup-0.4.0.exe --repo ductruongvu23/naptop
+gh attestation verify Naptop-Setup-0.4.1.exe --repo ductruongvu23/naptop
 ```
 
 ## Cách dùng
@@ -48,13 +48,14 @@ Mở Naptop, kéo file thả vào cửa sổ hoặc bấm **Chọn hình nền**
 |---|---|
 | Video | `.mp4` chuẩn H.264 chạy được luôn. `.mov`, `.m4v`, `.wmv`, `.avi`, `.mkv` và `.webm` cũng được, nếu Windows trên máy bạn giải mã được video bên trong. |
 | Nền của Wallpaper Engine | Naptop tự tìm trên máy. Bấm **Thêm hình nền**, đánh dấu những nền muốn dùng rồi bấm **Thêm**. |
+| File `.pkg` của Wallpaper Engine | Kéo thả như một video. Có `project.json` nằm cạnh thì nền giữ đủ tên và các mục chỉnh. Chỉ có mỗi file `.pkg` thì nền vẫn chạy, nhưng mất các mục chỉnh của tác giả và có thể trông hơi khác. |
 | Nền của Lively | File `.zip` xuất từ Lively. |
 | Trang web | File `.html` trên máy. |
 | Nền làm bằng Naptop | File `.naptop` mà người khác gửi cho bạn. |
 
 <img src="docs/add.png" width="600" alt="Trang Thêm từ Wallpaper Engine: các nền tìm thấy trên máy, ba nền đang được đánh dấu, nút Thêm 3 nền">
 
-Với nền của Wallpaper Engine, Naptop đọc file ngay tại chỗ, không chép và không sửa. Vì vậy máy phải đang cài Wallpaper Engine. Nền 3D và nền dạng chương trình thì chưa chạy được.
+Với nền của Wallpaper Engine, Naptop đọc file ngay tại chỗ, không chép và không sửa. Riêng file `.pkg` đứng một mình thì được chép vào thư mục của Naptop. Cả hai đều cần máy đang cài Wallpaper Engine. Nền 3D và nền dạng chương trình thì chưa chạy được.
 
 Naptop không phát tiếng.
 

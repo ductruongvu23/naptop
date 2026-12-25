@@ -11,12 +11,13 @@ use crate::desktop::{self, Monitor};
 use crate::dialogs::Owner;
 use crate::limits;
 use crate::look::{Adjust, Look};
-use crate::probe::{self, Verdict};
+use crate::probe::{self, ComScope, Verdict};
 use crate::settings::{self as app_settings, Settings};
 use crate::source::{Kind, Problem, Source};
 use crate::state::Status;
 use crate::text::{self, Lang};
-use crate::{update, web};
+use crate::watch::PREVIEW;
+use crate::{still, update, web};
 use library::{Banner, LibraryState};
 use settings::SettingsState;
 use slint::private_unstable_api::re_exports::WindowInner;
@@ -75,12 +76,20 @@ fn plays(source: &Source, lang: Lang) -> Result<(), Problem> {
                 look: Look::default(),
                 size: (640, 360),
                 refresh: 60,
-                at: 0.0,
+                at: 5., // Some of them start in the dark.
                 card: None,
                 memory: 0,
                 lang,
             };
-            cage::try_out(&order).map(drop)
+            let picture = cage::try_out(&order)?;
+            if source.preview.is_none()
+                && crate::library::is_own(&source.dir)
+                && let Ok(_com) = ComScope::init_sta()
+            {
+                let file = source.dir.join(PREVIEW);
+                let _ = still::save_jpeg(&file, picture.size, &picture.bgra);
+            }
+            Ok(())
         }
     }
 }

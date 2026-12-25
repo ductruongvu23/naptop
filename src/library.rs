@@ -2,9 +2,10 @@
 #![allow(unsafe_code)]
 
 use crate::dialogs::{PICTURES, VIDEOS, is_one_of};
-use crate::scene::files::{clean, plain};
+use crate::scene::files::{clean, plain, scene_in};
+use crate::watch::PREVIEW;
 use crate::zip;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -293,7 +294,19 @@ fn check_naptop_layers(folder: &Path) -> Result<(), Trouble> {
     Ok(())
 }
 
-/// Unpacks a .zip or .naptop into a new folder under `wallpapers`.
+/// Copies a package of Wallpaper Engine that came alone, and writes the `project.json` it needs.
+/// Returns the usual name of such a package.
+fn adopt(package: &Path, to: &Path) -> Result<PathBuf, Trouble> {
+    let failed = |e: std::io::Error| Trouble::Tool(e.to_string());
+    let main = scene_in(package).map_err(failed)?.ok_or(Trouble::Empty)?;
+    let name = Path::new(main).with_extension("pkg");
+    copy_into(package, &to.join(&name))?;
+    let project = json!({ "type": "scene", "file": main, "preview": PREVIEW });
+    fs::write(to.join("project.json"), project.to_string()).map_err(failed)?;
+    Ok(name)
+}
+
+/// Unpacks a .zip or .naptop into a new folder under `wallpapers`, or puts a .pkg into one.
 pub fn unpack(archive: &Path, wallpapers: &Path) -> Result<PathBuf, Trouble> {
     unpack_with_limit(archive, wallpapers, MAX_UNPACK_BYTES)
 }
@@ -304,7 +317,19 @@ fn unpack_with_limit(
     max_bytes: u64,
 ) -> Result<PathBuf, Trouble> {
     let mut temp = TempDir::create(wallpapers, "unpack")?;
-    zip::unpack(archive, temp.path(), max_bytes)?;
+    let mut title = archive.file_stem();
+    if is_one_of(archive, "*.pkg") {
+        let usual = adopt(archive, temp.path())?;
+        // Nearly all of them have the same name, so the one of the folder says more.
+        if archive
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&usual))
+        {
+            title = archive.parent().and_then(Path::file_name);
+        }
+    } else {
+        zip::unpack(archive, temp.path(), max_bytes)?;
+    }
 
     let top: Vec<PathBuf> = fs::read_dir(temp.path())
         .map_err(|e| Trouble::Tool(e.to_string()))?
@@ -322,10 +347,7 @@ fn unpack_with_limit(
 
     check_naptop_layers(&content)?;
 
-    let title = archive
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Naptop");
+    let title = title.and_then(|s| s.to_str()).unwrap_or("Naptop");
     let dest = free_folder(wallpapers, title);
     // A virus scanner may still look into the new files, and Windows moves no folder in use.
     let mut moved = fs::rename(&content, &dest);
